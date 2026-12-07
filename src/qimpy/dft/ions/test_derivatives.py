@@ -4,7 +4,9 @@ import torch
 from qimpy.dft import System
 
 
-@pytest.mark.parametrize("system_name", ["system_Si", "system_Si_perturbed"])
+@pytest.mark.parametrize(
+    "system_name", ["system_Si", "system_Si_perturbed", "system_Si_k_parallel_only"]
+)
 def test_stress(system_name: str, request) -> None:
     system: System = request.getfixturevalue(system_name)
     lattice = system.lattice
