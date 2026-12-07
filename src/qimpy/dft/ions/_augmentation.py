@@ -263,7 +263,9 @@ class Species:
         """Set atomic density matrix from wavefunction projections `beta_C`
         and weighted occupations `wf`."""
         proj = beta_C[:, :, self.proj_slice].unflatten(2, (self.n_atoms, self.n_proj_s))
-        self.rho = torch.einsum("skain, skn, skajn -> saij", proj, wf, proj.conj())
+        self.rho = torch.einsum(
+            "skain, skn, skajn -> saij", proj, wf, proj.conj()
+        ).contiguous()
         dist.all_reduce(self.rho, group=group_k)
 
     def radial_coefficients(self, n_densities: int) -> torch.Tensor:

@@ -49,7 +49,9 @@ class Lowdin:
         wf = f * basis.w_sk
         if spin_polarized and self.C.spinorial:
             # Need off-diagonal density matrix components for spinorial magnetization:
-            Rho = torch.einsum("skab, skb, skAb -> aA", lowdin, wf, lowdin.conj())
+            Rho = torch.einsum(
+                "skab, skb, skAb -> aA", lowdin, wf, lowdin.conj()
+            ).contiguous()
             dist.all_reduce(Rho, group=basis.kpoints.group)
             result = torch.empty((4, ions.n_ions), device=rc.device)
             i_psi_start = 0
@@ -71,7 +73,7 @@ class Lowdin:
             return LowdinResults(Q, Mvec)
         else:
             # Diagonal components of density matrix suffice:
-            Rho = torch.einsum("skb, skab -> sa", wf, abs_squared(lowdin))
+            Rho = torch.einsum("skb, skab -> sa", wf, abs_squared(lowdin)).contiguous()
             dist.all_reduce(Rho, group=basis.kpoints.group)
             # Reduce to (spin)-number on each atom:
             Ns = torch.zeros((Rho.shape[0], ions.n_ions), device=rc.device)
