@@ -5,15 +5,14 @@ import numpy as np
 
 from . import Grid, FieldR
 from qimpy import rc, log
-from qimpy.mpi._sparse_matrices import SparseMatrixRight
+from qimpy.mpi import SparseMatrixRight
 from qimpy.symmetries import Symmetries
-from qimpy.lattice import Lattice
-from qimpy.lattice._wigner_seitz import WignerSeitz
+from qimpy.lattice import Lattice, WignerSeitz
 from qimpy.grid._change import gather, scatter
 
 
-class CoulombEmbedder:
-    """Class for embedding a center for truncated Coulomb interactions"""
+class Embedder:
+    """Class for embedding fields in larger grids for truncated interactions."""
 
     periodic: tuple[bool, bool, bool]  #: Periodicity of each lattice vector
     gridOrig: Grid  #: Original grid

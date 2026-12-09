@@ -8,13 +8,13 @@ from qimpy.grid import Grid, FieldR
 from qimpy.symmetries import Symmetries
 from qimpy.io import log_config
 from qimpy.lattice._wigner_seitz import WignerSeitz
-from qimpy.grid._embed import CoulombEmbedder
+from qimpy.grid._embed import Embedder
 
 
 def check_embed(grid: Grid) -> None:
     """Check Coulomb embedding procedure on test system"""
     lattice_center = grid.lattice.center
-    embedder = CoulombEmbedder(grid)
+    embedder = Embedder(grid)
     # Create fake data
     r = get_r(grid, torch.eye(3, device=rc.device), space="R")  # In mesh coords
     sigma_r = 0.005

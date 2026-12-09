@@ -1,11 +1,12 @@
 from __future__ import annotations
 from typing import Protocol
+from dataclasses import dataclass
 
 import torch
 
 from qimpy import log, rc, TreeNode
 from qimpy.io import CheckpointPath, CheckpointContext
-from qimpy.grid import Grid, FieldH
+from qimpy.grid import Grid, FieldH, Embedder
 from ._periodic import KernelPeriodic, EwaldPeriodic
 from ._slab import KernelSlab, EwaldSlab
 from ._wire import KernelCylindrical, KernelWire, EwaldWire
@@ -54,6 +55,7 @@ class Coulomb(TreeNode):
     analytic: bool  #: Whether to use an analytic or a numerical truncation scheme
     radius: float  #: Radius for analytical truncation (use in-radius if zero)
     ion_width: float  #: Ion-charge gaussian width for embedding and solvation
+    embedder: Embedder | None  #: Optional embedding to larger grid for truncation
     kernel: Kernel  #: Coulomb kernel
     ewald: Ewald  #: Ewald sum
 
@@ -117,26 +119,57 @@ class Coulomb(TreeNode):
         self.ion_width = 2.2 * h_max  # Best balance from test_nyquist()
         log.info(f"Ionic width for embedding / fluids: {self.ion_width:f}")
 
-        # For simplicity, just recreate kernel and ewald with new lattice
+        # Initialize embedder, if required:
         i_periodic = [i for (i, x) in enumerate(lattice.periodic) if x]
         n_periodic = len(i_periodic)
+        if self.embed and (n_periodic < 3):  # embedding is identity for 3D-periodic
+            self.embedder = Embedder(self.grid)
+            grid_kernel = self.embedder.gridEmbed  # grid used by actual kernel
+        else:
+            self.embedder = None
+            grid_kernel = self.grid
+
+        # For simplicity, just recreate kernel and ewald with new lattice
         if n_periodic == 3:
             self.kernel = KernelPeriodic(self)
             self.ewald = EwaldPeriodic(lattice, self.n_ions)
         elif n_periodic == 2:
             i_dir = 3 - sum(i_periodic)  # only truncated direction
-            self.kernel = KernelSlab(self, i_dir)
+            self.kernel = KernelSlab(self, i_dir, grid_kernel)
             self.ewald = EwaldSlab(lattice, i_dir)
         elif n_periodic == 1:
             i_dir = i_periodic[0]  # only periodic direction
             if self.analytic:
-                self.kernel = KernelCylindrical(self, i_dir)
+                self.kernel = KernelCylindrical(self, i_dir, grid_kernel)
             else:
-                self.kernel = KernelWire(self, i_dir)
+                self.kernel = KernelWire(self, i_dir, grid_kernel)
             self.ewald = EwaldWire(lattice, i_dir)
         else:
             if self.analytic:
-                self.kernel = KernelSpherical(self)
+                self.kernel = KernelSpherical(self, grid_kernel)
             else:
-                self.kernel = KernelIsolated(self)
+                self.kernel = KernelIsolated(self, grid_kernel)
             self.ewald = EwaldIsolated(lattice)
+
+        # Set embedding wrapper as the actual kernel if needed:
+        if self.embedder is not None:
+            self.kernel = KernelEmbed(self.embedder, self.kernel)
+
+
+@dataclass
+class KernelEmbed:
+    """Wrap embedding logic as a kernel."""
+
+    embedder: Embedder
+    kernel: Kernel
+    G0_correction: float = 0.0
+
+    def __call__(self, rho: FieldH) -> FieldH:
+        rho_expanded = ~self.embedder.embedExpand(~rho)
+        phi_expanded = self.kernel(rho_expanded)
+        return ~self.embedder.embedShrink(~phi_expanded)
+
+    def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
+        rho1_expanded = ~self.embedder.embedExpand(~rho1)
+        rho2_expanded = ~self.embedder.embedExpand(~rho2)
+        return self.kernel.stress(rho1_expanded, rho2_expanded)

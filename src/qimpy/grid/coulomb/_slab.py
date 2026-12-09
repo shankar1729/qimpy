@@ -6,7 +6,6 @@ import torch
 from qimpy import log, rc
 from qimpy.lattice import Lattice
 from qimpy.grid import Grid, FieldH, coulomb
-from qimpy.grid._embed import CoulombEmbedder
 
 
 class KernelSlab:
@@ -18,14 +17,10 @@ class KernelSlab:
     _kernel: torch.Tensor  # Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb, i_dir: int) -> None:
+    def __init__(self, coul: coulomb.Coulomb, i_dir: int, grid: Grid) -> None:
         """Initialize truncated coulomb calculation"""
-        self.grid = coul.grid
+        self.grid = grid
         self.i_dir = i_dir
-        self.embedder = CoulombEmbedder(self.grid)
-        self.gridEmbed = self.embedder.gridEmbed
-        self.embed = coul.embed
-        grid = self.gridEmbed if self.embed else self.grid
         if coul.radius:
             self.radius = coul.radius
         else:
@@ -46,13 +41,6 @@ class KernelSlab:
 
     def __call__(self, rho: FieldH) -> FieldH:
         """Apply coulomb operator on charge density `rho`."""
-        if self.embed:  # TODO: centralize embed logic in a KernelEmbed wrapper
-            k_space_expanded_rho = ~self.embedder.embedExpand(~rho)
-            assert self.grid is rho.grid
-            result = FieldH(
-                self.gridEmbed, data=self._kernel * k_space_expanded_rho.data
-            )
-            return ~self.embedder.embedShrink(~result)
         assert self.grid is rho.grid
         result = FieldH(self.grid, data=(self._kernel * rho.data))
         return result

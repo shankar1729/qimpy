@@ -14,8 +14,8 @@ class KernelWire:
     _kernel: torch.Tensor  # Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb, i_dir: int) -> None:
-        self.grid = coul.grid
+    def __init__(self, coul: coulomb.Coulomb, i_dir: int, grid: Grid) -> None:
+        self.grid = grid
         self.i_dir = i_dir
         self.G0_correction = 0.0
         raise NotImplementedError
@@ -37,8 +37,8 @@ class KernelCylindrical:
     _kernel: torch.Tensor  #: Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb, i_dir: int) -> None:
-        self.grid = coul.grid
+    def __init__(self, coul: coulomb.Coulomb, i_dir: int, grid: Grid) -> None:
+        self.grid = grid
         self.i_dir = i_dir
         self.G0_correction = 0.0
         if coul.radius:
