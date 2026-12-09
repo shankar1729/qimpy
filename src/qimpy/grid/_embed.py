@@ -48,7 +48,7 @@ class CoulombEmbedder:
             lattice=latticeEmbed,
             symmetries=Symmetries(lattice=latticeEmbed),
             shape=tuple(dimScale * gridOrig.shape),
-            comm=gridOrig.comm,
+            group=gridOrig.group,
         )
         self.gridEmbed = gridEmbed
         Sembed = torch.tensor(gridEmbed.shape, device=rc.device)
@@ -87,20 +87,20 @@ class CoulombEmbedder:
         weights *= 1.0 / weight_sum[iEquivOrig]
 
         self.bMap = SparseMatrixRight(
-            torch.stack([iEquivOrig, iEmbed]), weights, comm=gridOrig.comm
+            torch.stack([iEquivOrig, iEmbed]), weights, group=gridOrig.group
         )
         self.bMapT = SparseMatrixRight(
-            torch.stack([iEmbed, iEquivOrig]), weights, comm=gridOrig.comm
+            torch.stack([iEmbed, iEquivOrig]), weights, group=gridOrig.group
         )
 
     def embedExpand(self, fieldOrig: FieldR) -> FieldR:
         """Expand real-space field 'fieldOrig' within larger embedding cell."""
         # dataEmbed = (dataOrig.reshape(-1) @ self.bMap).reshape(self.gridEmbed.shape)
-        if fieldOrig.grid.comm is None:
+        if fieldOrig.grid.group is None:
             dataOrig = fieldOrig.data
         else:
             dataOrig = gather(
-                fieldOrig.data, self.gridOrig.split0, self.gridOrig.comm, 0
+                fieldOrig.data, self.gridOrig.split0, self.gridOrig.group, 0
             )
         dataEmbed = self.bMap.vecTimesMatrix(dataOrig.reshape(-1))
         dataEmbedMine = scatter(
@@ -110,11 +110,11 @@ class CoulombEmbedder:
 
     def embedShrink(self, fieldEmbed: FieldR) -> FieldR:
         """Shrink real-space field 'fieldEmbed' to original cell"""
-        if fieldEmbed.grid.comm is None:
+        if fieldEmbed.grid.group is None:
             dataEmbed = fieldEmbed.data
         else:
             dataEmbed = gather(
-                fieldEmbed.data, self.gridEmbed.split0, self.gridEmbed.comm, 0
+                fieldEmbed.data, self.gridEmbed.split0, self.gridEmbed.group, 0
             )
         # Shrink operation is dagger of embedExpand (bMap is real-valued)
         # dataOrig = (dataEmbed.reshape(-1) @ self.bMap.T).reshape(self.gridOrig.shape)
