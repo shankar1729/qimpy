@@ -9,10 +9,9 @@ class WignerSeitz:
     """Wigner-Seitz cell / Brillouin zone of lattice in real / reciprocal space."""
 
     v_basis: torch.Tensor  # Input basis vectors in real-space or reciprocal space
-    edges: torch.Tensor  # Edges of Wigner-Seitz lattice
+    edges: torch.Tensor  # Edges of Wigner-Seitz lattice (indices into vertices)
     vertices: torch.Tensor  # Vertices of Wigner-Seitz lattice (Cartesian coords)
-    faces: torch.Tensor  # Faces of Wigner-Seitz lattice (Cartesian coords)
-    i_faces: torch.Tensor  # Faces of Wigner-Seitz lattice (Lattice coords)
+    faces: torch.Tensor  # Face centers of Wigner-Seitz lattice (Cartesian coords)
     tol: float  # Relative error threshold in detecting geometric properties
 
     def __init__(self, v_basis: torch.Tensor, tol: float = 1e-6) -> None:
@@ -26,16 +25,15 @@ class WignerSeitz:
 
         self.v_basis = v_basis
         self.tol = tol
-        self.i_faces, self.faces = get_grid(v_basis, tol)  # initial guess
+        self.faces = get_grid(v_basis, tol)  # initial guess
+
         # Down-select to planes that lie on WS boundary:
         touch_ws = torch.where(self.boundary_distance(0.5 * self.faces) < tol)[0]
         self.faces = self.faces[touch_ws]
-        self.i_faces = self.i_faces[touch_ws]
 
         # Down-select to WS faces with finite area:
         finite_area = self.plane_count(0.5 * self.faces) == 1
         self.faces = self.faces[finite_area]  # must be only faces with 0 distance
-        self.i_faces = self.i_faces[finite_area]
         n_faces = len(self.faces)
         assert 6 <= n_faces <= 14
         assert n_faces % 2 == 0
@@ -136,7 +134,7 @@ def weld_points(points: torch.Tensor, tol: float) -> torch.Tensor:
     return points_uniq
 
 
-def get_grid(v_basis: torch.Tensor, tol: float) -> tuple[torch.Tensor, ...]:
+def get_grid(v_basis: torch.Tensor, tol: float) -> torch.Tensor:
     """Return grid containing linear combinations of basis vectors sufficient
     to cover Wigner-Seitz cell"""
     # Find maximum radius of sphere within parallelopiped from basis lattice vectors
@@ -176,12 +174,4 @@ def get_grid(v_basis: torch.Tensor, tol: float) -> tuple[torch.Tensor, ...]:
     i_grid = torch.stack(torch.meshgrid(*i_grids, indexing="ij"), dim=-1).flatten(0, -2)
     not_origin = torch.abs(i_grid).sum(dim=-1) > 0.0
     i_grid = i_grid[not_origin].to(v_basis.dtype)
-    return i_grid, i_grid @ v_basis.T
-
-
-def metric_length_squared(M, v) -> torch.Tensor:
-    result = torch.sum(v**2 * torch.diag(M))
-    result += 2 * (
-        v[0] * v[1] * M[0, 1] + v[0] * v[2] * M[0, 2] + v[1] * v[2] * M[1, 2]
-    )
-    return result
+    return i_grid @ v_basis.T
