@@ -1,8 +1,5 @@
 from __future__ import annotations
 from typing import Sequence
-from tempfile import mkstemp
-import subprocess
-import os
 
 import pytest
 import torch
@@ -37,8 +34,9 @@ def main():
     log_config()
     rc.init()
     assert rc.n_procs == 1  # No MPI needed/supported for these tests
-    x3d_viewer = os.environ.get("X3D_VIEWER", "view3dscene")
-    log.info(f"Using '{x3d_viewer}' to view x3d files; export X3D_VIEWER to override.")
+
+    import matplotlib.pyplot as plt
+
     for v_basis, n_faces, n_edges, n_vertices in get_test_lattices():
         ws = WignerSeitz(v_basis)
         log.info(
@@ -46,11 +44,13 @@ def main():
             f" edges and {len(ws.vertices)} vertices. (Expected {n_faces} faces,"
             f" {n_edges} edges and {n_vertices} vertices.)"
         )
-        file_handle, x3d_filename = mkstemp(suffix=".x3d")
-        os.close(file_handle)  # WignerSeitz.write_x3d will reopen file
-        ws.write_x3d(x3d_filename)
-        subprocess.run([x3d_viewer, x3d_filename], capture_output=True)
-        os.remove(x3d_filename)
+
+        # Plot
+        fig = plt.figure()
+        ax = fig.add_subplot(projection="3d")
+        ax.set_aspect("equal")
+        ws.plot_boundary(ax)
+        plt.show()
 
 
 if __name__ == "__main__":

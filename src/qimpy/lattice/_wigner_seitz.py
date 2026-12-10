@@ -1,8 +1,8 @@
 from __future__ import annotations
-from xml.etree import ElementTree as etree
 
 import torch
-import numpy as np
+
+from qimpy import rc
 
 
 class WignerSeitz:
@@ -28,14 +28,14 @@ class WignerSeitz:
         self.tol = tol
         self.i_faces, self.faces = get_grid(v_basis, tol)  # initial guess
         # Down-select to planes that lie on WS boundary:
-        touchWS = torch.where(self.ws_boundary_distance(0.5 * self.faces) < tol)[0]
-        self.faces = self.faces[touchWS]
-        self.i_faces = self.i_faces[touchWS]
+        touch_ws = torch.where(self.ws_boundary_distance(0.5 * self.faces) < tol)[0]
+        self.faces = self.faces[touch_ws]
+        self.i_faces = self.i_faces[touch_ws]
 
         # Down-select to WS faces with finite area:
-        finiteArea = self.ws_plane_count(0.5 * self.faces) == 1
-        self.faces = self.faces[finiteArea]  # must be only face with 0 distance
-        self.i_faces = self.i_faces[finiteArea]
+        finite_area = self.ws_plane_count(0.5 * self.faces) == 1
+        self.faces = self.faces[finite_area]  # must be only faces with 0 distance
+        self.i_faces = self.i_faces[finite_area]
         n_faces = len(self.faces)
         assert 6 <= n_faces <= 14
         assert n_faces % 2 == 0
@@ -45,7 +45,7 @@ class WignerSeitz:
         Lhs = 0.5 * self.faces[i_face_triplets]  # n_triplets x 3 x 3
         intersect = torch.abs(torch.linalg.det(Lhs)) > tol
         Lhs = Lhs[intersect]
-        rhs = (Lhs**2).sum(dim=-1)
+        rhs = Lhs.square().sum(dim=-1)
         vertices = torch.linalg.solve(Lhs, rhs)
 
         # Down-select vertices to WS boundary:
@@ -57,7 +57,7 @@ class WignerSeitz:
 
         # Find edges of WS boundary:
         i_vertex_pairs = get_combinations(n_vertices, 2).to(v_basis.device)
-        edge_midpoints = vertices[i_vertex_pairs].mean(axis=1)
+        edge_midpoints = vertices[i_vertex_pairs].mean(dim=1)
         on_boundary = self.ws_plane_count(edge_midpoints) == 2
         edges = i_vertex_pairs[on_boundary]
         self.edges = edges
@@ -65,9 +65,7 @@ class WignerSeitz:
     def get_plane_distance(self, r):
         """Signed distance of r from each perpendicular bisector plane from 0->faces."""
         bgrid_mag = torch.linalg.norm(self.faces, axis=-1)
-        bgrid_hat = (
-            self.faces / bgrid_mag[:, None]
-        )  # outward normal of the perpendicular bisector planes
+        bgrid_hat = self.faces / bgrid_mag[:, None]  # outward normal of the planes
         return r @ bgrid_hat.T - 0.5 * bgrid_mag
 
     def ws_boundary_distance(self, r):
@@ -77,9 +75,8 @@ class WignerSeitz:
 
     def ws_plane_count(self, r):
         """Number of planes each point in `r` is on."""
-        return torch.count_nonzero(
-            torch.abs(self.get_plane_distance(r)) < self.tol, axis=-1
-        )
+        on_plane = torch.abs(self.get_plane_distance(r)) < self.tol
+        return torch.count_nonzero(on_plane, dim=-1)
 
     def reduce_vector(self, r, tol=1.0e-8):
         """Find the point within the Wigner-Seitz cell equivalent to x
@@ -123,37 +120,12 @@ class WignerSeitz:
                 changed = torch.sum(outside) > 0
         return iv
 
-    def write_x3d(self, filename: str) -> None:
-        """Construct x3d file to visualize the constructed Wigner-Seitz cell"""
-        edges = np.array(self.edges)
-        vertices = np.array(self.vertices)
-        max_lw = np.iinfo(np.int64).max
-        xsd_url = "http://www.web3d.org/specifications/x3d-3.2.xsd"
-        data = etree.Element(
-            "X3D",
-            attrib={
-                "xsd:noNamespaceSchemaLocation": xsd_url,
-                "profile": "Interchange",
-                "version": "3.2",
-                "xmlns:xsd": "http://www.w3.org/2001/XMLSchema-instance",
-            },
-        )
-        Scene = etree.SubElement(data, "Scene")
-        etree.SubElement(Scene, "Background", {"skyColor": "1 1 1"})
-        Shape = etree.SubElement(Scene, "Shape", {"DEF": "BZ"})
-        Appearance = etree.SubElement(Shape, "Appearance")
-        etree.SubElement(
-            Appearance, "Material", {"diffuseColor": "0 0 0", "specularColor": "0 0 0"}
-        )
-        coordIndex = np.array2string(
-            np.hstack((edges, np.full((edges.shape[0], 1), -1))).flatten(),
-            max_line_width=max_lw,
-        )[1:-1]
-        Lineset = etree.SubElement(Shape, "IndexedLineSet", {"coordIndex": coordIndex})
-        points_str = np.array2string(vertices.flatten(), max_line_width=max_lw)[1:-1]
-        etree.SubElement(Lineset, "Coordinate", {"point": points_str})
-        with open(filename, "wb") as f:
-            f.write(etree.tostring(data, xml_declaration=True, encoding="UTF-8"))
+    def plot_boundary(self, ax, style: str = "k") -> None:
+        """Visualize boundary on `ax` (must have 3D projection)."""
+        edges = rc.to_np(self.edges)
+        vertices = rc.to_np(self.vertices)
+        for edge in edges:
+            ax.plot(*vertices[edge].T, style)
 
 
 def get_combinations(N: int, p: int) -> torch.Tensor:
@@ -210,19 +182,16 @@ def get_grid(v_basis: torch.Tensor, tol: float) -> tuple[torch.Tensor, ...]:
     is_ortho = torch.less(overlap_max, tol)
 
     # Create individual grids:
-    i_grids_1d = []
-    for shape_min_i, is_ortho_i in zip(shape_min.tolist(), is_ortho.tolist()):
+    i_grids = []
+    for shape_i, is_ortho_i in zip(shape_min.tolist(), is_ortho.tolist()):
         if is_ortho_i:
-            shape_min_i = 1  # minimum grid suffices if orthogonal
-        i_grids_1d.append(
-            torch.arange(-shape_min_i, shape_min_i + 1, device=v_basis.device)
-        )
+            shape_i = 1  # minimum grid suffices if orthogonal
+        i_grids.append(torch.arange(-shape_i, shape_i + 1, device=v_basis.device))
 
     # Create net grids:
-    i_grid = torch.stack(torch.meshgrid(*i_grids_1d, indexing="ij"), dim=-1).flatten(
-        0, -2
-    )
-    i_grid = i_grid[torch.abs(i_grid).sum(dim=-1) > 0.0].to(v_basis.dtype)  # eliminate origin
+    i_grid = torch.stack(torch.meshgrid(*i_grids, indexing="ij"), dim=-1).flatten(0, -2)
+    not_origin = torch.abs(i_grid).sum(dim=-1) > 0.0
+    i_grid = i_grid[not_origin].to(v_basis.dtype)
     return i_grid, i_grid @ v_basis.T
 
 
