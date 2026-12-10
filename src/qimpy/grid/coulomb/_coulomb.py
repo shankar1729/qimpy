@@ -124,7 +124,7 @@ class Coulomb(TreeNode):
         n_periodic = len(i_periodic)
         if self.embed and (n_periodic < 3):  # embedding is identity for 3D-periodic
             self.embedder = Embedder(self.grid)
-            grid_kernel = self.embedder.gridEmbed  # grid used by actual kernel
+            grid_kernel = self.embedder.grid_large  # grid used by actual kernel
         else:
             self.embedder = None
             grid_kernel = self.grid
@@ -165,11 +165,11 @@ class KernelEmbed:
     G0_correction: float = 0.0
 
     def __call__(self, rho: FieldH) -> FieldH:
-        rho_expanded = ~self.embedder.embedExpand(~rho)
+        rho_expanded = ~self.embedder.expand(~rho)
         phi_expanded = self.kernel(rho_expanded)
-        return ~self.embedder.embedShrink(~phi_expanded)
+        return ~self.embedder.shrink(~phi_expanded)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
-        rho1_expanded = ~self.embedder.embedExpand(~rho1)
-        rho2_expanded = ~self.embedder.embedExpand(~rho2)
+        rho1_expanded = ~self.embedder.expand(~rho1)
+        rho2_expanded = ~self.embedder.expand(~rho2)
         return self.kernel.stress(rho1_expanded, rho2_expanded)
