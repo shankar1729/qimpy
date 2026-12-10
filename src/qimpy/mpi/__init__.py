@@ -13,7 +13,7 @@ __all__ = (
     "Waitable",
     "Waitless",
     "globalreduce",
-    "SparseMatrixRight",
+    "DistributedSparseMatrix",
 )
 
 from ._process_grid import ProcessGrid, get_process_grid
@@ -21,4 +21,4 @@ from ._wrappers import all_gather_padded, all_gather_scalars, all_reduce_scalars
 from ._taskdivision import TaskDivision, TaskDivisionCustom, get_block_slices
 from ._waitable import Waitable, Waitless
 from . import globalreduce
-from ._sparse_matrices import SparseMatrixRight
+from ._sparse import DistributedSparseMatrix

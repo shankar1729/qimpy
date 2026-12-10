@@ -5,10 +5,9 @@ import numpy as np
 
 from . import Grid, FieldR
 from qimpy import rc, log
-from qimpy.mpi import SparseMatrixRight
+from qimpy.mpi import DistributedSparseMatrix, TaskDivisionCustom
 from qimpy.symmetries import Symmetries
 from qimpy.lattice import Lattice, WignerSeitz
-from qimpy.grid._change import gather, scatter
 
 
 class Embedder:
@@ -16,8 +15,8 @@ class Embedder:
 
     grid_small: Grid  #: Smaller original grid
     grid_large: Grid  #: Larger grid to embed into
-    expand_mat: SparseMatrixRight  #: Transformation matrix from small -> large grid
-    shrink_mat: SparseMatrixRight  #: Transformation matrix from large -> small grid
+    expand_mat: DistributedSparseMatrix  #: Small -> large grid transformation matrix
+    shrink_mat: DistributedSparseMatrix  #: Large -> small grid transformation matrix
 
     def __init__(self, grid_small: Grid) -> None:
         """Initialize embedding operator.
@@ -78,40 +77,38 @@ class Embedder:
         weight_sum.index_add_(0, i_small, weights)
         weights *= 1.0 / weight_sum[i_small]
 
-        self.expand_mat = SparseMatrixRight(
-            torch.stack([i_small, i_large]), weights, group=grid_small.group
+        # Select only non-zero weights
+        non_zero = torch.where(weights > 0.0)[0]
+        weights = weights[non_zero]
+        i_large = i_large[non_zero]
+        i_small = i_small[non_zero]
+
+        # Construct splits of both grids:
+        n_small_mine = int(np.prod(grid_small.shapeR_mine))
+        n_large_mine = int(np.prod(grid_large.shapeR_mine))
+        split_small = TaskDivisionCustom(n_mine=n_small_mine, group=grid_small.group)
+        split_large = TaskDivisionCustom(n_mine=n_large_mine, group=grid_large.group)
+
+        self.expand_mat = DistributedSparseMatrix(
+            i_large, i_small, weights, split_large, split_small, grid_small.group
         )
-        self.shrink_mat = SparseMatrixRight(
-            torch.stack([i_large, i_small]), weights, group=grid_small.group
+        self.shrink_mat = DistributedSparseMatrix(
+            i_small, i_large, weights, split_small, split_large, grid_small.group
         )
 
     def expand(self, field_small: FieldR) -> FieldR:
         """Expand `field_small` to larger grid."""
-        if field_small.grid.group is None:
-            data_small = field_small.data
-        else:
-            data_small = gather(
-                field_small.data, self.grid_small.split0, self.grid_small.group, 0
-            )
-        data_large = self.expand_mat.vecTimesMatrix(data_small.reshape(-1))
-        data_large_mine = scatter(
-            data_large.reshape(self.grid_large.shape), self.grid_large.split0, 0
-        )
-        return FieldR(self.grid_large, data=data_large_mine)
+        data_small = field_small.data.flatten(-3, -1).swapaxes(0, -1)
+        data_large_flat = (self.expand_mat @ data_small).swapaxes(0, -1)
+        data_large = data_large_flat.unflatten(-1, self.grid_large.shapeR_mine)
+        return FieldR(self.grid_large, data=data_large)
 
     def shrink(self, field_large: FieldR) -> FieldR:
         """Shrink `field_large` to smaller grid."""
-        if field_large.grid.group is None:
-            data_large = field_large.data
-        else:
-            data_large = gather(
-                field_large.data, self.grid_large.split0, self.grid_large.group, 0
-            )
-        data_small = self.shrink_mat.vecTimesMatrix(data_large.reshape(-1))
-        data_small_mine = scatter(
-            data_small.reshape(self.grid_small.shape), self.grid_small.split0, 0
-        )
-        return FieldR(self.grid_small, data=data_small_mine)
+        data_large = field_large.data.flatten(-3, -1).swapaxes(0, -1)
+        data_small_flat = (self.shrink_mat @ data_large).swapaxes(0, -1)
+        data_small = data_small_flat.unflatten(-1, self.grid_small.shapeR_mine)
+        return FieldR(self.grid_small, data=data_small)
 
 
 def smooth_theta(x: torch.Tensor) -> torch.Tensor:

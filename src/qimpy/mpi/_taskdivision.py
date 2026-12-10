@@ -1,10 +1,15 @@
+from __future__ import annotations
+from typing import TypeVar
+
 import numpy as np
 import torch
 import torch.distributed as dist
 
 import qimpy
 from qimpy import log
-from qimpy.mpi import all_gather_scalars
+from . import all_gather_scalars
+
+ArrayOrTensor = TypeVar("ArrayOrTensor", np.ndarray, torch.Tensor)
 
 
 class TaskDivision:
@@ -60,7 +65,7 @@ class TaskDivision:
     def mine(self) -> slice:
         return slice(self.i_start, self.i_stop)
 
-    def belongs(self, j_proc: int, i: np.ndarray) -> np.ndarray:
+    def belongs(self, j_proc: int, i: ArrayOrTensor) -> ArrayOrTensor:
         """Whether each index in `i` belongs to process `j_proc`."""
         return (i >= self.n_prev[j_proc]) & (i < self.n_prev[j_proc + 1])
 
