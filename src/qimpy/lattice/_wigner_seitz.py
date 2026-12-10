@@ -28,12 +28,12 @@ class WignerSeitz:
         self.tol = tol
         self.i_faces, self.faces = get_grid(v_basis, tol)  # initial guess
         # Down-select to planes that lie on WS boundary:
-        touch_ws = torch.where(self.ws_boundary_distance(0.5 * self.faces) < tol)[0]
+        touch_ws = torch.where(self.boundary_distance(0.5 * self.faces) < tol)[0]
         self.faces = self.faces[touch_ws]
         self.i_faces = self.i_faces[touch_ws]
 
         # Down-select to WS faces with finite area:
-        finite_area = self.ws_plane_count(0.5 * self.faces) == 1
+        finite_area = self.plane_count(0.5 * self.faces) == 1
         self.faces = self.faces[finite_area]  # must be only faces with 0 distance
         self.i_faces = self.i_faces[finite_area]
         n_faces = len(self.faces)
@@ -49,7 +49,7 @@ class WignerSeitz:
         vertices = torch.linalg.solve(Lhs, rhs)
 
         # Down-select vertices to WS boundary:
-        on_boundary = torch.abs(self.ws_boundary_distance(vertices)) < tol
+        on_boundary = torch.abs(self.boundary_distance(vertices)) < tol
         vertices = vertices[on_boundary]
         vertices = weld_points(vertices, tol)
         self.vertices = vertices
@@ -58,7 +58,7 @@ class WignerSeitz:
         # Find edges of WS boundary:
         i_vertex_pairs = get_combinations(n_vertices, 2).to(v_basis.device)
         edge_midpoints = vertices[i_vertex_pairs].mean(dim=1)
-        on_boundary = self.ws_plane_count(edge_midpoints) == 2
+        on_boundary = self.plane_count(edge_midpoints) == 2
         edges = i_vertex_pairs[on_boundary]
         self.edges = edges
 
@@ -68,57 +68,41 @@ class WignerSeitz:
         bgrid_hat = self.faces / bgrid_mag[:, None]  # outward normal of the planes
         return r @ bgrid_hat.T - 0.5 * bgrid_mag
 
-    def ws_boundary_distance(self, r):
+    def boundary_distance(self, r):
         """Distance to WS boundary for Cartesian coords in last axis of `r`.
         Result is negative for points inside and positive outside."""
         return torch.max(self.get_plane_distance(r), dim=-1)[0]
 
-    def ws_plane_count(self, r):
+    def plane_count(self, r):
         """Number of planes each point in `r` is on."""
         on_plane = torch.abs(self.get_plane_distance(r)) < self.tol
         return torch.count_nonzero(on_plane, dim=-1)
 
-    def reduce_vector(self, r, tol=1.0e-8):
-        """Find the point within the Wigner-Seitz cell equivalent to x
-        (Cartesian coords)."""
-        # TODO: vectorize this function and reduce_index function
+    def wrap(self, r: torch.Tensor, tol: float = 1.0e-8) -> torch.Tensor:
+        """Wrap Cartesian `r` to equivalent points within Wigner-Seitz cell."""
+        r = r.clone()  # modified in-place below
         changed = True
         while changed:
             changed = False
             for face in self.faces:  # TO-DO: simplify by considering only half-faces
-                # equation of plane given by eqn.x==1 (x in Cartesian coords)
-                feqn = face / torch.sum(face**2)
-                fdotr = torch.dot(feqn, r)
-                if torch.abs(fdotr) > 1 + tol:  # not in fundamental zone
-                    fimg = (
-                        2 * face
-                    )  # image of origin through WS face (Cartesian coords)
-                    r -= torch.floor(0.5 * (1 + fdotr)) * fimg
-                    changed = True
+                # equation of plane given by plane . r == 1 (r in Cartesian coords):
+                plane = face * (2 / face.square().sum())
+                r_dot_f = r @ plane
+                outside = r_dot_f.abs() > (1 + tol)
+                if not torch.any(outside):
+                    continue
+                r[outside] -= torch.floor(0.5 * (1 + r_dot_f[outside, None])) * face
+                changed = True
         return r
 
-    def reduce_index(self, iv0, S, tol=1.0e-8):
-        """Find the point within the Wigner-Seitz cell equivalent to iv
-        (mesh coordinates with sample count S)."""
-        changed = True
-        iv = torch.clone(iv0)
-        i_faces = self.i_faces
-        R = self.v_basis
-        RTR = R.T @ R
-        while changed:
-            changed = False
-            for i_face in i_faces:  # TO-DO: simplify by considering only half-faces
-                # equation of plane given by eqn.x==1 (x in Lattice coords)
-                feqn = 2 / (metric_length_squared(RTR, i_face)) * (RTR @ i_face)
-                fdotr = torch.einsum("i,vi->v", feqn, iv / S[None, :])
-                outside = torch.greater(torch.abs(fdotr), 1 + tol)
-                fimg = i_face.to(int)  # image of origin on WS face (Lattice coords)
-                iv[outside, :] -= (
-                    torch.floor(0.5 * (1 + fdotr)).to(int)[outside, None]
-                    * (fimg * S)[None, :]
-                )
-                changed = torch.sum(outside) > 0
-        return iv
+    def wrap_mesh(
+        self, indices: torch.Tensor, shape: torch.Tensor, tol: float = 1.0e-8
+    ) -> torch.Tensor:
+        """Wrap `indices` of mesh with `shape`` within Wigner-Seitz cell."""
+        r = (indices / shape) @ self.v_basis.T  # Original Cartesian coordinates
+        r_reduced = self.wrap(r, tol)  # Wrap to WS
+        x_reduced = r_reduced @ torch.linalg.inv(self.v_basis).T  # to fractional coords
+        return (shape * x_reduced).round().to(dtype=torch.int)  # to mesh coords
 
     def plot_boundary(self, ax, style: str = "k") -> None:
         """Visualize boundary on `ax` (must have 3D projection)."""

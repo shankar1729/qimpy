@@ -24,10 +24,23 @@ def get_test_lattices() -> Sequence[tuple[torch.Tensor, int, int, int]]:
 def test_wigner_seitz(
     v_basis: torch.Tensor, n_faces: int, n_edges: int, n_vertices: int
 ) -> None:
-    ws = WignerSeitz(v_basis)
+    ws, r_reduced, r_tol = make_wigner_seitz(v_basis)
     assert len(ws.faces) == n_faces
     assert len(ws.edges) == n_edges
     assert len(ws.vertices) == n_vertices
+    assert torch.all(ws.boundary_distance(r_reduced) < r_tol)
+
+
+def make_wigner_seitz(v_basis: torch.Tensor) -> tuple[WignerSeitz, torch.Tensor, float]:
+    """Return Wigner-Seitz cell and points that should be within it."""
+    ws = WignerSeitz(v_basis)
+
+    # Reduce random points:
+    TOL = 1.0e-8
+    radius = ws.vertices.norm(dim=-1).max().item()  # outer radius of WS cell
+    r = radius * torch.randn(1000, 3, device=v_basis.device)
+    r_reduced = ws.wrap(r, tol=TOL)
+    return ws, r_reduced, radius * TOL
 
 
 def main():
@@ -38,7 +51,7 @@ def main():
     import matplotlib.pyplot as plt
 
     for v_basis, n_faces, n_edges, n_vertices in get_test_lattices():
-        ws = WignerSeitz(v_basis)
+        ws, r, _ = make_wigner_seitz(v_basis)
         log.info(
             f"Created Wigner-Seitz cell with {len(ws.faces)} faces, {len(ws.edges)}"
             f" edges and {len(ws.vertices)} vertices. (Expected {n_faces} faces,"
@@ -50,7 +63,8 @@ def main():
         ax = fig.add_subplot(projection="3d")
         ax.set_aspect("equal")
         ws.plot_boundary(ax)
-        plt.show()
+        ax.scatter(*rc.to_np(r).T)
+    plt.show()
 
 
 if __name__ == "__main__":

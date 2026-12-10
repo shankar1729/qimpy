@@ -66,7 +66,7 @@ class Embedder:
         wsEmbed = WignerSeitz(gridEmbed.lattice.Rbasis)
         # Reduce indices of embedded mesh with respect to its Wigner-Seitz cell
         ivEmbed = gridEmbed.get_mesh("R", mine=False).reshape(-1, 3)
-        ivEmbed_wsOrig = wsEmbed.reduce_index(ivEmbed, Sembed)
+        ivEmbed_wsOrig = wsEmbed.wrap_mesh(ivEmbed, Sembed)
         # Shift original mesh to be centered about the origin
         shifts = torch.round(lattice_center * Sorig).to(torch.int)
         ivEquivOrig = (ivEmbed_wsOrig + shifts) % Sorig
@@ -79,7 +79,7 @@ class Embedder:
         # Symmetrize points on boundary using weight function "smoothTheta" function
         invSembed = 1 / torch.tensor(gridEmbed.shape, device=rc.device)
         xWS = (invSembed * ivEmbed_wsOrig) @ gridEmbed.lattice.Rbasis.T
-        weights = smoothTheta(wsOrig.ws_boundary_distance(xWS))
+        weights = smoothTheta(wsOrig.boundary_distance(xWS))
         # --- normalize weights:
         weight_sum = torch.zeros(Sorig.prod(), device=rc.device)
         weight_sum.index_add_(0, iEquivOrig, weights)

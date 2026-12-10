@@ -76,7 +76,7 @@ def extend_grid(
     # Setup mapping between original and embedding meshes
     ivEmbed = gridEmbed.get_mesh("R", mine=True).reshape(-1, 3)
     diagSembedInv = torch.diag(1 / torch.tensor(gridEmbed.shape))
-    ivEmbed_wsOrig = wsEmbed.reduce_index(ivEmbed, Sembed)
+    ivEmbed_wsOrig = wsEmbed.wrap_mesh(ivEmbed, Sembed)
     ivEquivOrig = (ivEmbed_wsOrig + shifts) % Sorig[None, :]
     iEmbed = ivEmbed[:, 2] + Sembed[2] * (ivEmbed[:, 1] + Sembed[1] * ivEmbed[:, 0])
     iEquivOrig = ivEquivOrig[:, 2] + Sorig[2] * (
@@ -84,7 +84,7 @@ def extend_grid(
     )
     # Symmetrize points on boundary using weight function "smoothTheta"
     xWS = (1.0 * ivEmbed_wsOrig @ diagSembedInv) @ gridEmbed.lattice.Rbasis.T
-    weights = smoothTheta(wsOrig.ws_boundary_distance(xWS))
+    weights = smoothTheta(wsOrig.boundary_distance(xWS))
     bMap = torch.sparse_coo_tensor(
         np.array([iEquivOrig, iEmbed]), weights, device=rc.device
     )
