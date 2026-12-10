@@ -12,6 +12,7 @@ class WignerSeitz:
     edges: torch.Tensor  # Edges of Wigner-Seitz lattice (indices into vertices)
     vertices: torch.Tensor  # Vertices of Wigner-Seitz lattice (Cartesian coords)
     faces: torch.Tensor  # Face centers of Wigner-Seitz lattice (Cartesian coords)
+    faces_reduced: torch.Tensor  # Inversion-reduced version of `faces`
     tol: float  # Relative error threshold in detecting geometric properties
 
     def __init__(self, v_basis: torch.Tensor, tol: float = 1e-6) -> None:
@@ -37,6 +38,14 @@ class WignerSeitz:
         n_faces = len(self.faces)
         assert 6 <= n_faces <= 14
         assert n_faces % 2 == 0
+
+        # Find unique faces upto inversion:
+        errors, i_opposite = (self.faces[:, None] + self.faces).norm(dim=-1).min(dim=0)
+        assert torch.all(errors < tol)
+        i_self = torch.arange(n_faces, device=v_basis.device)
+        i_reduced = torch.where(i_opposite < i_self)[0]
+        assert len(i_reduced) * 2 == n_faces
+        self.faces_reduced = self.faces[i_reduced]
 
         # Compute vertices by 3-way intersection of planes
         i_face_triplets = get_combinations(n_faces, 3)
@@ -82,7 +91,7 @@ class WignerSeitz:
         changed = True
         while changed:
             changed = False
-            for face in self.faces:  # TO-DO: simplify by considering only half-faces
+            for face in self.faces_reduced:
                 # equation of plane given by plane . r == 1 (r in Cartesian coords):
                 plane = face * (2 / face.square().sum())
                 r_dot_f = r @ plane
