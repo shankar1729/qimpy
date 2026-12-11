@@ -3,7 +3,6 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from qimpy import log
 from qimpy.lattice import Lattice
 from qimpy.grid import Grid, FieldH, coulomb
 
@@ -90,27 +89,19 @@ class EwaldIsolated:
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
         lattice = self.lattice
-        Zprod = Z.view(-1, 1) * Z.view(1, -1)
+        Rbasis = lattice.Rbasis
         x = positions.view(-1, 1, 3) - positions.view(1, -1, 3)
-        log.info(f"Positions in Coulomb_Isolated.ewald: {positions}")
-        rVec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
-        log.info(f"Z (atomic charges in Coulomb_Isolated.ewald): {Z}")
-        r = rVec.norm(dim=-1)
-        rinv = torch.where(r == 0, 0, 1 / r)
-        E = 0.5 * torch.einsum("ij, ij -> ", Zprod, rinv)
-        log.info(f"r @ lattice.Rbasis shape: {(rVec @ lattice.Rbasis).shape}")
-        minus_dE_r_by_r = torch.einsum(
-            "ij, ij, ijk -> ik", Zprod, rinv**3, (rVec @ lattice.Rbasis)
-        )
-        if positions.requires_grad:
-            positions.grad += -minus_dE_r_by_r
-            torch.set_printoptions(19)
-            log.info(f"Forces in Coulomb_Isolated.ewald: {minus_dE_r_by_r}")
+        r_vec = x @ Rbasis.T  # Cartesian separations for all pairs
+        r = r_vec.norm(dim=-1)
+        r_inv = torch.where(r == 0, 0, 1 / r)
+        ZZ_by_r = Z[:, None] * r_inv * Z
+        E = 0.5 * ZZ_by_r.sum()
 
+        # Optional derivatives:
+        ZZ_by_r3 = ZZ_by_r * r_inv.square()
+        if positions.requires_grad:
+            positions.grad += -torch.einsum("ij, ija -> ia", ZZ_by_r3, r_vec @ Rbasis)
         if lattice.requires_grad:
-            real_sum_stress = 0.5 * torch.einsum(
-                "ij, ij, ija, ijb -> ab", Zprod, rinv**3, rVec, rVec
-            )
-            log.info(f"Stresses in Coulomb_Isolted.ewald: {real_sum_stress}")
-            lattice.grad -= real_sum_stress
+            stress = 0.5 * torch.einsum("ij, ija, ijb -> ab", ZZ_by_r3, r_vec, r_vec)
+            lattice.grad -= stress
         return E.detach()
