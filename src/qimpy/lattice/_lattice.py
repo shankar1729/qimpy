@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import cached_property
+
 import numpy as np
 import torch
 
@@ -14,6 +16,7 @@ from qimpy.io import (
     check_only_one_specified,
 )
 from ._lattice_systems import get_Rbasis
+from . import WignerSeitz
 
 
 class Lattice(TreeNode):
@@ -234,6 +237,8 @@ class Lattice(TreeNode):
                 change_center = (center - self.center).norm()
                 log.info(f"RMS change in center (fractional): {change_center:e}")
             self.center = center
+        self.__dict__.pop("wigner_seitz_cell", None)
+        self.__dict__.pop("brillouin_zone", None)
 
     def report(self, report_grad: bool) -> None:
         """Report lattice vectors, and optionally stress if `report_grad`."""
@@ -289,6 +294,14 @@ class Lattice(TreeNode):
                 self.grad = torch.zeros_like(self.Rbasis)
             else:
                 self.grad = torch.full_like(self.Rbasis, np.nan)
+
+    @cached_property
+    def wigner_seitz_cell(self) -> WignerSeitz:
+        return WignerSeitz(self.Rbasis.detach())
+
+    @cached_property
+    def brillouin_zone(self) -> WignerSeitz:
+        return WignerSeitz(self.Gbasis.detach())
 
 
 def check_perpendicular(

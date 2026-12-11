@@ -7,7 +7,7 @@ from . import Grid, FieldR
 from qimpy import rc, log
 from qimpy.mpi import DistributedSparseMatrix, TaskDivisionCustom
 from qimpy.symmetries import Symmetries
-from qimpy.lattice import Lattice, WignerSeitz
+from qimpy.lattice import Lattice
 
 
 class Embedder:
@@ -27,8 +27,8 @@ class Embedder:
             Original smaller grid before embedding
         """
         # Initialize larger embedding lattice and grid
-        dim_scale = np.where(grid_small.lattice.periodic, 1, 2)  # expand non-periodic
         lattice_small = grid_small.lattice
+        dim_scale = np.where(lattice_small.periodic, 1, 2)  # expand non-periodic
         lattice_large = Lattice(
             Rbasis=lattice_small.Rbasis * rc.from_np(dim_scale),
             periodic=lattice_small.periodic,
@@ -48,7 +48,7 @@ class Embedder:
 
         # Report embedding center in various coordinate systems:
         shape_small = torch.tensor(grid_small.shape, device=rc.device)
-        lattice_center = grid_small.lattice.center
+        lattice_center = lattice_small.center
         r_center = lattice_small.Rbasis @ lattice_center
         iv_center = torch.round(lattice_center * shape_small).to(torch.int)
         log.info("Integer grid location selected as the embedding center:")
@@ -58,7 +58,7 @@ class Embedder:
 
         # Map each point in large grid (viewed in its WS cell) to small grid:
         iv_large = grid_large.get_mesh("R", mine=False).reshape(-1, 3)
-        ws_large = WignerSeitz(grid_large.lattice.Rbasis)
+        ws_large = lattice_large.wigner_seitz_cell
         shape_large = torch.tensor(grid_large.shape, device=rc.device)
         iv_large_ws = ws_large.wrap_mesh(iv_large, shape_large)
         iv_small = (iv_large_ws + iv_center) % shape_small  # include shift to center
@@ -68,8 +68,8 @@ class Embedder:
         i_small = ravel_index(iv_small, shape_small)
 
         # Weight points smoothly based on smaller WS cell:
-        ws_small = WignerSeitz(grid_small.lattice.Rbasis)
-        r = (iv_large_ws / shape_large) @ grid_large.lattice.Rbasis.T
+        ws_small = lattice_small.wigner_seitz_cell
+        r = (iv_large_ws / shape_large) @ lattice_large.Rbasis.T
         weights = smooth_theta(ws_small.boundary_distance(r))  # 0 outside ws_small
 
         # Normalize weights to add up to 1 for each small grid point:
