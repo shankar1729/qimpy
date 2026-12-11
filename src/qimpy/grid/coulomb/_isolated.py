@@ -60,21 +60,12 @@ class KernelSpherical:
         grid = self.grid
         lattice = grid.lattice
         iG = grid.get_mesh("H").to(torch.double)
-        Gsq = (iG @ lattice.Gbasis.T).square().sum(dim=-1)
-        Gradius = torch.sqrt(Gsq) * self.radius
-        stress_prefac = torch.where(
-            Gsq == 0,
-            0,
-            (4 * np.pi)
-            * (2 * (1 - torch.cos(Gradius)) - Gradius * torch.sin(Gradius))
-            / (Gsq * Gsq),
-        )
-        stress_kernel = torch.einsum(
-            "ijk, ijka, ijkb -> abijk",
-            stress_prefac,
-            iG @ lattice.Gbasis.T,
-            iG @ lattice.Gbasis.T,
-        )
+        G = iG @ lattice.Gbasis.T
+        Gsq = G.square().sum(dim=-1)
+        GR = Gsq.sqrt() * self.radius
+        stress_prefac = (4 * np.pi) * (2 * (1 - GR.cos()) - GR * GR.sin()) / (Gsq * Gsq)
+        stress_prefac[Gsq == 0] = 0.0
+        stress_kernel = torch.einsum("..., ...a, ...b -> ab...", stress_prefac, G, G)
         stress_rho2 = FieldH(self.grid, data=(stress_kernel * rho2.data))
         return rho1 ^ stress_rho2
 
