@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from qimpy import log
 from qimpy.lattice import Lattice
 from qimpy.grid import Grid, FieldH, coulomb
 
@@ -40,15 +41,15 @@ class KernelSpherical:
         self.grid = grid
         if coul.radius:
             self.radius = coul.radius
+            method = "specified"
         else:
-            raise NotImplementedError  # TODO: determine in-radius
+            self.radius = grid.lattice.wigner_seitz_cell.in_radius()
+            method = "from Wigner-Seitz cell"
+        log.info(f"Spherical truncated kernel with radius {self.radius} ({method})")
         iG = grid.get_mesh("H").to(torch.double)
         Gsq = (iG @ grid.lattice.Gbasis.T).square().sum(dim=-1)
-        self._kernel = torch.where(
-            Gsq == 0.0,
-            2 * np.pi * (self.radius**2),
-            (4 * np.pi) * (1 - torch.cos(self.radius * torch.sqrt(Gsq))) / Gsq,
-        )
+        self._kernel = (4 * np.pi) * (1 - (self.radius * Gsq.sqrt()).cos()) / Gsq
+        self._kernel[Gsq == 0.0] = 2 * np.pi * (self.radius**2)
         self.G0_correction = 0.0
 
     def __call__(self, rho: FieldH) -> FieldH:

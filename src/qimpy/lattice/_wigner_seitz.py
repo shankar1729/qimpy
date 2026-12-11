@@ -111,6 +111,16 @@ class WignerSeitz:
         x_reduced = r_reduced @ torch.linalg.inv(self.v_basis).T  # to fractional coords
         return (shape * x_reduced).round().to(dtype=torch.int)  # to mesh coords
 
+    def in_radius(self, i_axis: int = -1) -> float:
+        """Calculate radius of in-sphere of Wigner-Seitz cell if `i_axis` < 0.
+        Otherwise, calculate radius of in-circle perpendicular to dimension `i_axis`.
+        """
+        faces = self.faces_reduced
+        if i_axis >= 0:
+            axis = self.v_basis[:, i_axis]
+            faces = faces[(faces @ axis).abs() < self.tol]
+        return 0.5 * faces.norm(dim=-1).min().item()
+
     def plot_boundary(self, ax, style: str = "k") -> None:
         """Visualize boundary on `ax` (must have 3D projection)."""
         edges = rc.to_np(self.edges)
