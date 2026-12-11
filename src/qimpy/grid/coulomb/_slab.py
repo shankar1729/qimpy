@@ -42,8 +42,7 @@ class KernelSlab:
     def __call__(self, rho: FieldH) -> FieldH:
         """Apply coulomb operator on charge density `rho`."""
         assert self.grid is rho.grid
-        result = FieldH(self.grid, data=(self._kernel * rho.data))
-        return result
+        return rho.convolve(self._kernel)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
         radius = self.radius
@@ -84,9 +83,7 @@ class KernelSlab:
                 ),
             )
         )
-
-        stress_rho2 = FieldH(self.grid, data=(stress_kernel * rho2.data))
-        return rho1 ^ stress_rho2
+        return rho1 ^ rho2.convolve(stress_kernel)
 
 
 class EwaldSlab:

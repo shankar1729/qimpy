@@ -25,7 +25,7 @@ class KernelPeriodic:
     def __call__(self, rho: FieldH) -> FieldH:
         """Apply coulomb operator on charge density `rho`."""
         assert self.grid is rho.grid
-        return FieldH(self.grid, data=(self._kernel * rho.data))
+        return rho.convolve(self._kernel)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
         """Return stress due to Coulomb interaction between `rho1` and `rho2`.
@@ -39,8 +39,7 @@ class KernelPeriodic:
             * G[None]
             * G[:, None]
         )
-        stress_rho2 = FieldH(self.grid, data=(stress_kernel * rho2.data))
-        return rho1 ^ stress_rho2
+        return rho1 ^ rho2.convolve(stress_kernel)
 
 
 class EwaldPeriodic:

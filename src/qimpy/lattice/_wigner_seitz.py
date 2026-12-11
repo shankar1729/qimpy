@@ -98,7 +98,7 @@ class WignerSeitz:
                 outside = r_dot_f.abs() > (1 + tol)
                 if not torch.any(outside):
                     continue
-                r[outside] -= torch.floor(0.5 * (1 + r_dot_f[outside, None])) * face
+                r[outside] -= (0.5 * (1 + r_dot_f[outside][..., None])).floor() * face
                 changed = True
         return r
 

@@ -3,9 +3,9 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from qimpy import log
+from qimpy import log, rc
 from qimpy.lattice import Lattice
-from qimpy.grid import Grid, FieldH, coulomb
+from qimpy.grid import Grid, FieldH, FieldR, coulomb
 
 
 class KernelIsolated:
@@ -18,11 +18,32 @@ class KernelIsolated:
     def __init__(self, coul: coulomb.Coulomb, grid: Grid) -> None:
         self.grid = grid
         self.G0_correction = 0.0
-        raise NotImplementedError
+
+        # Determine optimal range separation for kernel calculation:
+        lattice = grid.lattice
+        ws = lattice.wigner_seitz_cell
+        grid_shape_t = torch.tensor(grid.shape, device=rc.device)
+        Gnyq = np.pi * (grid_shape_t / lattice.Rbasis.norm(dim=0)).min().item()
+        sigma = np.sqrt(ws.in_radius() / Gnyq)
+        log.info(f"Constructing isolated kernel with range separation width {sigma:.6}")
+
+        # Construct real space part of kernel:
+        r = ws.wrap((grid.get_mesh("R") / grid_shape_t) @ lattice.Rbasis.T).norm(dim=-1)
+        eta = np.sqrt(0.5) / sigma
+        kernel_real = torch.special.erf(eta * r) / r
+        kernel_real[r < ws.tol] = (2 / np.sqrt(np.pi)) * eta
+        self._kernel = (~FieldR(grid, data=kernel_real)).data * lattice.volume
+
+        # Add reciprocal space part of kernel:
+        iG = grid.get_mesh("H").to(torch.double)
+        Gsq = (iG @ grid.lattice.Gbasis.T).square().sum(dim=-1)
+        kernel_recip = (-4 * np.pi) * torch.special.expm1((-0.5 * sigma**2) * Gsq) / Gsq
+        kernel_recip[Gsq == 0.0] = 2 * np.pi * sigma**2
+        self._kernel += kernel_recip
 
     def __call__(self, rho: FieldH) -> FieldH:
         assert self.grid is rho.grid
-        raise NotImplementedError
+        return rho.convolve(self._kernel)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
         raise NotImplementedError
@@ -54,8 +75,7 @@ class KernelSpherical:
 
     def __call__(self, rho: FieldH) -> FieldH:
         assert self.grid is rho.grid
-        result = FieldH(self.grid, data=(self._kernel * rho.data))
-        return result
+        return rho.convolve(self._kernel)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
         grid = self.grid
@@ -67,8 +87,7 @@ class KernelSpherical:
         stress_prefac = (4 * np.pi) * (2 * (1 - GR.cos()) - GR * GR.sin()) / (Gsq * Gsq)
         stress_prefac[Gsq == 0] = 0.0
         stress_kernel = torch.einsum("..., ...a, ...b -> ab...", stress_prefac, G, G)
-        stress_rho2 = FieldH(self.grid, data=(stress_kernel * rho2.data))
-        return rho1 ^ stress_rho2
+        return rho1 ^ rho2.convolve(stress_kernel)
 
 
 class EwaldIsolated:
