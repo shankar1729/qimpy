@@ -68,11 +68,11 @@ class KernelSpherical:
         else:
             self.radius = grid.lattice.wigner_seitz_cell.in_radius()
             method = "from Wigner-Seitz cell"
-        log.info(f"Spherical truncated kernel with radius {self.radius} ({method})")
+        log.info(f"Spherical truncated kernel with radius {self.radius:.5} ({method})")
         iG = grid.get_mesh("H").to(torch.double)
         Gsq = (iG @ grid.lattice.Gbasis.T).square().sum(dim=-1)
-        self._kernel = (4 * np.pi) * (1 - (self.radius * Gsq.sqrt()).cos()) / Gsq
-        self._kernel[Gsq == 0.0] = 2 * np.pi * (self.radius**2)
+        j0 = special.jl_by_xl(0, 0.5 * self.radius * Gsq.sqrt())[0]
+        self._kernel = (2 * np.pi * (self.radius**2)) * j0.square()
         self.G0_correction = 0.0
 
     def __call__(self, rho: FieldH) -> FieldH:
@@ -85,9 +85,8 @@ class KernelSpherical:
         iG = grid.get_mesh("H").to(torch.double)
         G = iG @ lattice.Gbasis.T
         Gsq = G.square().sum(dim=-1)
-        GR = Gsq.sqrt() * self.radius
-        stress_prefac = (4 * np.pi) * (2 * (1 - GR.cos()) - GR * GR.sin()) / (Gsq * Gsq)
-        stress_prefac[Gsq == 0] = 0.0
+        j0, j1_by_x = special.jl_by_xl(1, 0.5 * self.radius * Gsq.sqrt())
+        stress_prefac = (np.pi * (self.radius**4)) * j0 * j1_by_x
         stress_kernel = torch.einsum("..., ...a, ...b -> ab...", stress_prefac, G, G)
         return rho1 ^ rho2.convolve(stress_kernel)
 
