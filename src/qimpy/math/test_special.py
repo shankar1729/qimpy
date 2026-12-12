@@ -32,17 +32,6 @@ def test_jl(plt=None):
 
 
 @pytest.mark.mpi_skip
-def test_erf_by_x(plt=None):
-    x = torch.logspace(-5, -4, 1000, device=rc.device)
-    ref = torch.special.erf(x) / x
-    test = special.erf_by_x(x)
-    err = (test - ref).abs()
-    if plt is not None:
-        plt.plot(rc.to_np(x), rc.to_np(err), label="erf($x$)/$x$")
-    assert torch.all(err < 3e-16)
-
-
-@pytest.mark.mpi_skip
 def test_erf_by_x_prime_by_x(plt=None):
     x = torch.logspace(-5, -4, 1000, device=rc.device)
     ref = ((2.0 / np.sqrt(np.pi)) * x * (-(x**2)).exp() - torch.special.erf(x)) / (x**3)
@@ -51,7 +40,19 @@ def test_erf_by_x_prime_by_x(plt=None):
     err = (test - ref).abs() * err_scale
     if plt is not None:
         plt.plot(rc.to_np(x), rc.to_np(err), label="(1/$x$) d(erf($x$)/$x$)/d$x$")
-    assert torch.all(err < 4e-16)
+    assert torch.all(err < 3e-16)
+
+
+@pytest.mark.mpi_skip
+def test_expm1_by_x_prime(plt=None):
+    x = torch.logspace(-5, -4, 1000, device=rc.device)
+    ref = (torch.exp(x) * x - torch.expm1(x)) / x.square()
+    test = special.expm1_by_x_prime(x)
+    err_scale = x.abs().clip(max=1)  # always used multiplied by x
+    err = (test - ref).abs() * err_scale
+    if plt is not None:
+        plt.plot(rc.to_np(x), rc.to_np(err), label="d((exp($x$)-1)/$x$)/d$x$")
+    assert torch.all(err < 3e-16)
 
 
 def main():
@@ -60,8 +61,8 @@ def main():
     log_config()
     rc.init()
     test_jl(plt)
-    test_erf_by_x(plt)
     test_erf_by_x_prime_by_x(plt)
+    test_expm1_by_x_prime(plt)
     plt.xscale("log")
     plt.yscale("log")
     plt.ylim(1e-17, None)

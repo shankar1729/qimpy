@@ -53,13 +53,7 @@ TWO_BY_SQRT_PI = 2 / np.sqrt(np.pi)
 
 def erf_by_x(x: torch.Tensor) -> torch.Tensor:
     """Compute erf(x)/x with x ~ 0 handled properly."""
-    result = erf(x) / x
-
-    # Replace by Taylor series for small x:
-    sel = torch.where(x.abs() < 1.0e-4)
-    x_sq_sel = x[sel].square()
-    result[sel] = TWO_BY_SQRT_PI * (1.0 + x_sq_sel * (-1 / 3))
-    return result
+    return torch.where(x == 0.0, TWO_BY_SQRT_PI, erf(x) / x)
 
 
 def erf_by_x_prime_by_x(x: torch.Tensor) -> torch.Tensor:
@@ -70,4 +64,20 @@ def erf_by_x_prime_by_x(x: torch.Tensor) -> torch.Tensor:
     # Replace by Taylor series for small x:
     sel = torch.where(x_sq < 1.0e-8)
     result[sel] = TWO_BY_SQRT_PI * (-2 / 3)
+    return result
+
+
+def expm1_by_x(x: torch.Tensor) -> torch.Tensor:
+    """Compute (exp(x) - 1)/x with x ~ 0 handled properly."""
+    return torch.where(x == 0.0, 1.0, torch.expm1(x) / x)
+
+
+def expm1_by_x_prime(x: torch.Tensor) -> torch.Tensor:
+    """Compute d((exp(x) - 1)/x)/dx with x ~ 0 handled properly."""
+    result = (1 + expm1_by_x(x) * (x - 1)) / x
+
+    # Replace by Taylor series for small x:
+    sel = torch.where(x.abs() < 1.0e-4)
+    x_sel = x[sel]
+    result[sel] = 0.5 + x_sel * (1 / 3 + x_sel * (1 / 8))
     return result

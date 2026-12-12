@@ -32,6 +32,7 @@ class Embedder:
         lattice_large = Lattice(
             Rbasis=lattice_small.Rbasis * rc.from_np(dim_scale),
             periodic=lattice_small.periodic,
+            compute_stress=lattice_small.compute_stress,
         )
         grid_large = Grid(
             lattice=lattice_large,

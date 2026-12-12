@@ -34,21 +34,31 @@ class KernelIsolated:
         r = r_vec.norm(dim=-1)
         eta = np.sqrt(0.5) / sigma
         kernel_real = special.erf_by_x(eta * r) * (eta * lattice.volume)
-        self._kernel = (~FieldR(grid, data=kernel_real)).data
+        self._kernel = (~FieldR(grid, data=kernel_real)).data.real
+        if lattice.compute_stress:
+            prefac = special.erf_by_x_prime_by_x(eta * r) * ((eta**3) * lattice.volume)
+            kernel_real = torch.einsum("..., ...a, ...b -> ab...", prefac, r_vec, r_vec)
+            self._stress_kernel = (~FieldR(grid, data=kernel_real)).data.real
+            # Add volume derivative contribution to diagonal:
+            self._stress_kernel.diagonal(dim1=0, dim2=1).add_(self._kernel[..., None])
 
         # Add reciprocal space part of kernel:
-        iG = grid.get_mesh("H").to(torch.double)
-        Gsq = (iG @ grid.lattice.Gbasis.T).square().sum(dim=-1)
-        kernel_recip = (-4 * np.pi) * torch.special.expm1((-0.5 * sigma**2) * Gsq) / Gsq
-        kernel_recip[Gsq == 0.0] = 2 * np.pi * sigma**2
+        G = grid.get_mesh("H").to(torch.double) @ grid.lattice.Gbasis.T
+        minus_sigmaG_sq = (-0.5 * sigma**2) * G.square().sum(dim=-1)
+        kernel_recip = (2 * np.pi * sigma**2) * special.expm1_by_x(minus_sigmaG_sq)
         self._kernel += kernel_recip
+        if lattice.compute_stress:
+            prefac = (2 * np.pi * sigma**4) * special.expm1_by_x_prime(minus_sigmaG_sq)
+            self._stress_kernel += torch.einsum(
+                "..., ...a, ...b -> ab...", prefac, G, G
+            )
 
     def __call__(self, rho: FieldH) -> FieldH:
         assert self.grid is rho.grid
         return rho.convolve(self._kernel)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
-        raise NotImplementedError
+        return rho1 ^ rho2.convolve(self._stress_kernel)
 
 
 class KernelSpherical:
@@ -69,8 +79,8 @@ class KernelSpherical:
             self.radius = grid.lattice.wigner_seitz_cell.in_radius()
             method = "from Wigner-Seitz cell"
         log.info(f"Spherical truncated kernel with radius {self.radius:.5} ({method})")
-        iG = grid.get_mesh("H").to(torch.double)
-        Gsq = (iG @ grid.lattice.Gbasis.T).square().sum(dim=-1)
+        G = grid.get_mesh("H").to(torch.double) @ grid.lattice.Gbasis.T
+        Gsq = G.square().sum(dim=-1)
         j0 = special.jl_by_xl(0, 0.5 * self.radius * Gsq.sqrt())[0]
         self._kernel = (2 * np.pi * (self.radius**2)) * j0.square()
         self.G0_correction = 0.0
@@ -81,9 +91,7 @@ class KernelSpherical:
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
         grid = self.grid
-        lattice = grid.lattice
-        iG = grid.get_mesh("H").to(torch.double)
-        G = iG @ lattice.Gbasis.T
+        G = grid.get_mesh("H").to(torch.double) @ grid.lattice.Gbasis.T
         Gsq = G.square().sum(dim=-1)
         j0, j1_by_x = special.jl_by_xl(1, 0.5 * self.radius * Gsq.sqrt())
         stress_prefac = (np.pi * (self.radius**4)) * j0 * j1_by_x
