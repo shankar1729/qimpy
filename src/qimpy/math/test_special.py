@@ -5,7 +5,7 @@ from scipy.special import spherical_jn
 
 from qimpy import rc, log
 from qimpy.io import log_config
-from .spherical_bessel import jl_by_xl
+from . import special
 
 
 @pytest.mark.mpi_skip
@@ -13,7 +13,7 @@ def test_jl(plt=None):
     x = np.logspace(-3, 3, 6000)
     l_max = 6
     jl_ref = [spherical_jn(l, x) / (x**l) for l in range(l_max + 1)]
-    jl_test = jl_by_xl(l_max, torch.tensor(x, device=rc.device)).to(rc.cpu)
+    jl_test = rc.to_np(special.jl_by_xl(l_max, rc.from_np(x)))
     err_mean_all = 0.0
     err_max_all = 0.0
     for l in range(l_max + 1):
@@ -31,14 +31,40 @@ def test_jl(plt=None):
     assert err_max_all <= 2e-15
 
 
+@pytest.mark.mpi_skip
+def test_erf_by_x(plt=None):
+    x = torch.logspace(-5, -4, 1000, device=rc.device)
+    ref = torch.special.erf(x) / x
+    test = special.erf_by_x(x)
+    err = (test - ref).abs()
+    if plt is not None:
+        plt.plot(rc.to_np(x), rc.to_np(err), label="erf($x$)/$x$")
+    assert torch.all(err < 3e-16)
+
+
+@pytest.mark.mpi_skip
+def test_erf_by_x_prime_by_x(plt=None):
+    x = torch.logspace(-5, -4, 1000, device=rc.device)
+    ref = ((2.0 / np.sqrt(np.pi)) * x * (-(x**2)).exp() - torch.special.erf(x)) / (x**3)
+    test = special.erf_by_x_prime_by_x(x)
+    err_scale = x.square().clip(max=1)  # always used multiplied by x^2
+    err = (test - ref).abs() * err_scale
+    if plt is not None:
+        plt.plot(rc.to_np(x), rc.to_np(err), label="(1/$x$) d(erf($x$)/$x$)/d$x$")
+    assert torch.all(err < 4e-16)
+
+
 def main():
-    """Invoke test_jl with plots and per-l errors."""
     import matplotlib.pyplot as plt
 
     log_config()
     rc.init()
     test_jl(plt)
+    test_erf_by_x(plt)
+    test_erf_by_x_prime_by_x(plt)
     plt.xscale("log")
+    plt.yscale("log")
+    plt.ylim(1e-17, None)
     plt.legend()
     plt.show()
 

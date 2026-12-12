@@ -1,8 +1,11 @@
-"""Calculate spherical Bessel functions."""
+"""Calculate special functions (beyond those in `torch.special`)."""
+
 # List exported symbols for doc generation
 __all__ = ["jl_by_xl"]
 
 import torch
+from torch.special import erf
+import numpy as np
 
 
 def jl_by_xl(l_max: int, x: torch.Tensor) -> torch.Tensor:
@@ -25,9 +28,9 @@ def jl_by_xl(l_max: int, x: torch.Tensor) -> torch.Tensor:
         taylor_prefac /= 2 * l + 1
         term = torch.full_like(x_sel, taylor_prefac)  # first non-zero term
         series = term.clone().detach()
-        x_sel_sq = x_sel * x_sel
+        x_sq_sel = x_sel.square()
         for i in range(1, 9 + 2 * l):
-            term *= x_sel_sq * (-0.25 / (i * (i + l + 0.5)))
+            term *= x_sq_sel * (-0.25 / (i * (i + l + 0.5)))
             series += term
         result_l[sel] = series
 
@@ -37,13 +40,34 @@ def jl_by_xl(l_max: int, x: torch.Tensor) -> torch.Tensor:
         if l == 0:
             result_l[sel] = torch.sin(x_sel) / x_sel  # j_0(x)
         elif l == 1:
-            result_l[sel] = (
-                result[0][sel] - torch.cos(x_sel)  # j_0(x) = sin(x)/x from before
-            ) / (
-                x_sel * x_sel
-            )  # to j_1/x
+            result_l[sel] = (result[0][sel] - torch.cos(x_sel)) / x_sel.square()
         else:
             result_l[sel] = ((2 * l - 1) * result[l - 1][sel] - result[l - 2][sel]) / (
-                x_sel * x_sel
+                x_sel.square()
             )  # j_l/x^l by recursion for l>1
+    return result
+
+
+TWO_BY_SQRT_PI = 2 / np.sqrt(np.pi)
+
+
+def erf_by_x(x: torch.Tensor) -> torch.Tensor:
+    """Compute erf(x)/x with x ~ 0 handled properly."""
+    result = erf(x) / x
+
+    # Replace by Taylor series for small x:
+    sel = torch.where(x.abs() < 1.0e-4)
+    x_sq_sel = x[sel].square()
+    result[sel] = TWO_BY_SQRT_PI * (1.0 + x_sq_sel * (-1 / 3))
+    return result
+
+
+def erf_by_x_prime_by_x(x: torch.Tensor) -> torch.Tensor:
+    """Compute (1/x) d(erf(x)/x)/dx with x ~ 0 handled properly."""
+    x_sq = x.square()
+    result = (TWO_BY_SQRT_PI * x * torch.exp(-x_sq) - erf(x)) / (x * x_sq)
+
+    # Replace by Taylor series for small x:
+    sel = torch.where(x_sq < 1.0e-8)
+    result[sel] = TWO_BY_SQRT_PI * (-2 / 3)
     return result

@@ -1,4 +1,5 @@
 """Math functions extending the core torch set."""
+
 # List exported symbols for doc generation
 __all__ = (
     "prime_factorization",
@@ -12,7 +13,7 @@ __all__ = (
     "ortho_matrix",
     "eighg",
     "spherical_harmonics",
-    "spherical_bessel",
+    "special",
     "quintic_spline",
     "random",
     "RadialFunction",
@@ -28,5 +29,5 @@ from ._linalg import (
     ortho_matrix,
     eighg,
 )
-from . import spherical_harmonics, spherical_bessel, quintic_spline, random
+from . import spherical_harmonics, special, quintic_spline, random
 from ._radial_function import RadialFunction

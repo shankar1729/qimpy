@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from qimpy import log, rc
+from qimpy.math import special
 from qimpy.lattice import Lattice
 from qimpy.grid import Grid, FieldH, FieldR, coulomb
 
@@ -13,6 +14,7 @@ class KernelIsolated:
 
     grid: Grid
     _kernel: torch.Tensor  # Coulomb kernel
+    _stress_kernel: torch.Tensor  # Lattice derivative kernel (only if compute_stress)
     G0_correction: float  #: G=0 correction to kernel for ion width
 
     def __init__(self, coul: coulomb.Coulomb, grid: Grid) -> None:
@@ -28,11 +30,11 @@ class KernelIsolated:
         log.info(f"Constructing isolated kernel with range separation width {sigma:.6}")
 
         # Construct real space part of kernel:
-        r = ws.wrap((grid.get_mesh("R") / grid_shape_t) @ lattice.Rbasis.T).norm(dim=-1)
+        r_vec = ws.wrap((grid.get_mesh("R") / grid_shape_t) @ lattice.Rbasis.T)
+        r = r_vec.norm(dim=-1)
         eta = np.sqrt(0.5) / sigma
-        kernel_real = torch.special.erf(eta * r) / r
-        kernel_real[r < ws.tol] = (2 / np.sqrt(np.pi)) * eta
-        self._kernel = (~FieldR(grid, data=kernel_real)).data * lattice.volume
+        kernel_real = special.erf_by_x(eta * r) * (eta * lattice.volume)
+        self._kernel = (~FieldR(grid, data=kernel_real)).data
 
         # Add reciprocal space part of kernel:
         iG = grid.get_mesh("H").to(torch.double)

@@ -4,7 +4,7 @@ import torch.distributed as dist
 
 from qimpy import log
 from qimpy.mpi import TaskDivision
-from . import spherical_bessel, quintic_spline
+from . import special, quintic_spline
 
 
 class RadialFunction:
@@ -96,7 +96,7 @@ class RadialFunction:
 
         # Perform transform for each l:
         f_tilde = torch.empty((f.shape[0], nG), device=f.device)
-        jl_by_Grl = spherical_bessel.jl_by_xl(l_max, r.outer(G))
+        jl_by_Grl = special.jl_by_xl(l_max, r.outer(G))
         for l_i in range(0, l_max + 1):
             sel = torch.where(l == l_i)[0]
             f_tilde[sel] = (f[sel] * (r ** (2 * l_i)) * wr) @ jl_by_Grl[l_i]
