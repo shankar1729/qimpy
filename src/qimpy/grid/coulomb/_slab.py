@@ -14,30 +14,20 @@ class KernelSlab:
 
     grid: Grid
     i_dir: int  # Truncated direction (zero-based indexing)
-    radius: float  # Range of truncation
+    radius: float  # Range of truncation (always = half the truncated direction)
     _kernel: torch.Tensor  # Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb, i_dir: int, grid: Grid) -> None:
+    def __init__(self, i_dir: int, grid: Grid) -> None:
         """Initialize truncated coulomb calculation"""
         self.grid = grid
         self.i_dir = i_dir
-        if coul.radius:
-            self.radius = coul.radius
-        else:
-            self.radius = grid.lattice.Rbasis[:, i_dir].norm() * 0.5
-        iG = grid.get_mesh("H").to(torch.double)
-        Gi = iG @ grid.lattice.Gbasis.T
-        Gsqi = Gi.square()
-        Gsq = Gsqi.sum(dim=-1)
-        Gplane = torch.sqrt(Gsq - Gsqi[..., i_dir])
-        self._kernel = torch.where(
-            Gsq == 0.0,
-            -2 * np.pi * self.radius**2,
-            (4 * np.pi)
-            * (1 - torch.exp(-Gplane * self.radius) * torch.cos(np.pi * iG[..., i_dir]))
-            / Gsq,
-        )
+        self.radius = grid.lattice.Rbasis[:, i_dir].norm() * 0.5
+        Gsq, iG_perp, iG_plane = self._get_G_components(i_dir)
+        G_plane = (iG_plane @ grid.lattice.Gbasis.T).norm(dim=-1)
+        aniso = 1 - torch.exp(-G_plane * self.radius) * torch.cos(np.pi * iG_perp)
+        self._kernel = (4 * np.pi) * aniso / Gsq
+        self._kernel[Gsq == 0.0] = -2 * np.pi * self.radius**2  # regularization
         self.G0_correction = 0.0
 
     def __call__(self, rho: FieldH) -> FieldH:
@@ -47,44 +37,37 @@ class KernelSlab:
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
         radius = self.radius
-        iG = self.grid.get_mesh("H").to(torch.double)
-        G = self.grid.get_mesh("H").to(torch.double) @ self.grid.lattice.Gbasis.T
-        Gplane = G.clone()
-        Gplane[..., self.i_dir] = 0  # Set perpendicular direction elements to zero
+        Gbasis = self.grid.lattice.Gbasis
+        Gsq, iG_perp, iG_plane = self._get_G_components(self.i_dir)
+        Gsq_inv = torch.where(Gsq == 0.0, 0.0, 1 / Gsq)
+        G_plane = (iG_plane @ Gbasis.T).norm(dim=-1)
+        G_plane_inv = torch.where(G_plane == 0.0, 0.0, 1 / G_plane)
 
-        iGplane = iG.clone()
-        iGplane[..., self.i_dir] = 0  # Set perpendicular direction elements to zero
+        # Compute planar part of stress kernel in fractional coordinates:
+        exp_cos = torch.exp(-G_plane * radius) * torch.cos(np.pi * iG_perp)
+        combo = 2 * (1 - exp_cos) * Gsq_inv
+        prefac = (4 * np.pi) * Gsq_inv * (combo - exp_cos * radius * G_plane_inv)
+        kernel = torch.einsum("..., ...a, ...b -> ab...", prefac, iG_plane, iG_plane)
 
-        iGperp = iG[..., self.i_dir]
-        Gplaneabs = (Gplane.square().sum(dim=-1)).sqrt()
-        Gplaneabsinv = torch.where(Gplaneabs == 0, 0, 1 / Gplaneabs)
-        Gsq = G.square().sum(dim=-1)
+        # Set normal component:
+        R_by_Gi_sq = radius / Gbasis[..., self.i_dir].square().sum().item()
+        prefac = Gsq_inv * (combo * iG_perp.square() + R_by_Gi_sq * exp_cos * G_plane)
+        prefac[Gsq == 0.0] = -(radius * R_by_Gi_sq)
+        kernel[self.i_dir, self.i_dir] = (4 * np.pi) * prefac
 
-        expCosTerm = torch.exp(-Gplaneabs * radius) * torch.cos(np.pi * iGperp)
-        Gsqinv = torch.where(Gsq == 0, 0, 1 / Gsq)
-        prefac1 = 2 * (1 - expCosTerm) * Gsqinv
-        stress_kernel = torch.einsum(
-            "ijk, ijkl, ijkm->lmijk",
-            4 * np.pi * Gsqinv * (prefac1 - expCosTerm * radius * Gplaneabsinv),
-            Gplane,
-            Gplane,
-        )
-        GGT_idir_idir = self.grid.lattice.Gbasis[self.i_dir, self.i_dir] ** 2
-
-        stress_kernel[self.i_dir, self.i_dir, ...] = (
-            4
-            * np.pi
-            * torch.where(
-                Gsq == 0,
-                -(radius**2),
-                Gsqinv
-                * (
-                    prefac1 * GGT_idir_idir * iG[..., self.i_dir] ** 2
-                    + expCosTerm * radius * Gplaneabs
-                ),
-            )
-        )
+        # Convert to Cartesian:
+        stress_kernel = torch.einsum("ab..., ca, db -> cd...", kernel, Gbasis, Gbasis)
         return rho1 ^ rho2.convolve(stress_kernel)
+
+    def _get_G_components(
+        self, i_dir: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Calculate Gsq, iG_perp and iG_plane."""
+        iG = self.grid.get_mesh("H").to(torch.double)
+        Gsq = (iG @ self.grid.lattice.Gbasis.T).square().sum(dim=-1)
+        iG_perp = iG[..., i_dir].clone()  # separate out slab normal direction
+        iG[..., i_dir] = 0.0  # now project it out, so that iG = iG_plane
+        return Gsq, iG_perp, iG
 
 
 class EwaldSlab:

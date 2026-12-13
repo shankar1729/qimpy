@@ -135,7 +135,7 @@ class Coulomb(TreeNode):
             self.ewald = EwaldPeriodic(lattice, self.n_ions)
         elif n_periodic == 2:
             i_dir = 3 - sum(i_periodic)  # only truncated direction
-            self.kernel = KernelSlab(self, i_dir, grid_kernel)
+            self.kernel = KernelSlab(i_dir, grid_kernel)
             self.ewald = EwaldSlab(lattice, i_dir)
         elif n_periodic == 1:
             i_dir = i_periodic[0]  # only periodic direction
