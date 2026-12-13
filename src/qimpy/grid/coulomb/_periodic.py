@@ -65,6 +65,7 @@ class EwaldPeriodic:
             self.sigma,
             lattice.Rbasis,
             lattice.Gbasis,
+            lattice.periodic,
             include_margin=True,
             exclude_zero=False,
         )
@@ -72,6 +73,7 @@ class EwaldPeriodic:
             1.0 / self.sigma,  # flip sigma <-> 1/sigma for reciprocal
             lattice.Gbasis,  # flip R <-> G for reciprocal
             lattice.Rbasis,  # flip R <-> G for reciprocal
+            lattice.periodic,
             include_margin=False,
             exclude_zero=True,
         )
@@ -144,32 +146,40 @@ def get_mesh(
     sigma: float,
     Rbasis: torch.Tensor,
     Gbasis: torch.Tensor,
+    periodic: tuple[bool, bool, bool],
     include_margin: bool,
     exclude_zero: bool,
 ) -> torch.Tensor:
     """Create mesh to cover non-negligible terms of Gaussian with width `sigma`.
     The mesh is integral in the coordinates specified by `Rbasis`,
     with `Gbasis` being the corresponding reciprocal basis.
+    Mesh only spans directions that have `periodic` set to True.
     Negligible is defined at double precision using `N_SIGMAS_PER_WIDTH`.
     Optionally, include a margin of 1 in grid units if `include_margin`.
     Optionally, exclude the zero (origin) point if `exclude_zero`."""
     Rcut = coulomb.N_SIGMAS_PER_WIDTH * sigma
 
     # Create parallelopiped mesh:
-    RlengthInv = Gbasis.norm(dim=0).to(rc.cpu) / (2 * np.pi)
-    Ncut = 1 + torch.ceil(Rcut * RlengthInv).to(torch.int)
-    iRgrids = tuple(
+    R_length_inv = Gbasis.norm(dim=0).to(rc.cpu) / (2 * np.pi)
+    periodic_t = torch.tensor(periodic, device=rc.device)
+    Ncut = torch.where(periodic_t, 1 + torch.ceil(Rcut * R_length_inv).to(torch.int), 0)
+    iR_grids = tuple(
         torch.arange(-N, N + 1, device=rc.device, dtype=torch.double) for N in Ncut
     )
-    iR = torch.stack(torch.meshgrid(*iRgrids, indexing="ij")).flatten(1).T
+    iR = torch.stack(torch.meshgrid(*iR_grids, indexing="ij")).flatten(1).T
     if exclude_zero:
         iR = iR[torch.where(iR.abs().sum(dim=-1))[0]]
 
     # Add margin mesh:
-    marginGrid = torch.tensor([-1, 0, +1] if include_margin else [0], device=rc.device)
-    iMargin = torch.stack(torch.meshgrid([marginGrid] * 3, indexing="ij")).flatten(1).T
-    iRmargin = iR[None, ...] + iMargin[:, None, :]
+    margin_grids = [
+        torch.tensor(
+            [-1, 0, +1] if (include_margin and periodic_i) else [0], device=rc.device
+        )
+        for periodic_i in periodic
+    ]
+    i_margin = torch.stack(torch.meshgrid(*margin_grids, indexing="ij")).flatten(1).T
+    iR_margin = iR[None, ...] + i_margin[:, None, :]
 
     # Select points within Rcut (including margin):
-    RmagMin = (iRmargin @ Rbasis.T).norm(dim=-1).min(dim=0)[0]
+    RmagMin = (iR_margin @ Rbasis.T).norm(dim=-1).min(dim=0)[0]
     return iR[torch.where(RmagMin <= Rcut)[0]]

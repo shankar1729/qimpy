@@ -3,9 +3,10 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from qimpy import log, rc
+from qimpy import log
 from qimpy.lattice import Lattice
 from qimpy.grid import Grid, FieldH, coulomb
+from ._periodic import get_mesh
 
 
 class KernelSlab:
@@ -101,14 +102,18 @@ class EwaldSlab:
         self.i_dir = i_dir
         self.area = lattice.volume / lattice.Rbasis[:, i_dir].norm().item()
 
-        # Calculate the Gaussian width for the Ewald sums:
+        # Determine optimum gaussian width for 2D Ewald sums:
+        # The number of reciprocal cells scales with area and real space ones as 1/area.
+        # Also accounts for the reciprocal sum having 5 times as many special function
+        # calls per term as the real space sum.
         self.sigma = (5 * (self.area / (2 * np.pi)) ** 2) ** (1.0 / 4)
 
+        # Create real and reciprocal space meshes:
         self.iR = get_mesh(
             self.sigma,
             lattice.Rbasis,
             lattice.Gbasis,
-            i_dir,
+            lattice.periodic,
             include_margin=True,
             exclude_zero=False,
         )
@@ -116,11 +121,10 @@ class EwaldSlab:
             1.0 / self.sigma,  # flip sigma <-> 1/sigma for reciprocal
             lattice.Gbasis,  # flip R <-> G for reciprocal
             lattice.Rbasis,  # flip R <-> G for reciprocal
-            i_dir,
+            lattice.periodic,
             include_margin=False,
             exclude_zero=True,
         )
-
         log.info(
             f"Ewald:  sigma: {self.sigma:f}"
             f"  nR: {self.iR.shape[0]}  nG: {self.iG.shape[0]}"
@@ -263,39 +267,3 @@ class EwaldSlab:
             lattice.grad += reciprocal_sum_stress_vol
             lattice.grad += reciprocal_sum_stress_nonvol
         return E
-
-
-def get_mesh(
-    sigma: float,
-    Rbasis: torch.Tensor,
-    Gbasis: torch.Tensor,
-    i_dir: int,
-    include_margin: bool,
-    exclude_zero: bool,
-) -> torch.Tensor:
-    """Create mesh to cover non-negligible terms of Gaussian with width `sigma`.
-    The mesh is integral in the coordinates specified by `Rbasis`,
-    with `Gbasis` being the corresponding reciprocal basis.
-    Negligible is defined at double precision using `coulomb.N_SIGMAS_PER_WIDTH`.
-    Optionally, include a margin of 1 in grid units if `include_margin`.
-    Optionally, exclude the zero (origin) point if `exclude_zero`."""
-    Rcut = coulomb.N_SIGMAS_PER_WIDTH * sigma
-
-    # Create parallelopiped mesh:
-    RlengthInv = Gbasis.norm(dim=0).to(rc.cpu) / (2 * np.pi)
-    Ncut = 1 + torch.ceil(Rcut * RlengthInv).to(torch.int)
-    Ncut[i_dir] = 0  # Do not sum over truncated direction
-    iRgrids = tuple(
-        torch.arange(-N, N + 1, device=rc.device, dtype=torch.double) for N in Ncut
-    )
-    iR = torch.stack(torch.meshgrid(*iRgrids, indexing="ij")).flatten(1).T
-    if exclude_zero:
-        iR = iR[torch.where(iR.abs().sum(dim=-1))[0]]
-    # Add margin mesh:
-    marginGrid = torch.tensor([-1, 0, +1] if include_margin else [0], device=rc.device)
-    iMargin = torch.stack(torch.meshgrid([marginGrid] * 3, indexing="ij")).flatten(1).T
-    iRmargin = iR[None, ...] + iMargin[:, None, :]
-
-    # Select points within Rcut (including margin):
-    RmagMin = (iRmargin @ Rbasis.T).norm(dim=-1).min(dim=0)[0]
-    return iR[torch.where(RmagMin <= Rcut)[0]]
