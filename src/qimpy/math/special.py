@@ -1,7 +1,14 @@
 """Calculate special functions (beyond those in `torch.special`)."""
 
 # List exported symbols for doc generation
-__all__ = ["jl_by_xl"]
+__all__ = [
+    "jl_by_xl",
+    "TWO_BY_SQRT_PI",
+    "erf_by_x",
+    "erf_by_x_prime_by_x",
+    "expm1_by_x",
+    "expm1_by_x_prime",
+]
 
 import torch
 from torch.special import erf

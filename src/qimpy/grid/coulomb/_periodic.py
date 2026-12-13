@@ -97,7 +97,7 @@ class EwaldPeriodic:
         if lattice.requires_grad:
             lattice.grad -= E_Gzero * torch.eye(3, device=Z.device)
 
-        # Real-space sum:
+        # Real-space energy:
         r_cut = 1e-6  # cutoff to detect self-term
         pos = positions - torch.floor(0.5 + positions)  # in [-0.5,0.5)
         x = self.iR.view(1, 1, -1, 3) + (pos.view(-1, 1, 1, 3) - pos.view(1, -1, 1, 3))
@@ -108,7 +108,7 @@ class EwaldPeriodic:
         Eterm = Zprod * torch.erfc(eta * r) / r
         E += 0.5 * Eterm.sum()
 
-        # Optional derivatives:
+        # Real-space derivatives:
         if positions.requires_grad or lattice.requires_grad:
             r_sq = r.square()
             gauss_term = eta * TWO_BY_SQRT_PI * Zprod * torch.exp((-(eta**2)) * r_sq)
@@ -117,13 +117,12 @@ class EwaldPeriodic:
                 positions.grad += torch.einsum(
                     "ijr, ijra -> ia", E_r_by_r, r_vec @ lattice.Rbasis
                 )
-
             if lattice.requires_grad:
                 lattice.grad += 0.5 * torch.einsum(
                     "ijr, ijra, ijrb -> ab", E_r_by_r, r_vec, r_vec
                 )
 
-        # Reciprocal space sum:
+        # Reciprocal-space energy:
         Sf = torch.exp((-2j * np.pi) * (self.iG @ pos.T))  # Translation phases
         SfZ = (Sf * Z[None, :]).sum(dim=-1)  # Charge structure factor
         G = self.iG @ lattice.Gbasis.T
@@ -131,6 +130,8 @@ class EwaldPeriodic:
         Eterm = (4 * np.pi / lattice.volume) * torch.exp((-0.5 * sigma_sq) * Gsq) / Gsq
         Erecip = 0.5 * (Eterm @ abs_squared(SfZ))
         E += Erecip
+
+        # Reciprocal-space derivatives:
         if positions.requires_grad:
             Sf_grad = (((Eterm * SfZ).conj()[:, None] * Sf).imag * Z[None, :]).T
             positions.grad += (2 * np.pi) * Sf_grad @ self.iG

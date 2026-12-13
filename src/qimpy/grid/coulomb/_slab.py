@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from qimpy import log
+from qimpy.math.special import TWO_BY_SQRT_PI
 from qimpy.lattice import Lattice
 from qimpy.grid import Grid, FieldH, coulomb
 from ._periodic import get_mesh
@@ -115,65 +116,65 @@ class EwaldSlab:
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
         lattice = self.lattice
-        Lz = lattice.volume / self.area
+        L_i = lattice.volume / self.area  # length along truncated direction
         sigma = self.sigma
-        sigmaSq = sigma**2
+        sigma_sq = sigma**2
         eta = np.sqrt(0.5) / sigma
-        etaSqrtPiInv = 1 / (eta * np.sqrt(np.pi))
-        etaSq = eta**2
+        eta_sq = eta**2
+        eta_by_sqrt_pi = 1 / (eta * np.sqrt(np.pi))
 
-        # Position independent terms:
-        ZsqTot = (Z**2).sum()
-        Zprod = Z.view(-1, 1) * Z.view(1, -1)
-        # Self-energy correction:
+        # Position independent self-energy term:
+        E = 0.5 * (-Z.square().sum() * eta * TWO_BY_SQRT_PI)
 
-        E = -ZsqTot * eta * (1 / np.sqrt(np.pi))
+        # Wrap positions around lattice center (matters only in truncated direction):
+        pos = positions - (positions - lattice.center).round()
 
-        # Next calculate the real space sum:
-
-        rCut = 1e-6  # cutoff to detect self-term
-        pos0 = torch.tensor((0, 0, 0))
-        pos0[self.i_dir] = positions[
-            0, self.i_dir
-        ]  # The coordinate in the truncated direction for the first atom in the system.
-        pos = positions - torch.floor(
-            0.5 + positions - pos0
-        )  # positions in [-0.5, 0.5)
+        # Real-space energy:
+        r_cut = 1e-6  # cutoff to detect self-term
         x = self.iR.view(1, 1, -1, 3) + (pos.view(-1, 1, 1, 3) - pos.view(1, -1, 1, 3))
-        rVec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
-        r = rVec.norm(dim=-1)
-        r[torch.where(r < rCut)] = coulomb.N_SIGMAS_PER_WIDTH * sigma
-        Eterm = 0.5 * torch.einsum("ij, ijk -> ", Zprod, torch.erfc(eta * r) / r)
-        E += Eterm
+        r_vec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
+        r = r_vec.norm(dim=-1)
+        r[torch.where(r < r_cut)] = coulomb.N_SIGMAS_PER_WIDTH * sigma
+        Zprod = Z.view(-1, 1, 1) * Z.view(1, -1, 1)
+        Eterm = Zprod * torch.erfc(eta * r) / r
+        E += 0.5 * Eterm.sum()
 
-        minus_E_r_by_r = torch.einsum(
-            "ij, ijk -> ijk",
-            Zprod,
-            torch.erfc(eta * r) / r**3
-            + (2.0 * eta / np.sqrt(np.pi)) * torch.exp(-((eta * r) ** 2)) / (r**2),
-        )
-        # Next calculate reciprocal space sum
-        prefac = Zprod * np.pi / self.area
+        # Real-space derivatives:
+        if positions.requires_grad or lattice.requires_grad:
+            r_sq = r.square()
+            gauss_term = (eta * TWO_BY_SQRT_PI) * torch.exp(-eta_sq * r_sq) * Zprod
+            E_r_by_r = -(Eterm + gauss_term) / r_sq
+            if positions.requires_grad:
+                positions.grad += torch.einsum(
+                    "ijr, ijra -> ia", E_r_by_r, r_vec @ lattice.Rbasis
+                )
+            if lattice.requires_grad:
+                lattice.grad += 0.5 * torch.einsum(
+                    "ijr, ijra, ijrb -> ab", E_r_by_r, r_vec, r_vec
+                )
+
+        # Reciprocal-space energy:
+        prefac = Zprod[..., 0] * np.pi / self.area
         r12 = pos.view(-1, 1, 3) - pos.view(1, -1, 3)
         z12 = r12[..., self.i_dir]
-        z12 *= Lz
+        z12 *= L_i
         G = ((self.iG @ lattice.Gbasis.T).square().sum(dim=-1)).sqrt()
 
         expPlus = torch.exp(torch.einsum("i, jk -> jki", G, z12))
         expMinus = 1 / expPlus
         erfcPlus = torch.erfc(
-            eta * (sigmaSq * G.view(1, 1, -1) + z12.view(*z12.size(), 1))
+            eta * (sigma_sq * G.view(1, 1, -1) + z12.view(*z12.size(), 1))
         )
         erfcMinus = torch.erfc(
-            eta * (sigmaSq * G.view(1, 1, -1) - z12.view(*z12.size(), 1))
+            eta * (sigma_sq * G.view(1, 1, -1) - z12.view(*z12.size(), 1))
         )
 
         c = torch.cos(2 * np.pi * torch.einsum("ijl, gl -> ijg", r12, self.iG))
         s = torch.sin(2 * np.pi * torch.einsum("ijl, gl -> ijg", r12, self.iG))
 
         zTerm = torch.einsum("i, jki -> jki", 1 / G, expPlus * erfcPlus)
-        zTermG0 = -z12 * torch.erf(z12 * eta) - etaSqrtPiInv * torch.exp(
-            -etaSq * z12 * z12
+        zTermG0 = -z12 * torch.erf(z12 * eta) - eta_by_sqrt_pi * torch.exp(
+            -eta_sq * z12 * z12
         )
         zTerm_force = torch.einsum(
             "i, jki -> jki", 1 / G, expPlus * erfcPlus + expMinus * erfcMinus
@@ -183,34 +184,23 @@ class EwaldSlab:
         E12 = torch.einsum("ij, ijl, ijl-> ", prefac, c, zTerm)
         E12 += (prefac * zTermG0).sum()
         E += E12
+
+        # Reciprocal-space derivatives:
         E12_r12 = (
             2
             * np.pi
             * torch.einsum("ij, ijl, ijl, lm -> im ", prefac, -s, zTerm_force, self.iG)
         )
-        E12_r12[:, self.i_dir] += Lz * torch.einsum(
+        E12_r12[:, self.i_dir] += L_i * torch.einsum(
             "ij, ijl, ijl -> i", prefac, c, zTerm_prime
         )
-        E12_r12[:, self.i_dir] += Lz * torch.einsum(
+        E12_r12[:, self.i_dir] += L_i * torch.einsum(
             "ij, ij -> i", prefac, -2 * torch.erf(z12 * eta)
         )
 
         if positions.requires_grad:
-            real_sum_forces = -(
-                (rVec @ lattice.Rbasis) * minus_E_r_by_r[..., None]
-            ).sum(dim=(1, 2))
-            reciprocal_sum_forces = E12_r12
-            positions.grad += real_sum_forces + reciprocal_sum_forces
+            positions.grad += E12_r12
         if lattice.requires_grad:
-            real_sum_stress = -0.5 * torch.einsum(
-                "rij, rija, rijb -> ab",
-                minus_E_r_by_r,
-                rVec,
-                rVec,
-            )
-
-            lattice.grad += real_sum_stress
-
             zHat = torch.zeros((3, 3))
             zHat[self.i_dir, self.i_dir] = 1
             E_RRTzz = (
@@ -230,8 +220,8 @@ class EwaldSlab:
             )
             minus_zTerm_G_by_G_3 = torch.einsum(
                 "l, ij -> ijl",
-                sigma * np.sqrt(2 / np.pi) * torch.exp(-0.5 * sigmaSq * G**2) / G**2,
-                torch.exp(-etaSq * z12**2),
+                sigma * np.sqrt(2 / np.pi) * torch.exp(-0.5 * sigma_sq * G**2) / G**2,
+                torch.exp(-eta_sq * z12**2),
             )
             minus_zTerm_G_by_G = (
                 minus_zTerm_G_by_G_1 + minus_zTerm_G_by_G_2 + minus_zTerm_G_by_G_3
