@@ -148,7 +148,7 @@ class Coulomb(TreeNode):
             if self.analytic:
                 self.kernel = KernelSpherical(self, grid_kernel)
             else:
-                self.kernel = KernelIsolated(self, grid_kernel)
+                self.kernel = KernelIsolated(grid_kernel)
             self.ewald = EwaldIsolated(lattice)
 
         # Set embedding wrapper as the actual kernel if needed:

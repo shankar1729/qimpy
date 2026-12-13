@@ -4,6 +4,8 @@ import numpy as np
 import torch
 
 from qimpy import log, rc
+from qimpy.math import abs_squared
+from qimpy.math.special import TWO_BY_SQRT_PI
 from qimpy.lattice import Lattice
 from qimpy.grid import Grid, FieldH, coulomb
 
@@ -16,9 +18,9 @@ class KernelPeriodic:
     G0_correction: float  #: G=0 correction to kernel for ion width
 
     def __init__(self, coul: coulomb.Coulomb) -> None:
-        self.grid = grid = coul.grid
-        iG = grid.get_mesh("H").to(torch.double)  # half-space
-        Gsq = (iG @ grid.lattice.Gbasis.T).square().sum(dim=-1)
+        self.grid = coul.grid
+        G = self.grid.get_mesh("H").to(torch.double) @ self.grid.lattice.Gbasis.T
+        Gsq = G.square().sum(dim=-1)
         self._kernel = torch.where(Gsq == 0.0, 0.0, (4 * np.pi) / Gsq)
         self.G0_correction = 4 * np.pi * (-0.5 * (coul.ion_width**2))
 
@@ -33,12 +35,8 @@ class KernelPeriodic:
         """
         G = self.grid.get_mesh("H").to(torch.double) @ self.grid.lattice.Gbasis.T
         Gsq = G.square().sum(dim=-1)
-        G = G.permute(3, 0, 1, 2)  # bring gradient direction to front
-        stress_kernel = (
-            torch.where(Gsq == 0.0, 0.0, (8 * np.pi) / (Gsq * Gsq))
-            * G[None]
-            * G[:, None]
-        )
+        stress_prefac = torch.where(Gsq == 0.0, 0.0, (8 * np.pi) / Gsq.square())
+        stress_kernel = torch.einsum("..., ...a, ...b -> ab...", stress_prefac, G, G)
         return rho1 ^ rho2.convolve(stress_kernel)
 
 
@@ -72,7 +70,7 @@ class EwaldPeriodic:
         )
         self.iG = get_mesh(
             1.0 / self.sigma,  # flip sigma <-> 1/sigma for reciprocal
-            lattice.Gbasis,  # fli R <-> G for reciprocal
+            lattice.Gbasis,  # flip R <-> G for reciprocal
             lattice.Rbasis,  # flip R <-> G for reciprocal
             include_margin=False,
             exclude_zero=True,
@@ -84,64 +82,59 @@ class EwaldPeriodic:
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
         sigma = self.sigma
-        sigmaSq = sigma**2
+        sigma_sq = sigma**2
         eta = np.sqrt(0.5) / sigma
         lattice = self.lattice
 
         # Position independent terms:
-        Ztot = Z.sum()
-        ZsqTot = (Z**2).sum()
-        E_Gzero = 0.5 * ((4 * np.pi) * (-0.5 * sigmaSq * (Ztot**2)) / lattice.volume)
-        E_self = 0.5 * (-ZsqTot * eta * (2.0 / np.sqrt(np.pi)))
+        Ztot_sq = Z.sum().square()
+        Zsq_tot = Z.square().sum()
+        E_Gzero = 0.5 * ((4 * np.pi) * (-0.5 * sigma_sq * Ztot_sq) / lattice.volume)
+        E_self = 0.5 * (-Zsq_tot * eta * TWO_BY_SQRT_PI)
         E = E_Gzero + E_self
         if lattice.requires_grad:
             lattice.grad -= E_Gzero * torch.eye(3, device=Z.device)
 
         # Real-space sum:
-        rCut = 1e-6  # cutoff to detect self-term
+        r_cut = 1e-6  # cutoff to detect self-term
         pos = positions - torch.floor(0.5 + positions)  # in [-0.5,0.5)
         x = self.iR.view(1, 1, -1, 3) + (pos.view(-1, 1, 1, 3) - pos.view(1, -1, 1, 3))
-        rVec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
-        r = rVec.norm(dim=-1)
-        r[torch.where(r < rCut)] = coulomb.N_SIGMAS_PER_WIDTH * sigma
+        r_vec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
+        r = r_vec.norm(dim=-1)
+        r[r < r_cut] = coulomb.N_SIGMAS_PER_WIDTH * sigma
         Zprod = Z.view(-1, 1, 1) * Z.view(1, -1, 1)
         Eterm = Zprod * torch.erfc(eta * r) / r
-        minus_E_r_by_r = (
-            Eterm + (2.0 * eta / np.sqrt(np.pi)) * Zprod * torch.exp(-((eta * r) ** 2))
-        ) / (
-            r**2
-        )  # -(dE/dr)/r
         E += 0.5 * Eterm.sum()
-        if positions.requires_grad:
-            positions.grad -= ((rVec @ lattice.Rbasis) * minus_E_r_by_r[..., None]).sum(
-                dim=(1, 2)
-            )
-        if lattice.requires_grad:
-            lattice.grad -= 0.5 * torch.einsum(
-                "rij, rija, rijb -> ab", minus_E_r_by_r, rVec, rVec
-            )
+
+        # Optional derivatives:
+        if positions.requires_grad or lattice.requires_grad:
+            r_sq = r.square()
+            gauss_term = eta * TWO_BY_SQRT_PI * Zprod * torch.exp((-(eta**2)) * r_sq)
+            E_r_by_r = -(Eterm + gauss_term) / r_sq  # (dE/dr)/r
+            if positions.requires_grad:
+                positions.grad += torch.einsum(
+                    "ijr, ijra -> ia", E_r_by_r, r_vec @ lattice.Rbasis
+                )
+
+            if lattice.requires_grad:
+                lattice.grad += 0.5 * torch.einsum(
+                    "ijr, ijra, ijrb -> ab", E_r_by_r, r_vec, r_vec
+                )
 
         # Reciprocal space sum:
         Sf = torch.exp((-2j * np.pi) * (self.iG @ pos.T))  # Translation phases
         SfZ = (Sf * Z[None, :]).sum(dim=-1)  # Charge structure factor
         G = self.iG @ lattice.Gbasis.T
-        Gsq = (G**2).sum(dim=-1)
-        Eterm = (4 * np.pi / lattice.volume) * torch.exp((-0.5 * sigmaSq) * Gsq) / Gsq
-        Erecip = 0.5 * (Eterm @ (SfZ.abs() ** 2))
+        Gsq = G.square().sum(dim=-1)
+        Eterm = (4 * np.pi / lattice.volume) * torch.exp((-0.5 * sigma_sq) * Gsq) / Gsq
+        Erecip = 0.5 * (Eterm @ abs_squared(SfZ))
         E += Erecip
         if positions.requires_grad:
-            positions.grad += (
-                (2 * np.pi)
-                * (((Eterm * SfZ).conj()[:, None] * Sf).imag * Z[None, :]).T
-                @ self.iG
-            )
+            Sf_grad = (((Eterm * SfZ).conj()[:, None] * Sf).imag * Z[None, :]).T
+            positions.grad += (2 * np.pi) * Sf_grad @ self.iG
         if lattice.requires_grad:
-            lattice.grad += 0.5 * torch.einsum(
-                "g, ga, gb -> ab",
-                (SfZ.abs() ** 2) * Eterm * (sigmaSq + 2.0 / Gsq),
-                G,
-                G,
-            )
+            stress_term = abs_squared(SfZ) * Eterm * (sigma_sq + 2.0 / Gsq)
+            lattice.grad += 0.5 * torch.einsum("g, ga, gb -> ab", stress_term, G, G)
             lattice.grad -= Erecip * torch.eye(3, device=Z.device)
         return E
 

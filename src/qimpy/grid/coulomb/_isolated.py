@@ -17,7 +17,7 @@ class KernelIsolated:
     _stress_kernel: torch.Tensor  # Lattice derivative kernel (only if compute_stress)
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb, grid: Grid) -> None:
+    def __init__(self, grid: Grid) -> None:
         self.grid = grid
         self.G0_correction = 0.0
 
@@ -36,8 +36,8 @@ class KernelIsolated:
         kernel_real = special.erf_by_x(eta * r) * (eta * lattice.volume)
         self._kernel = (~FieldR(grid, data=kernel_real)).data.real
         if lattice.compute_stress:
-            prefac = special.erf_by_x_prime_by_x(eta * r) * ((eta**3) * lattice.volume)
-            kernel_real = torch.einsum("..., ...a, ...b -> ab...", prefac, r_vec, r_vec)
+            prime = special.erf_by_x_prime_by_x(eta * r) * ((eta**3) * lattice.volume)
+            kernel_real = torch.einsum("..., ...a, ...b -> ab...", prime, r_vec, r_vec)
             self._stress_kernel = (~FieldR(grid, data=kernel_real)).data.real
             # Add volume derivative contribution to diagonal:
             self._stress_kernel.diagonal(dim1=0, dim2=1).add_(self._kernel[..., None])
@@ -48,10 +48,8 @@ class KernelIsolated:
         kernel_recip = (2 * np.pi * sigma**2) * special.expm1_by_x(minus_sigmaG_sq)
         self._kernel += kernel_recip
         if lattice.compute_stress:
-            prefac = (2 * np.pi * sigma**4) * special.expm1_by_x_prime(minus_sigmaG_sq)
-            self._stress_kernel += torch.einsum(
-                "..., ...a, ...b -> ab...", prefac, G, G
-            )
+            prime = (2 * np.pi * sigma**4) * special.expm1_by_x_prime(minus_sigmaG_sq)
+            self._stress_kernel += torch.einsum("..., ...a, ...b -> ab...", prime, G, G)
 
     def __call__(self, rho: FieldH) -> FieldH:
         assert self.grid is rho.grid
