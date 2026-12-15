@@ -318,9 +318,3 @@ class Symmetries(TreeNode):
     def rot_spinor(self) -> torch.Tensor:
         """SU(2) spinor rotation matrices (`n_sym x 2 x 2`, complex)."""
         return _spinor_rotations(self.rot_cart)
-
-    @cached_property
-    def _spherical_cache(self) -> dict[tuple[int, bool, bool], torch.Tensor]:
-        """Cache of spherical / spin-angle symmetry matrices keyed by
-        `(l, spinor, relativistic)`."""
-        return {}

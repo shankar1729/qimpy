@@ -1,4 +1,5 @@
 from __future__ import annotations
+from functools import cache
 
 import numpy as np
 import torch
@@ -45,6 +46,7 @@ def _spinor_rotations(rot_cart: torch.Tensor) -> torch.Tensor:
     return rot_spinor
 
 
+@cache
 def get_spherical_matrices(
     self: symmetries.Symmetries,
     l: int,
@@ -61,10 +63,6 @@ def get_spherical_matrices(
         raise ValueError("Relativistic spin-angle basis requires spinor=True")
     if not (0 <= l <= sh.L_MAX):
         raise ValueError(f"Angular momentum l={l} outside supported [0, {sh.L_MAX}]")
-
-    key = (l, spinor, relativistic)
-    if key in self._spherical_cache:
-        return self._spherical_cache[key]
 
     rot_cart = self.rot_cart
     if spinor:
@@ -100,7 +98,6 @@ def get_spherical_matrices(
         # Solve B_rot = result @ B0:
         result = torch.linalg.solve(B0.T, B_rot.transpose(-2, -1)).transpose(-2, -1)
 
-    self._spherical_cache[key] = result
     return result
 
 
