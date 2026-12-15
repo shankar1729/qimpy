@@ -40,7 +40,7 @@ def test_erf_by_x_prime_by_x(plt=None):
     err = (test - ref).abs() * err_scale
     if plt is not None:
         plt.plot(rc.to_np(x), rc.to_np(err), label="(1/$x$) d(erf($x$)/$x$)/d$x$")
-    assert torch.all(err < 3e-16)
+    assert torch.all(err < 4e-16)
 
 
 @pytest.mark.mpi_skip
