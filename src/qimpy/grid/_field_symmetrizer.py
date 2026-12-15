@@ -20,7 +20,7 @@ class FieldSymmetrizer:
         """Initialize symmetrization for fields on `grid`."""
         self.grid = grid
         shapeH = grid.shapeH
-        rot = grid.symmetries.rot.to(torch.long)  # rotations (lattice coords)
+        rot = grid.symmetries.rot.round().to(torch.long)  # rotations (lattice coords)
         trans = grid.symmetries.trans
 
         def get_index(iH: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -182,7 +182,7 @@ class FieldSymmetrizer:
 
 
 def _bmm(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
-    """Bacth matrix multiply / dot product for integer tensors.
+    """Batch matrix multiply / dot product for integer tensors.
     These operations are typically not supported for integers on accelerators."""
     if len(B.shape) >= 2:  # matrix multiply
         return (A[..., None] * B[..., None, :, :]).sum(dim=-2)

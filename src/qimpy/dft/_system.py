@@ -97,9 +97,9 @@ class System(TreeNode):
         self.checkpoint_out = checkpoint if checkpoint_out is None else checkpoint_out
 
         # Determine any global axes that break symmetries:
-        axes: dict[str, np.ndarray] = {}
-        _add_axis(axes, "magnetization", electrons, ["fillings", "M"])
-        _add_axis(axes, "magnetic field", electrons, ["fillings", "B"])
+        axes: dict[str, tuple[np.ndarray, bool]] = {}
+        _add_axis(axes, "magnetization", electrons, ["fillings", "M"], True)
+        _add_axis(axes, "magnetic field", electrons, ["fillings", "B"], True)
         # TODO: similarly account for applied electric fields
 
         self.add_child("lattice", Lattice, lattice, checkpoint_in)
@@ -193,7 +193,11 @@ class System(TreeNode):
 
 
 def _add_axis(
-    axes: dict[str, np.ndarray], name: str, obj: Any, path: list[str]
+    axes: dict[str, tuple[np.ndarray, bool]],
+    name: str,
+    obj: Any,
+    path: list[str],
+    is_pseudovector: bool,
 ) -> None:
     """Add `name`d axis that should reduce symmetries to `axes`. Check from
     `path` within object `obj`, which could be a dictionary of parameters."""
@@ -203,12 +207,12 @@ def _add_axis(
         # Recur down to the appropriate sub-object:
         if isinstance(obj, dict):
             if path[0] in obj:
-                _add_axis(axes, name, obj[path[0]], path[1:])
+                _add_axis(axes, name, obj[path[0]], path[1:], is_pseudovector)
         else:
             if hasattr(obj, path[0]):
-                _add_axis(axes, name, getattr(obj, path[0]), path[1:])
+                _add_axis(axes, name, getattr(obj, path[0]), path[1:], is_pseudovector)
     else:
         # Check if object itself is suitable as an axis:
         axis = np.array(obj, dtype=float).flatten()
         if len(axis) == 3:
-            axes[name] = axis
+            axes[name] = (axis, is_pseudovector)

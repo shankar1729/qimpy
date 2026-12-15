@@ -37,7 +37,7 @@ def get_lattice_point_group(
     sym = matrices[torch.where(metric_err < metric_err_limit)[0]]
 
     # Transform to original (unreduced) coordinates:
-    return (T @ sym) @ torch.linalg.inv(T)
+    return ((T @ sym) @ torch.linalg.inv(T)).round()
 
 
 def reduce_matrix33(M: torch.Tensor, tolerance: float) -> torch.Tensor:

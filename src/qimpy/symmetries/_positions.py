@@ -16,6 +16,11 @@ class LabeledPositions(NamedTuple):
     pseudovectors: torch.Tensor | None = None  #: pseudovector labels (Npv x N x 3)
 
 
+def _wrap(x: torch.Tensor) -> torch.Tensor:
+    """Wrap fractional coordinates / translations into [-0.5, 0.5)."""
+    return x - x.round()
+
+
 def get_space_group(
     lattice_sym: torch.Tensor,
     lattice: Lattice,
@@ -37,6 +42,12 @@ def get_space_group(
     positions0, scalars, vectors0, pseudovectors0 = labeled_positions
     device = positions0.device
     n_ions = len(positions0)
+    if not n_ions:
+        return (
+            lattice_sym.clone().detach(),
+            torch.zeros((lattice_sym.shape[0], 3), device=device),
+            torch.zeros((lattice_sym.shape[0], 0), dtype=torch.long, device=device),
+        )
 
     # Prepare masks and transformations:
     scalar_mask = (scalars[:, :, None] - scalars[:, None, :]).norm(dim=0) < tolerance
@@ -53,8 +64,7 @@ def get_space_group(
         # Compute all translations for each position that map it back to a position:
         # --- positions transform by rot, so transposed on right-multiply
         positions = positions0 @ rot_cur.T  # rotated positions
-        offsets = positions0[None, ...] - positions[:, None, :]  # possible translations
-        offsets -= torch.floor(0.5 + offsets)  # wrap to [-0.5,0.5)
+        offsets = _wrap(positions0[None, ...] - positions[:, None, :])
 
         # Select those that map to position with compatible labels:
         mask = scalar_mask
@@ -76,8 +86,7 @@ def get_space_group(
                 common_offsets = offsets_cur
             else:
                 # compute intersection of (common_offsets, offsets_cur)
-                doffset = common_offsets[:, None, :] - offsets_cur[None, ...]
-                doffset -= torch.floor(0.5 + doffset)  # wrap to [-0.5,0.5)
+                doffset = _wrap(common_offsets[:, None, :] - offsets_cur[None, ...])
                 is_common = (doffset.norm(dim=-1) < tolerance).any(dim=1)
                 common_offsets = common_offsets[is_common]
         if common_offsets is None:
@@ -86,12 +95,11 @@ def get_space_group(
         # Determine position map for each offset and optimize it:
         index_offset = n_ions * torch.arange(n_ions, device=device)
         for offset in common_offsets:
-            doffset = offsets - offset[None, None, :]
-            doffset -= torch.floor(0.5 + doffset)  # wrap to [-0.5,0.5)
+            doffset = _wrap(offsets - offset[None, None, :])
             position_map_cur = doffset.norm(dim=-1).argmin(dim=1)
             # Optimize offset by accounting for all atoms:
             doffset_best = doffset.view(-1, 3)[index_offset + position_map_cur]
-            offset_opt = offset + doffset_best.mean(axis=0)
+            offset_opt = _wrap(offset + doffset_best.mean(dim=0))
             # Add to space group:
             rot_list.append(rot_cur)
             trans_list.append(offset_opt)
@@ -110,8 +118,7 @@ def symmetrize_positions(
     pos_rot = positions @ self.rot.transpose(-2, -1) + self.trans[:, None]
     pos_mapped = positions[self.position_map, :]
     # Correction on rotated positions:
-    dpos_rot = pos_mapped - pos_rot
-    dpos_rot -= torch.floor(0.5 + dpos_rot)  # wrap to [-0.5,0.5)
+    dpos_rot = _wrap(pos_mapped - pos_rot)
     # Transform corrections back and average:
     dpos = dpos_rot @ torch.linalg.inv(self.rot.transpose(-2, -1))
     return positions + dpos.mean(dim=0)

@@ -36,14 +36,14 @@ def get_grid_shape(self: symmetries.Symmetries, shape_min: np.ndarray) -> np.nda
     """Smallest symmetric, FFT-suitable shape >= shape_min."""
 
     # Determine constraints on S due to symmetries:
-    rot = self.rot.to(dtype=torch.int, device=rc.cpu).numpy()
+    rot = self.rot.round().to(dtype=torch.int, device=rc.cpu).numpy()
     ratios = np.gcd.reduce(rot, axis=0)
 
     # Recursive function to set grid shapes compatible with one dimension
     def process(Sb, j):
         """Given an integer vector Sb where Sb[j] is known to be non-zero,
         return smallest integer vector that would be commensurate with
-        symmetries, by setting connected dimensions to j as appopriate."""
+        symmetries, by setting connected dimensions to j as appropriate."""
         # Check dimensions constrained to j:
         k_linked = np.logical_or(ratios[j, :], ratios[:, j])
         k_linked[j] = False  # no need to check j against j

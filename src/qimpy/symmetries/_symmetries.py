@@ -6,7 +6,12 @@ from qimpy.io import CheckpointPath, fmt, CheckpointContext
 from qimpy.lattice import Lattice
 from . import LabeledPositions
 from ._lattice import get_lattice_point_group, symmetrize_lattice, symmetrize_matrix
-from ._positions import get_space_group, symmetrize_positions, symmetrize_forces
+from ._positions import (
+    _wrap,
+    get_space_group,
+    symmetrize_positions,
+    symmetrize_forces,
+)
 from ._grid import check_grid_shape, get_grid_shape
 
 
@@ -38,7 +43,7 @@ class Symmetries(TreeNode):
         checkpoint_in: CheckpointPath = CheckpointPath(),
         lattice: Lattice,
         labeled_positions: LabeledPositions | None = None,
-        axes: dict[str, np.ndarray] = {},
+        axes: dict[str, tuple[np.ndarray, bool]] | None = None,
         tolerance: float = 1e-6,
         override: None | str | list | np.ndarray = None,
     ) -> None:
@@ -50,6 +55,12 @@ class Symmetries(TreeNode):
             Lattice vectors for determining point group.
         labeled_positions
             List of covariant coordinates of eg. atoms to deduce space group.
+        axes
+            Global axis vectors that reduce point-group symmetries, mapping a name
+            (to use in the log) to `(axis, is_pseudovector)`, where `axis` is a
+            3-vector in Cartesian coordinates and `is_pseudovector` specifies whether
+            `axis` transforms as a pseudovector (axial vector, e.g., magnetization
+            or magnetic field) rather than a polar vector.
         tolerance
             :yaml:`Threshold for detecting symmetries.`
         override
@@ -73,7 +84,7 @@ class Symmetries(TreeNode):
             position_map = checkpoint_in.read("position_map")
         else:
             rot, trans, position_map = Symmetries.detect(
-                lattice, labeled_positions, axes, tolerance
+                lattice, labeled_positions, {} if axes is None else axes, tolerance
             )
 
         # Down-select to manual symmetries (if any):
@@ -82,7 +93,7 @@ class Symmetries(TreeNode):
                 assert override == "identity"
                 sel = [Symmetries.find_identity(rot, trans, tolerance)]
             else:
-                ops = torch.tensor(override, device=rc.device)
+                ops = torch.tensor(override, dtype=torch.double, device=rc.device)
                 assert len(ops.shape) == 3
                 assert ops.shape[-2:] == (4, 3)
                 rot_in = ops[:, :3, :]
@@ -122,7 +133,7 @@ class Symmetries(TreeNode):
     def detect(
         lattice: Lattice,
         labeled_positions: LabeledPositions | None,
-        axes: dict[str, np.ndarray],
+        axes: dict[str, tuple[np.ndarray, bool]],
         tolerance: float,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Detect space group: rotations, translations and mapping of ions."""
@@ -155,9 +166,8 @@ class Symmetries(TreeNode):
             if (not is_periodic)
         ]
         if i_truncated:
-            center_rot = rot @ lattice.center + trans
-            dcenter_truncated = (center_rot - lattice.center)[..., i_truncated]
-            sel = torch.where(dcenter_truncated.norm(dim=-1) < tolerance)[0]
+            dcenter = _wrap(rot @ lattice.center + trans - lattice.center)
+            sel = torch.where(dcenter[..., i_truncated].norm(dim=-1) < tolerance)[0]
             if len(sel) < rot.shape[0]:
                 log.info(
                     f"Reduced to {len(sel)} space-group symmetries by lattice center"
@@ -171,24 +181,31 @@ class Symmetries(TreeNode):
     def reduce_axes(
         lattice_sym: torch.Tensor,
         lattice: Lattice,
-        axes: dict[str, np.ndarray],
+        axes: dict[str, tuple[np.ndarray, bool]],
         tolerance: float,
     ) -> torch.Tensor:
         """Reduce lattice (point group) symmetries by any global `axes`."""
-        sym_axis = (lattice.Rbasis @ lattice_sym) @ lattice.invRbasis
-        for axis_name, axis_np in axes.items():
-            axis = rc.from_np(axis_np)
-            sel = torch.where((sym_axis @ axis - axis).norm(dim=-1) < tolerance)[0]
+        sym_polar = (lattice.Rbasis @ lattice_sym) @ lattice.invRbasis
+        det_sym = torch.linalg.det(lattice_sym).view(-1, 1, 1)
+        for axis_name, (axis_np, is_pseudovector) in axes.items():
+            axis = rc.from_np(np.asarray(axis_np, dtype=float))
+            axis_norm = axis.norm()
+            if axis_norm == 0.0:
+                continue
+            sym_axis = sym_polar * det_sym if is_pseudovector else sym_polar
+            sel = torch.where(
+                (sym_axis @ axis - axis).norm(dim=-1) < tolerance * axis_norm
+            )[0]
             lattice_sym = lattice_sym[sel]
-            sym_axis = sym_axis[sel]
-            n_point = len(sel)
-            log.info(f"Reduced to {n_point} point-group symmetries with {axis_name}")
+            sym_polar = sym_polar[sel]
+            det_sym = det_sym[sel]
+            log.info(f"Reduced to {len(sel)} point-group symmetries with {axis_name}")
         return lattice_sym
 
     def report(self) -> None:
         """Print symmetry matrices."""
         for rot, trans in zip(
-            self.rot.to(rc.cpu, dtype=torch.int), self.trans.to(rc.cpu)
+            self.rot.round().to(rc.cpu, dtype=torch.int), self.trans.to(rc.cpu)
         ):
             rot_str = ", ".join(fmt(row) for row in rot)
             log.info(f"- [{rot_str}, {fmt(trans)}]")
@@ -197,10 +214,18 @@ class Symmetries(TreeNode):
     def enforce(self, lattice: Lattice, positions: torch.Tensor | None) -> None:
         """Enforce symmetries exactly on lattice and ions."""
         log.info("Enforcing symmetries:")
-        lattice.update(
-            self.symmetrize_lattice(lattice.Rbasis),
-            center=(self.rot @ lattice.center + self.trans).mean(dim=0),
-        )
+        i_truncated = [
+            i_dim
+            for i_dim, is_periodic in enumerate(lattice.periodic)
+            if not is_periodic
+        ]
+        if i_truncated:
+            dcenter = _wrap(self.rot @ lattice.center + self.trans - lattice.center)
+            center = lattice.center.clone()
+            center[i_truncated] += dcenter[:, i_truncated].mean(dim=0)
+        else:
+            center = None
+        lattice.update(self.symmetrize_lattice(lattice.Rbasis), center=center)
         if positions is not None:
             positions_sym = self.symmetrize_positions(positions)
             rms = (positions_sym - positions).square().mean().sqrt()
@@ -210,8 +235,8 @@ class Symmetries(TreeNode):
     @staticmethod
     def find_identity(rot: torch.Tensor, trans: torch.Tensor, tolerance: float) -> int:
         """Find index of identity matrix in space group."""
-        id = torch.eye(3, device=rc.device)
-        id_diff = ((rot - id) ** 2).sum(dim=(1, 2)) + (trans**2).sum(dim=1)
+        id = torch.eye(3, device=rot.device, dtype=rot.dtype)
+        id_diff = ((rot - id) ** 2).sum(dim=(1, 2)) + (_wrap(trans) ** 2).sum(dim=1)
         i_id = int(id_diff.argmin().item())
         if id_diff[i_id] > tolerance**2:
             raise ValueError("Identity operation not found in space group.")
@@ -220,7 +245,7 @@ class Symmetries(TreeNode):
     @staticmethod
     def find_inversion(rot: torch.Tensor, tolerance: float) -> list[int]:
         """Find list of indices of space group operations with inversion."""
-        id = torch.eye(3, device=rc.device)
+        id = torch.eye(3, device=rot.device, dtype=rot.dtype)
         inv_diff = ((rot + id) ** 2).sum(dim=(1, 2))
         return torch.where(inv_diff < tolerance**2)[0].tolist()
 
@@ -235,7 +260,7 @@ class Symmetries(TreeNode):
         """Find indices of operations `(rot_in, trans_in)` within `(rot, trans)`.
         Raise KeyError if any operations are not found within specified `tolerance`."""
         diff_mat = ((rot_in[:, None] - rot[None]) ** 2).sum(dim=(2, 3))
-        diff_mat += ((trans_in[:, None] - trans[None]) ** 2).sum(dim=2)
+        diff_mat += (_wrap(trans_in[:, None] - trans[None]) ** 2).sum(dim=2)
         diff_min, indices = diff_mat.min(dim=1)
         indices_not_found = torch.where(diff_min > tolerance**2)[0].tolist()
         if indices_not_found:
@@ -255,7 +280,7 @@ class Symmetries(TreeNode):
 
         # Map multiplication results back onto original:
         diff_mat = ((rot_pair[:, :, None] - rot[None, None]) ** 2).sum(dim=(3, 4))
-        diff_mat += ((trans_pair[:, :, None] - trans[None, None]) ** 2).sum(dim=3)
+        diff_mat += (_wrap(trans_pair[:, :, None] - trans[None, None]) ** 2).sum(dim=3)
         diff_min, indices_pair = diff_mat.min(dim=2)
         indices_not_found = torch.nonzero(diff_min > tolerance**2)
         if len(indices_not_found) > 0:
