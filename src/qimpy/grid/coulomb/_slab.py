@@ -19,11 +19,11 @@ class KernelSlab:
     _kernel: torch.Tensor  # Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, i_dir: int, grid: Grid) -> None:
+    def __init__(self, grid: Grid, i_dir: int) -> None:
         """Initialize truncated coulomb calculation"""
         self.grid = grid
         self.i_dir = i_dir
-        self.radius = grid.lattice.Rbasis[:, i_dir].norm() * 0.5
+        self.radius = grid.lattice.Rbasis[:, i_dir].norm().item() * 0.5
         Gsq, iG_perp, iG_plane = self._get_G_components(i_dir)
         G_plane = (iG_plane @ grid.lattice.Gbasis.T).norm(dim=-1)
         aniso = 1 - torch.exp(-G_plane * self.radius) * torch.cos(np.pi * iG_perp)

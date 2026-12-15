@@ -24,7 +24,7 @@ class KernelWire:
     _stress_kernel: torch.Tensor  # Lattice derivative kernel (only if compute_stress)
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb, i_dir: int, grid: Grid) -> None:
+    def __init__(self, grid: Grid, i_dir: int) -> None:
         self.grid = grid
         self.i_dir = i_dir
         self.rho0 = 1.0
@@ -161,19 +161,19 @@ class KernelCylindrical:
     _kernel: torch.Tensor  #: Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb, i_dir: int, grid: Grid) -> None:
+    def __init__(self, grid: Grid, i_dir: int, radius: float = 0.0) -> None:
         self.grid = grid
         self.i_dir = i_dir
         self.G0_correction = 0.0
 
         Rc_max = grid.lattice.wigner_seitz_cell.in_radius(i_dir)
-        if coul.radius:
-            if coul.radius > Rc_max:
+        if radius:
+            if not (0.0 < radius <= Rc_max):
                 raise ValueError(
-                    f"Cylindrical truncation radius {coul.radius:g} exceeds "
-                    f"2D Wigner-Seitz cell in-radius of {Rc_max:g} bohrs."
+                    f"Cylindrical truncation radius {radius:g} must be in "
+                    f"(0, {Rc_max:g}] bohrs (2D Wigner-Seitz cell in-radius)."
                 )
-            self.radius = coul.radius
+            self.radius = radius
             method = "specified"
         else:
             self.radius = Rc_max

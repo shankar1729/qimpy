@@ -6,7 +6,7 @@ import torch
 from qimpy import log, rc
 from qimpy.math import special
 from qimpy.lattice import Lattice
-from qimpy.grid import Grid, FieldH, FieldR, coulomb
+from qimpy.grid import Grid, FieldH, FieldR
 
 
 class KernelIsolated:
@@ -67,17 +67,17 @@ class KernelSpherical:
     _kernel: torch.Tensor  # Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb, grid: Grid) -> None:
+    def __init__(self, grid: Grid, radius: float = 0.0) -> None:
         """Initialize truncated coulomb calculation"""
         self.grid = grid
         Rc_max = grid.lattice.wigner_seitz_cell.in_radius()
-        if coul.radius:
-            if not (0.0 < coul.radius <= Rc_max):
+        if radius:
+            if not (0.0 < radius <= Rc_max):
                 raise ValueError(
-                    f"Spherical truncation radius {coul.radius:g} must be in "
+                    f"Spherical truncation radius {radius:g} must be in "
                     f"(0, {Rc_max:g}] bohrs (Wigner-Seitz cell in-radius)."
                 )
-            self.radius = coul.radius
+            self.radius = radius
             method = "specified"
         else:
             self.radius = Rc_max

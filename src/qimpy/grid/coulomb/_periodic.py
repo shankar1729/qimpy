@@ -17,12 +17,12 @@ class KernelPeriodic:
     _kernel: torch.Tensor  #: Cached coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, coul: coulomb.Coulomb) -> None:
-        self.grid = coul.grid
+    def __init__(self, grid: Grid, ion_width: float) -> None:
+        self.grid = grid
         G = self.grid.get_mesh("H").to(torch.double) @ self.grid.lattice.Gbasis.T
         Gsq = G.square().sum(dim=-1)
         self._kernel = torch.where(Gsq == 0.0, 0.0, (4 * np.pi) / Gsq)
-        self.G0_correction = 4 * np.pi * (-0.5 * (coul.ion_width**2))
+        self.G0_correction = 4 * np.pi * (-0.5 * (ion_width**2))
 
     def __call__(self, rho: FieldH) -> FieldH:
         """Apply coulomb operator on charge density `rho`."""
