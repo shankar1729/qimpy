@@ -201,19 +201,13 @@ class EwaldSlab:
         if positions.requires_grad:
             positions.grad += E12_r12
         if lattice.requires_grad:
-            zHat = torch.zeros((3, 3))
-            zHat[self.i_dir, self.i_dir] = 1
             E_RRTzz = (
-                torch.einsum(
-                    "ij, ijl, ijl, ij -> ", prefac, c, 1 / 2 * zTerm_prime, z12
-                )
-                * zHat
+                E12
+                + 0.5
+                * torch.einsum("ij, ijl, ijl, ij -> ", prefac, c, zTerm_prime, z12)
+                - torch.einsum("ij, ij, ij -> ", prefac, torch.erf(z12 * eta), z12)
             )
-            E_RRTzz += (
-                torch.einsum("ij, ij, ij -> ", prefac, -torch.erf(z12 * eta), z12)
-                * zHat
-            )
-            E_RRTzz += E12 * zHat
+            z_hat = lattice.Rbasis[:, self.i_dir] / L_i
             minus_zTerm_G_by_G_1 = torch.einsum("ijl, l -> ijl", zTerm, 1 / G**2)
             minus_zTerm_G_by_G_2 = -torch.einsum(
                 "ij, ijl, l -> ijl", z12, zTerm_prime / 2, 1 / G**2
@@ -234,9 +228,11 @@ class EwaldSlab:
                 self.iG @ lattice.Gbasis.T,
                 self.iG @ lattice.Gbasis.T,
             )
-            reciprocal_sum_stress_nonvol += E_RRTzz
+            reciprocal_sum_stress_nonvol += E_RRTzz * torch.outer(z_hat, z_hat)
 
-            reciprocal_sum_stress_vol = -E12 * torch.eye(3)
+            reciprocal_sum_stress_vol = -E12 * torch.eye(
+                3, dtype=Z.dtype, device=Z.device
+            )
             lattice.grad += reciprocal_sum_stress_vol
             lattice.grad += reciprocal_sum_stress_nonvol
         return E
