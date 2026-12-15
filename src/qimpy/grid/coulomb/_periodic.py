@@ -43,7 +43,7 @@ class KernelPeriodic:
 class EwaldPeriodic:
     """Coulomb interactions between point charges in a periodic geometry."""
 
-    lattice: Lattice
+    lattice: Lattice  #: Lattice associated with point charges
     sigma: float  #: Ewald range-separation parameter
     iR: torch.Tensor  #: Ewald real-space mesh points
     iG: torch.Tensor  #: Ewald reciprocal-space mesh points

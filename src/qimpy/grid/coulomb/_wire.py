@@ -17,7 +17,7 @@ from ._periodic import get_mesh
 class KernelWire:
     """Coulomb interactions between fields with 1D periodicity: Wigner-Seitz version."""
 
-    grid: Grid
+    grid: Grid  #: Grid associated with fields for coulomb interaction
     i_dir: int  #: Periodic direction (wire axis)
     rho0: float  #: Reference radius used in the log-divergent part of the kernel
     _kernel: torch.Tensor  # Coulomb kernel
@@ -154,7 +154,7 @@ class KernelWire:
 class KernelCylindrical:
     """Coulomb interactions between fields with 1D periodicity: analytic version."""
 
-    grid: Grid
+    grid: Grid  #: Grid associated with fields for coulomb interaction
     i_dir: int  #: Periodic direction (cylinder axis)
     radius: float  #: Cylinder radius
     rho0: float  #: Reference radius used in the log-divergent part of the kernel
@@ -276,9 +276,9 @@ class KernelCylindrical:
 class EwaldWire:
     """Coulomb interactions between point charges with 1D periodicity."""
 
-    lattice: Lattice
-    i_dir: int
-    rho0: float
+    lattice: Lattice  #: Lattice associated with point charges
+    i_dir: int  #: Periodic direction (wire axis)
+    rho0: float  #: Reference radius used in the log-divergent part of the sum
     sigma: float  #: Ewald range-separation parameter
     iR: torch.Tensor  #: Ewald real-space mesh points
     n_recip: int  #: Max reciprocal-space index along periodic direction

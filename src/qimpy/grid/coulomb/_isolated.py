@@ -12,7 +12,7 @@ from qimpy.grid import Grid, FieldH, FieldR
 class KernelIsolated:
     """Coulomb interactions between fields with no periodicity: Wigner-Seitz version."""
 
-    grid: Grid
+    grid: Grid  #: Grid associated with fields for coulomb interaction
     _kernel: torch.Tensor  # Coulomb kernel
     _stress_kernel: torch.Tensor  # Lattice derivative kernel (only if compute_stress)
     G0_correction: float  #: G=0 correction to kernel for ion width
@@ -52,18 +52,20 @@ class KernelIsolated:
             self._stress_kernel += torch.einsum("..., ...a, ...b -> ab...", prime, G, G)
 
     def __call__(self, rho: FieldH) -> FieldH:
+        """Apply coulomb operator on charge density `rho`."""
         assert self.grid is rho.grid
         return rho.convolve(self._kernel)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
+        """Return stress due to Coulomb interaction between `rho1` and `rho2`."""
         return rho1 ^ rho2.convolve(self._stress_kernel)
 
 
 class KernelSpherical:
     """Coulomb interactions between fields with no periodicity: analytical version."""
 
-    grid: Grid
-    radius: float
+    grid: Grid  #: Grid associated with fields for coulomb interaction
+    radius: float  #: Spherical truncation radius
     _kernel: torch.Tensor  # Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
@@ -90,10 +92,12 @@ class KernelSpherical:
         self.G0_correction = 0.0
 
     def __call__(self, rho: FieldH) -> FieldH:
+        """Apply coulomb operator on charge density `rho`."""
         assert self.grid is rho.grid
         return rho.convolve(self._kernel)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
+        """Return stress due to Coulomb interaction between `rho1` and `rho2`."""
         grid = self.grid
         G = grid.get_mesh("H").to(torch.double) @ grid.lattice.Gbasis.T
         Gsq = G.square().sum(dim=-1)
@@ -106,7 +110,7 @@ class KernelSpherical:
 class EwaldIsolated:
     """Coulomb interactions between point charges with no periodicity."""
 
-    lattice: Lattice
+    lattice: Lattice  #: Lattice associated with point charges
 
     def __init__(self, lattice: Lattice) -> None:
         self.lattice = lattice

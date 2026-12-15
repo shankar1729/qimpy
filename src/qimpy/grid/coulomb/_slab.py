@@ -13,9 +13,9 @@ from ._periodic import get_mesh
 class KernelSlab:
     """Coulomb interactions between fields in a truncated Slab geometry."""
 
-    grid: Grid
-    i_dir: int  # Truncated direction (zero-based indexing)
-    radius: float  # Range of truncation (always = half the truncated direction)
+    grid: Grid  #: Grid associated with fields for coulomb interaction
+    i_dir: int  #: Truncated direction (zero-based indexing)
+    radius: float  #: Range of truncation (half the truncated direction length)
     _kernel: torch.Tensor  # Coulomb kernel
     G0_correction: float  #: G=0 correction to kernel for ion width
 
@@ -37,6 +37,7 @@ class KernelSlab:
         return rho.convolve(self._kernel)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
+        """Return stress due to Coulomb interaction between `rho1` and `rho2`."""
         radius = self.radius
         Gbasis = self.grid.lattice.Gbasis
         Gsq, iG_perp, iG_plane = self._get_G_components(self.i_dir)
@@ -74,8 +75,8 @@ class KernelSlab:
 class EwaldSlab:
     """Coulomb interactions between point charges in a truncated Slab geometry."""
 
-    lattice: Lattice
-    i_dir: int  # Truncated direction (zero-based indexing)
+    lattice: Lattice  #: Lattice associated with point charges
+    i_dir: int  #: Truncated direction (zero-based indexing)
     area: float  #: Area of periodic dimensions
     sigma: float  #: Ewald range-separation parameter
     iR: torch.Tensor  #: Ewald real-space mesh points
@@ -163,8 +164,8 @@ class EwaldSlab:
             raise ValueError(
                 "Inter-atomic separation along slab normal exceeds half the cell length."
             )
-        G = ((self.iG @ lattice.Gbasis.T).square().sum(dim=-1)).sqrt()
-
+        G_cart = self.iG @ lattice.Gbasis.T
+        G = G_cart.norm(dim=-1)
         Gz = z12[..., None] * G[None, None, :]
         exp_gauss = torch.exp(
             -0.5 * sigma_sq * G.square()[None, None, :]
@@ -176,66 +177,53 @@ class EwaldSlab:
             exp_gauss * torch.special.erfcx(u_plus.clamp(min=0.0)),
             torch.exp(Gz.clamp(max=0.0)) * torch.erfc(u_plus),
         )
-        exp_erfc_minus = exp_erfc_plus.swapaxes(0, 1)
 
-        c = torch.cos(2 * np.pi * torch.einsum("ijl, gl -> ijg", r12, self.iG))
-        s = torch.sin(2 * np.pi * torch.einsum("ijl, gl -> ijg", r12, self.iG))
+        phase = (2 * np.pi) * torch.einsum("ijl, gl -> ijg", r12, self.iG)
+        c = torch.cos(phase)
 
-        zTerm = exp_erfc_plus / G
-        zTermG0 = -z12 * torch.erf(z12 * eta) - eta_by_sqrt_pi * torch.exp(
-            -eta_sq * z12 * z12
+        z_term = exp_erfc_plus / G
+        z_term_g0 = -z12 * torch.erf(z12 * eta) - eta_by_sqrt_pi * torch.exp(
+            -eta_sq * z12.square()
         )
-        zTerm_force = (exp_erfc_plus + exp_erfc_minus) / G
-        zTerm_prime = exp_erfc_plus - exp_erfc_minus
-
-        E12 = torch.einsum("ij, ijl, ijl-> ", prefac, c, zTerm)
-        E12 += (prefac * zTermG0).sum()
+        E12 = torch.einsum("ij, ijl, ijl -> ", prefac, c, z_term)
+        E12 += (prefac * z_term_g0).sum()
         E += E12
 
         # Reciprocal-space derivatives:
-        E12_r12 = (
-            2
-            * np.pi
-            * torch.einsum("ij, ijl, ijl, lm -> im ", prefac, -s, zTerm_force, self.iG)
-        )
-        E12_r12[:, self.i_dir] += L_i * torch.einsum(
-            "ij, ijl, ijl -> i", prefac, c, zTerm_prime
-        )
-        E12_r12[:, self.i_dir] += L_i * torch.einsum(
-            "ij, ij -> i", prefac, -2 * torch.erf(z12 * eta)
-        )
-
-        if positions.requires_grad:
-            positions.grad += E12_r12
-        if lattice.requires_grad:
-            E_RRTzz = (
-                E12
-                + 0.5
-                * torch.einsum("ij, ijl, ijl, ij -> ", prefac, c, zTerm_prime, z12)
-                - torch.einsum("ij, ij, ij -> ", prefac, torch.erf(z12 * eta), z12)
-            )
-            z_hat = lattice.Rbasis[:, self.i_dir] / L_i
-            minus_zTerm_G_by_G_1 = torch.einsum("ijl, l -> ijl", zTerm, 1 / G**2)
-            minus_zTerm_G_by_G_2 = -torch.einsum(
-                "ij, ijl, l -> ijl", z12, zTerm_prime / 2, 1 / G**2
-            )
-            minus_zTerm_G_by_G_3 = sigma * np.sqrt(2 / np.pi) / G.square() * exp_gauss
-            minus_zTerm_G_by_G = (
-                minus_zTerm_G_by_G_1 + minus_zTerm_G_by_G_2 + minus_zTerm_G_by_G_3
-            )
-            reciprocal_sum_stress_nonvol = torch.einsum(
-                "ij, ijl, ijl, la, lb -> ab",
-                prefac,
-                c,
-                minus_zTerm_G_by_G,
-                self.iG @ lattice.Gbasis.T,
-                self.iG @ lattice.Gbasis.T,
-            )
-            reciprocal_sum_stress_nonvol += E_RRTzz * torch.outer(z_hat, z_hat)
-
-            reciprocal_sum_stress_vol = -E12 * torch.eye(
-                3, dtype=Z.dtype, device=Z.device
-            )
-            lattice.grad += reciprocal_sum_stress_vol
-            lattice.grad += reciprocal_sum_stress_nonvol
+        if positions.requires_grad or lattice.requires_grad:
+            exp_erfc_minus = exp_erfc_plus.swapaxes(0, 1)
+            z_term_prime = exp_erfc_plus - exp_erfc_minus
+            if positions.requires_grad:
+                z_term_force = (exp_erfc_plus + exp_erfc_minus) / G
+                s = torch.sin(phase)
+                positions.grad += (2 * np.pi) * torch.einsum(
+                    "ij, ijl, ijl, lm -> im", prefac, -s, z_term_force, self.iG
+                )
+                positions.grad[:, self.i_dir] += L_i * (
+                    torch.einsum("ij, ijl, ijl -> i", prefac, c, z_term_prime)
+                    - 2.0 * torch.einsum("ij, ij -> i", prefac, torch.erf(z12 * eta))
+                )
+            if lattice.requires_grad:
+                E_RRT_zz = (
+                    E12
+                    + 0.5
+                    * torch.einsum("ij, ijl, ijl, ij -> ", prefac, c, z_term_prime, z12)
+                    - torch.einsum("ij, ij, ij -> ", prefac, torch.erf(z12 * eta), z12)
+                )
+                z_hat = lattice.Rbasis[:, self.i_dir] / L_i
+                minus_z_term_G_by_G = (
+                    z_term
+                    - 0.5 * z12[..., None] * z_term_prime
+                    + sigma * np.sqrt(2 / np.pi) * exp_gauss
+                ) / G.square()
+                lattice.grad += torch.einsum(
+                    "ij, ijl, ijl, la, lb -> ab",
+                    prefac,
+                    c,
+                    minus_z_term_G_by_G,
+                    G_cart,
+                    G_cart,
+                )
+                lattice.grad += E_RRT_zz * torch.outer(z_hat, z_hat)
+                lattice.grad -= E12 * torch.eye(3, dtype=Z.dtype, device=Z.device)
         return E
