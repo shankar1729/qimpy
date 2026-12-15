@@ -4,6 +4,7 @@ import torch
 import numpy as np
 
 from qimpy import rc
+from qimpy.math.spherical_harmonics import get_Ylm_to_spin_angle
 
 
 class PseudoQuantumNumbers:
@@ -238,44 +239,6 @@ class PseudoQuantumNumbers:
             ],
             device=rc.device,
         )
-
-
-@cache
-def get_Ylm_to_spin_angle(l: int) -> np.ndarray:
-    """Create 2(2l+1) x 2(2l+1) matrix transforming from (m, s) to (j, mj).
-    The (m, s) indices are along the first dimension, with inner s index.
-    The (j, mj) indices along the second dimension have an inner mj index for
-    j = l - 1/2 first (2l entries) and then for j = l + 1/2 (2l + 2 entries).
-    """
-    n_m = 2 * l + 1
-    n_minus = n_m - 1  # number of mj at j = l - 1/2
-    n_plus = n_m + 1  # number of mj at j = l + 1/2
-
-    # Initialize Clebsch Gordon coefficients:
-    C = np.zeros((2, n_m, n_minus + n_plus))  # s, m, (j,mj)
-    C_entries = np.sqrt(1.0 - np.arange(n_m) / n_m)  # unique entries at this l
-    if n_minus:
-        np.fill_diagonal(C[0, 0:, :n_minus], C_entries[1:])
-        np.fill_diagonal(C[1, 1:, :n_minus], -C_entries[:0:-1])
-    if n_plus:
-        np.fill_diagonal(C[0, :, n_minus + 1 :], C_entries[::-1])
-        np.fill_diagonal(C[1, :, n_minus + 0 :], C_entries)
-
-    # Account for real to complex harmonics transformation:
-    Y = np.zeros((n_m, n_m), dtype=np.complex128)
-    Y[l, l] = 1.0  # m = 0 not transformed
-    m = np.arange(1, l + 1)
-    parity = (-1) ** m
-    sqrt_half = np.sqrt(0.5)
-    Y[l + m, l + m] = sqrt_half * parity
-    Y[l + m, l - m] = sqrt_half
-    Y[l - m, l + m] = sqrt_half * parity * 1j
-    Y[l - m, l - m] = sqrt_half * (-1j)
-    return (
-        (Y @ C)  # transform Clebsh-Gordon to apply for real harmonics
-        .swapaxes(0, 1)
-        .reshape(n_m * 2, n_m * 2)
-    )  # s, m -> combined (m, s)
 
 
 @cache

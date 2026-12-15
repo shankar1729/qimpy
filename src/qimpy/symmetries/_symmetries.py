@@ -1,3 +1,5 @@
+from functools import cached_property
+
 import numpy as np
 import torch
 
@@ -13,6 +15,11 @@ from ._positions import (
     symmetrize_forces,
 )
 from ._grid import check_grid_shape, get_grid_shape
+from ._spherical import (
+    _spinor_rotations,
+    get_spherical_matrices,
+    symmetrize_spherical,
+)
 
 
 class Symmetries(TreeNode):
@@ -36,6 +43,8 @@ class Symmetries(TreeNode):
     symmetrize_forces = symmetrize_forces
     check_grid_shape = check_grid_shape
     get_grid_shape = get_grid_shape
+    get_spherical_matrices = get_spherical_matrices
+    symmetrize_spherical = symmetrize_spherical
 
     def __init__(
         self,
@@ -304,3 +313,14 @@ class Symmetries(TreeNode):
     def rot_cart(self) -> torch.Tensor:
         """Symmetry rotation matrices in Cartesian coordinates."""
         return self.lattice.Rbasis @ self.rot @ self.lattice.invRbasis
+
+    @cached_property
+    def rot_spinor(self) -> torch.Tensor:
+        """SU(2) spinor rotation matrices (`n_sym x 2 x 2`, complex)."""
+        return _spinor_rotations(self.rot_cart)
+
+    @cached_property
+    def _spherical_cache(self) -> dict[tuple[int, bool, bool], torch.Tensor]:
+        """Cache of spherical / spin-angle symmetry matrices keyed by
+        `(l, spinor, relativistic)`."""
+        return {}

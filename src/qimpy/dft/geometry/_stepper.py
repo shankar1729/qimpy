@@ -85,7 +85,7 @@ class Stepper:
         log.info("")
         self._lowdin = Lowdin(electrons.C)
         ions.Q, ions.M = self._lowdin.analyze(
-            electrons.fillings.f, electrons.spin_polarized
+            electrons.fillings.f, electrons.spin_polarized, system.symmetries
         )
         ions.report(report_grad=True)  # positions, forces, Lowdin Q/M
         if system.lattice.compute_stress:

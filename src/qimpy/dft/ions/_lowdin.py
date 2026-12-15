@@ -8,6 +8,7 @@ import torch.distributed as dist
 from qimpy import rc, dft
 from qimpy.profiler import stopwatch
 from qimpy.math import ortho_matrix, cis, abs_squared
+from qimpy.symmetries import Symmetries
 
 
 class LowdinResults(NamedTuple):
@@ -36,9 +37,15 @@ class Lowdin:
         self.psi_OC = psi_OC.wait()
 
     @stopwatch(name="Lowdin.analyze")
-    def analyze(self, f: torch.Tensor, spin_polarized: bool) -> LowdinResults:
+    def analyze(
+        self,
+        f: torch.Tensor,
+        spin_polarized: bool,
+        symmetries: Symmetries | None = None,
+    ) -> LowdinResults:
         """Calculate Lowdin charges and magnetizations (if `spin_polarized`).
-        Here, `f` are the occupation factors corresponding to wavefunctions `C`."""
+        Here, `f` are the occupation factors corresponding to wavefunctions `C`,
+        and optional `symmetries` symmetrizes the per-ion charges and moments."""
         basis = self.C.basis
         ions = basis.ions
         index = ions.get_atomic_orbital_index(basis)
@@ -69,8 +76,7 @@ class Lowdin:
                 # Advance to next species:
                 i_psi_start = i_psi_stop
             Q = Z - result[0]
-            Mvec = result[1:].T  # vector M per atom
-            return LowdinResults(Q, Mvec)
+            M: torch.Tensor | None = result[1:].T  # vector M per atom
         else:
             # Diagonal components of density matrix suffice:
             Rho = torch.einsum("skb, skab -> sa", wf, abs_squared(lowdin)).contiguous()
@@ -80,7 +86,17 @@ class Lowdin:
             Ns.index_add_(1, i_ion, Rho)
             Q = Z - Ns.sum(dim=0)
             M = (Ns[0] - Ns[1]) if spin_polarized else None  # scalar or no M per atom
-            return LowdinResults(Q, M)
+
+        if (symmetries is not None) and (symmetries.n_sym > 1) and ions.n_ions:
+            Q = Q[symmetries.position_map].mean(dim=0)
+            if M is not None:
+                if M.ndim == 1:
+                    M = M[symmetries.position_map].mean(dim=0)
+                else:
+                    rot_cart = symmetries.rot_cart
+                    rot_spin = rot_cart * torch.linalg.det(rot_cart).view(-1, 1, 1)
+                    M = (M[symmetries.position_map] @ rot_spin).mean(dim=0)
+        return LowdinResults(Q, M)
 
     def remove_atomic_projections(self) -> None:
         """Subtract best-fit atomic projections of wavefunctions."""

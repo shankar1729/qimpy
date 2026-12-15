@@ -9,6 +9,7 @@ from qimpy import rc
 from qimpy.grid import FieldH, Grid
 from qimpy.io import Unit
 from qimpy.lattice import Lattice
+from qimpy.math import spherical_harmonics as sh
 from . import LabeledPositions, Symmetries
 from ._positions import _wrap
 
@@ -383,3 +384,139 @@ def test_field_symmetrizer_mpi(spin_vector: bool) -> None:
     z_slice = slice(grid_par.split2H.i_start, grid_par.split2H.i_stop)
     assert torch.allclose(f_par.data, f_seq.data[..., z_slice], atol=1e-12)
     assert torch.allclose(f_par ^ f_par, f_seq ^ f_seq, atol=1e-12)
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize(
+    "system",
+    [
+        dict(name="cubic", a=5.0),
+        dict(name="hexagonal", a=4.0, c=6.0),
+    ],
+)
+def test_spherical_and_spinor_matrices(system: dict) -> None:
+    """Verify spherical harmonic, spinor, and spin-angle symmetry matrices."""
+    lattice = Lattice(system=system)
+    sym = Symmetries(lattice=lattice)
+    rot_cart = sym.rot_cart
+    rot_proper = rot_cart * torch.linalg.det(rot_cart).view(-1, 1, 1)
+
+    # Spinor rotations: unitarity and SU(2) <-> SO(3) covariance with Pauli matrices:
+    U_spin = sym.rot_spinor
+    eye2 = torch.eye(2, dtype=torch.cdouble, device=rc.device)
+    assert torch.allclose(U_spin.adjoint() @ U_spin, eye2[None], atol=1e-13)
+    sigma = torch.tensor(
+        [
+            [[0.0, 1.0], [1.0, 0.0]],
+            [[0.0, -1.0j], [1.0j, 0.0]],
+            [[1.0, 0.0], [0.0, -1.0]],
+        ],
+        dtype=torch.cdouble,
+        device=rc.device,
+    )
+    sigma_rot = torch.einsum("sij, jpq -> sipq", rot_proper.to(torch.cdouble), sigma)
+    sigma_conj = U_spin[:, None].adjoint() @ sigma[None] @ U_spin[:, None]
+    assert torch.allclose(sigma_conj, sigma_rot, atol=1e-13)
+
+    # Group multiplication table for double-cover check:
+    rot_pair = torch.einsum("iab, jbc -> ijac", sym.rot, sym.rot)
+    i_pair = (
+        ((rot_pair[:, :, None] - sym.rot[None, None]) ** 2)
+        .sum(dim=(3, 4))
+        .argmin(dim=2)
+    )
+
+    # Real Ylm rotation matrices up to L_MAX:
+    rng = torch.Generator().manual_seed(0)
+    r_test = torch.randn((5, 3), dtype=torch.double, generator=rng).to(rc.device)
+    r_rot = r_test @ rot_cart.transpose(-2, -1)
+    Y_test = sh.get_harmonics(sh.L_MAX, r_test)
+    Y_rot = sh.get_harmonics(sh.L_MAX, r_rot)
+    for l in range(sh.L_MAX + 1):
+        D_l = sym.get_spherical_matrices(l)
+        eye = torch.eye(2 * l + 1, dtype=torch.double, device=rc.device)
+        assert torch.allclose(D_l.transpose(-2, -1) @ D_l, eye[None], atol=1e-12)
+        lm_slice = slice(l**2, (l + 1) ** 2)
+        assert torch.allclose(
+            D_l @ Y_test[lm_slice], Y_rot[lm_slice].transpose(0, 1), atol=1e-12
+        )
+        # Exact group closure:
+        D_pair = D_l[:, None] @ D_l[None, :]
+        assert torch.allclose(D_pair, D_l[i_pair], atol=1e-12)
+
+    # Spinorial non-relativistic and relativistic (spin-angle) matrices:
+    for l in range(4):
+        for relativistic in (False, True):
+            D_s = sym.get_spherical_matrices(l, spinor=True, relativistic=relativistic)
+            dim = 2 * (2 * l + 1)
+            eye_s = torch.eye(dim, dtype=torch.cdouble, device=rc.device)
+            assert torch.allclose(D_s.adjoint() @ D_s, eye_s[None], atol=1e-12)
+            # SU(2) group closure up to +/-1 sign:
+            D_pair = D_s[:, None] @ D_s[None, :]
+            D_ref = D_s[i_pair]
+            err_plus = (D_pair - D_ref).abs().amax(dim=(-2, -1))
+            err_minus = (D_pair + D_ref).abs().amax(dim=(-2, -1))
+            assert torch.minimum(err_plus, err_minus).max() < 1e-12
+            if relativistic and l > 0:
+                # Total-angular-momentum j = l -/+ 1/2 subspaces must not mix:
+                assert D_s[:, : 2 * l, 2 * l :].abs().max() < 1e-12
+                assert D_s[:, 2 * l :, : 2 * l].abs().max() < 1e-12
+
+
+@pytest.mark.mpi_skip
+def test_symmetrize_spherical() -> None:
+    """Verify spherical density matrix symmetrization across orbitals and spinors."""
+    # Hexagonal cell with 3 atoms forming a C3 ring around z (plus D6h mirrors/inversion):
+    lattice = Lattice(system=dict(name="hexagonal", a=6.0, c=8.0))
+    positions = torch.tensor(
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.2, -0.2, 0.0]],
+        dtype=torch.double,
+        device=rc.device,
+    )
+    sym = Symmetries(
+        lattice=lattice,
+        labeled_positions=LabeledPositions(
+            positions=positions, scalars=torch.ones((1, 3), device=rc.device)
+        ),
+    )
+    assert sym.n_sym >= 6
+
+    rng = torch.Generator().manual_seed(11)
+    for l in range(4):
+        for spinor, relativistic in ((False, False), (True, False), (True, True)):
+            dim = (2 if spinor else 1) * (2 * l + 1)
+            dtype = torch.cdouble if spinor else torch.double
+            rho = torch.randn((2, 3, dim, dim), dtype=dtype, generator=rng).to(
+                rc.device
+            )
+            rho = 0.5 * (
+                rho + rho.adjoint()
+            )  # batched (spin x atom x dim x dim) Hermitian
+            rho_sym = sym.symmetrize_spherical(
+                rho, slice(None), l, spinor=spinor, relativistic=relativistic
+            )
+            assert torch.allclose(rho_sym, rho_sym.adjoint(), atol=1e-13)
+            D = sym.get_spherical_matrices(l, spinor=spinor, relativistic=relativistic)
+            for s in range(sym.n_sym):
+                transformed = D[s].adjoint() @ rho_sym[:, sym.position_map[s]] @ D[s]
+                assert torch.allclose(transformed, rho_sym, atol=1e-12)
+
+    # In D6h (contains sigma_z mirror plane), in-plane radial pseudovector M must vanish:
+    rot_cart = sym.rot_cart
+    rot_spin = rot_cart * torch.linalg.det(rot_cart).view(-1, 1, 1)
+    M_rad = torch.nn.functional.normalize(positions @ lattice.Rbasis.T, dim=-1)
+    assert (M_rad[sym.position_map] @ rot_spin).mean(dim=0).abs().max() < 1e-13
+    # Under C3/D3 subgroup (preserving radial pseudovectors), C3 moments remain intact:
+    sym_d3 = Symmetries(
+        lattice=lattice,
+        labeled_positions=LabeledPositions(
+            positions=positions.clone(),
+            scalars=torch.ones((1, 3), device=rc.device),
+            pseudovectors=M_rad[None],
+        ),
+    )
+    assert sym_d3.n_sym == 6  # D3: includes 3-fold rotations without sigma_z
+    rot_spin_d3 = sym_d3.rot_cart * torch.linalg.det(sym_d3.rot_cart).view(-1, 1, 1)
+    assert torch.allclose(
+        (M_rad[sym_d3.position_map] @ rot_spin_d3).mean(dim=0), M_rad, atol=1e-12
+    )
