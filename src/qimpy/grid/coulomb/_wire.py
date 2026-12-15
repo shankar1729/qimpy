@@ -336,7 +336,7 @@ class EwaldWire:
         ws = lattice.wigner_seitz_cell
         pos = (
             lattice.center
-            + ws.wrap((positions - lattice.center) @ lattice.Rbasis.T)
+            + ws.wrap((positions.detach() - lattice.center) @ lattice.Rbasis.T)
             @ lattice.invRbasis.T
         )
 

@@ -130,7 +130,8 @@ class EwaldSlab:
         E = 0.5 * (-Z.square().sum() * eta * TWO_BY_SQRT_PI)
 
         # Wrap positions around lattice center (matters only in truncated direction):
-        pos = positions - (positions - lattice.center).round()
+        pos = positions.detach()
+        pos = pos - (pos - lattice.center).round()
 
         # Real-space energy:
         r_cut = 1e-6  # cutoff to detect self-term

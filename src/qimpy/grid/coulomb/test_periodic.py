@@ -54,7 +54,7 @@ def test_periodic_ewald(net_charge: float) -> None:
     pos.requires_grad_(True)
     pos.grad = torch.zeros_like(pos)
     lattice.requires_grad_(True, clear=True)
-    E = float(coul.ewald(pos, Z).detach())
+    E = float(coul.ewald(pos, Z))
 
     rng = torch.Generator(device=rc.device).manual_seed(42)
     dx = 1e-4 * torch.empty_like(pos).normal_(generator=rng)

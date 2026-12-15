@@ -121,7 +121,7 @@ class EwaldIsolated:
         lattice = self.lattice
         Rbasis = lattice.Rbasis
         ws = lattice.wigner_seitz_cell
-        r_pos = ws.wrap((positions - lattice.center) @ Rbasis.T)
+        r_pos = ws.wrap((positions.detach() - lattice.center) @ Rbasis.T)
         r_vec = r_pos[:, None, :] - r_pos[None, :, :]  # Cartesian pair separations
         if ws.boundary_distance(r_vec).max().item() >= 0.0:
             raise ValueError("Inter-atomic separation exceeds Wigner-Seitz cell.")
@@ -137,4 +137,4 @@ class EwaldIsolated:
         if lattice.requires_grad:
             stress = 0.5 * torch.einsum("ij, ija, ijb -> ab", ZZ_by_r3, r_vec, r_vec)
             lattice.grad -= stress
-        return E.detach()
+        return E

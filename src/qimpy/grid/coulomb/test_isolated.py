@@ -48,7 +48,7 @@ def test_isolated_ewald() -> None:
     pos.requires_grad_(True)
     pos.grad = torch.zeros_like(pos)
     lattice.requires_grad_(True, clear=True)
-    E = float(coul.ewald(pos, Z).detach())
+    E = float(coul.ewald(pos, Z))
 
     # Compare energy against direct pairwise sum:
     r_cart = pos.detach() @ lattice.Rbasis.T

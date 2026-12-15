@@ -101,7 +101,8 @@ class EwaldPeriodic:
 
         # Real-space energy:
         r_cut = 1e-6  # cutoff to detect self-term
-        pos = positions - torch.floor(0.5 + positions)  # in [-0.5,0.5)
+        pos = positions.detach()
+        pos = pos - torch.floor(0.5 + pos)  # in [-0.5,0.5)
         x = self.iR.view(1, 1, -1, 3) + (pos.view(-1, 1, 1, 3) - pos.view(1, -1, 1, 3))
         r_vec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
         r = r_vec.norm(dim=-1)
