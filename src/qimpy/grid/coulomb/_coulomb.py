@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Protocol
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -165,14 +165,19 @@ class KernelEmbed:
 
     embedder: Embedder
     kernel: Kernel
-    G0_correction: float = 0.0
+    G0_correction: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.G0_correction = self.kernel.G0_correction
 
     def __call__(self, rho: FieldH) -> FieldH:
+        """Apply coulomb operator on charge density `rho`."""
         rho_expanded = ~self.embedder.expand(~rho)
         phi_expanded = self.kernel(rho_expanded)
         return ~self.embedder.shrink(~phi_expanded)
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
+        """Return stress due to Coulomb interaction between `rho1` and `rho2`."""
         rho1_expanded = ~self.embedder.expand(~rho1)
         rho2_expanded = ~self.embedder.expand(~rho2)
         return self.kernel.stress(rho1_expanded, rho2_expanded)
