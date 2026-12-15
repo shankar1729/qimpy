@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import TypeVar, Any, Sequence
+from typing import TypeVar, Any, Sequence, Iterator
 from abc import abstractmethod
 
 import numpy as np
@@ -257,6 +257,11 @@ class Field(Gradable[FieldType]):
     def __setitem__(self: FieldType, index: Any, value: FieldType) -> None:
         """Assign to slice on batch dimensions"""
         self.data[index] = value.data
+
+    def __iter__(self: FieldType) -> Iterator[FieldType]:
+        """Iterate over first batch dimension."""
+        assert self.data.ndim > 3, "Cannot iterate over Field with no batch dimensions."
+        return (self.__class__(self.grid, data=data) for data in self.data)
 
     def gradient(
         self: FieldType, dim: int = 0, zero_nyquist: bool = False
