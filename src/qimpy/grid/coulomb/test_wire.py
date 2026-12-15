@@ -53,7 +53,7 @@ def test_wire_ewald(i_dir: int, analytic: bool) -> None:
     )
     coul = Coulomb(grid=grid, analytic=analytic)
     pos = torch.tensor(
-        [[0.1, 0.2, 0.3], [0.22, 0.15, 0.71], [-0.05, 0.08, 0.52]],
+        [[0.1, 0.2, -0.2], [0.22, 0.15, 0.21], [-0.05, 0.08, 0.02]],
         dtype=torch.double,
         device=rc.device,
     )
@@ -89,6 +89,19 @@ def test_wire_ewald(i_dir: int, analytic: bool) -> None:
         lat_s = Lattice(Rbasis=lattice.Rbasis + sign * dR, periodic=lattice.periodic)
         dE_stress_fd += 0.5 * sign * float(EwaldWire(lat_s, i_dir, rho0)(pos_d, Z))
     assert abs(dE_stress_a - dE_stress_fd) < 1e-7 * max(abs(dE_stress_fd), 1.0)
+
+    # Verify wrapping around non-zero center and transverse WS boundary check:
+    E_ref = float(coul.ewald(pos_d, Z))
+    lat_c = Lattice(
+        Rbasis=lattice.Rbasis, periodic=lattice.periodic, center=(0.5, 0.5, 0.5)
+    )
+    assert abs(float(EwaldWire(lat_c, i_dir, rho0)(pos_d + 0.5, Z)) - E_ref) < 1e-13
+    j_dir = (i_dir + 1) % 3
+    pos_bad = pos_d.clone()
+    pos_bad[0, j_dir] = -0.3
+    pos_bad[1, j_dir] = 0.3
+    with pytest.raises(ValueError):
+        coul.ewald(pos_bad, Z)
 
 
 @pytest.mark.mpi_skip

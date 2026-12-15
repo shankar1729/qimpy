@@ -334,11 +334,12 @@ class EwaldWire:
             return torch.tensor(0.0, device=Z.device)
         E = -0.5 * Zsq_tot * eta * TWO_BY_SQRT_PI
 
-        # Reduce positions into Wigner-Seitz cell centered on first atom:
+        # Reduce positions into Wigner-Seitz cell centered on lattice.center:
         ws = lattice.wigner_seitz_cell
-        pos0 = positions[0:1]
         pos = (
-            pos0 + ws.wrap((positions - pos0) @ lattice.Rbasis.T) @ lattice.invRbasis.T
+            lattice.center
+            + ws.wrap((positions - lattice.center) @ lattice.Rbasis.T)
+            @ lattice.invRbasis.T
         )
 
         # Real-space sum:
@@ -372,9 +373,12 @@ class EwaldWire:
         rho12_vec[..., i_dir] = 0.0
         rho12_cart = rho12_vec @ lattice.Rbasis.T
         rho12 = rho12_cart.norm(dim=-1)
-        if rho12.max().item() > self.rho_max:
+        if (
+            ws.boundary_distance(rho12_cart).max().item() >= 0.0
+            or rho12.max().item() > self.rho_max
+        ):
             raise ValueError(
-                "Transverse inter-atomic separation exceeds Wigner-Seitz circum-radius."
+                "Transverse inter-atomic separation exceeds 2D Wigner-Seitz cell."
             )
         z12 = r12[..., i_dir]
 
