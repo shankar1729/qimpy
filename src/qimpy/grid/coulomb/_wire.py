@@ -354,7 +354,6 @@ class EwaldWire:
         iGz = torch.arange(1, self.n_recip + 1, device=Z.device, dtype=torch.double)
         phase = (2 * np.pi) * z12[..., None] * iGz[None, None, :]
         c = 2.0 * torch.cos(phase)
-        s = 2.0 * torch.sin(phase)
 
         need_grad = positions.requires_grad or lattice.requires_grad
         if need_grad:
@@ -372,6 +371,7 @@ class EwaldWire:
                 "ijg, gij -> ij", c, cbar_deriv_by_rho[1:]
             )
             if positions.requires_grad:
+                s = 2.0 * torch.sin(phase)
                 positions.grad[:, i_dir] += (4 * np.pi) * torch.einsum(
                     "ij, ijg, gij, g -> i", prefac, -s, cbar_val[1:], iGz
                 )

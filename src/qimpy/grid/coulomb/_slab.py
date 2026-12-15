@@ -51,7 +51,7 @@ class KernelSlab:
         kernel = torch.einsum("..., ...a, ...b -> ab...", prefac, iG_plane, iG_plane)
 
         # Set normal component:
-        R_by_Gi_sq = radius / Gbasis[..., self.i_dir].square().sum().item()
+        R_by_Gi_sq = radius / Gbasis[:, self.i_dir].square().sum().item()
         prefac = Gsq_inv * (combo * iG_perp.square() + R_by_Gi_sq * exp_cos * G_plane)
         prefac[Gsq == 0.0] = -(radius * R_by_Gi_sq)
         kernel[self.i_dir, self.i_dir] = (4 * np.pi) * prefac
@@ -175,14 +175,14 @@ class EwaldSlab:
                 )
                 positions.grad[:, self.i_dir] += L_i * (
                     torch.einsum("ij, ijl, ijl -> i", prefac, c, z_term_prime)
-                    - 2.0 * torch.einsum("ij, ij -> i", prefac, torch.erf(z12 * eta))
+                    - 2.0 * (prefac * torch.erf(z12 * eta)).sum(dim=1)
                 )
             if lattice.requires_grad:
                 E_RRT_zz = (
                     E12
                     + 0.5
                     * torch.einsum("ij, ijl, ijl, ij -> ", prefac, c, z_term_prime, z12)
-                    - torch.einsum("ij, ij, ij -> ", prefac, torch.erf(z12 * eta), z12)
+                    - (prefac * torch.erf(z12 * eta) * z12).sum()
                 )
                 z_hat = lattice.Rbasis[:, self.i_dir] / L_i
                 minus_z_term_G_by_G = (
