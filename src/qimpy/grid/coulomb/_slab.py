@@ -164,26 +164,28 @@ class EwaldSlab:
             )
         G = ((self.iG @ lattice.Gbasis.T).square().sum(dim=-1)).sqrt()
 
-        expPlus = torch.exp(torch.einsum("i, jk -> jki", G, z12))
-        expMinus = 1 / expPlus
-        erfcPlus = torch.erfc(
-            eta * (sigma_sq * G.view(1, 1, -1) + z12.view(*z12.size(), 1))
+        Gz = z12[..., None] * G[None, None, :]
+        exp_gauss = torch.exp(
+            -0.5 * sigma_sq * G.square()[None, None, :]
+            - eta_sq * z12.square()[..., None]
         )
-        erfcMinus = torch.erfc(
-            eta * (sigma_sq * G.view(1, 1, -1) - z12.view(*z12.size(), 1))
+        u_plus = eta * (sigma_sq * G[None, None, :] + z12[..., None])
+        exp_erfc_plus = torch.where(
+            u_plus >= 0.0,
+            exp_gauss * torch.special.erfcx(u_plus.clamp(min=0.0)),
+            torch.exp(Gz.clamp(max=0.0)) * torch.erfc(u_plus),
         )
+        exp_erfc_minus = exp_erfc_plus.swapaxes(0, 1)
 
         c = torch.cos(2 * np.pi * torch.einsum("ijl, gl -> ijg", r12, self.iG))
         s = torch.sin(2 * np.pi * torch.einsum("ijl, gl -> ijg", r12, self.iG))
 
-        zTerm = torch.einsum("i, jki -> jki", 1 / G, expPlus * erfcPlus)
+        zTerm = exp_erfc_plus / G
         zTermG0 = -z12 * torch.erf(z12 * eta) - eta_by_sqrt_pi * torch.exp(
             -eta_sq * z12 * z12
         )
-        zTerm_force = torch.einsum(
-            "i, jki -> jki", 1 / G, expPlus * erfcPlus + expMinus * erfcMinus
-        )
-        zTerm_prime = expPlus * erfcPlus - expMinus * erfcMinus
+        zTerm_force = (exp_erfc_plus + exp_erfc_minus) / G
+        zTerm_prime = exp_erfc_plus - exp_erfc_minus
 
         E12 = torch.einsum("ij, ijl, ijl-> ", prefac, c, zTerm)
         E12 += (prefac * zTermG0).sum()
@@ -216,11 +218,7 @@ class EwaldSlab:
             minus_zTerm_G_by_G_2 = -torch.einsum(
                 "ij, ijl, l -> ijl", z12, zTerm_prime / 2, 1 / G**2
             )
-            minus_zTerm_G_by_G_3 = torch.einsum(
-                "l, ij -> ijl",
-                sigma * np.sqrt(2 / np.pi) * torch.exp(-0.5 * sigma_sq * G**2) / G**2,
-                torch.exp(-eta_sq * z12**2),
-            )
+            minus_zTerm_G_by_G_3 = sigma * np.sqrt(2 / np.pi) / G.square() * exp_gauss
             minus_zTerm_G_by_G = (
                 minus_zTerm_G_by_G_1 + minus_zTerm_G_by_G_2 + minus_zTerm_G_by_G_3
             )
