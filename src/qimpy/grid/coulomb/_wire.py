@@ -8,10 +8,9 @@ import torch
 from qimpy import log, rc
 from qimpy.lattice import Lattice
 from qimpy.math import quintic_spline, special
-from qimpy.math.special import TWO_BY_SQRT_PI
 from qimpy.mpi import TaskDivision, all_gather_padded
 from qimpy.grid import Grid, FieldH, coulomb
-from ._periodic import get_mesh
+from ._periodic import ewald_real_space, get_mesh
 
 
 class KernelWire:
@@ -325,12 +324,6 @@ class EwaldWire:
         lattice = self.lattice
         i_dir = self.i_dir
         sigma = self.sigma
-        eta = np.sqrt(0.5) / sigma
-        eta_sq = eta * eta
-
-        # Self-energy term:
-        Zsq_tot = Z.square().sum()
-        E = -0.5 * Zsq_tot * eta * TWO_BY_SQRT_PI
 
         # Reduce positions into Wigner-Seitz cell centered on lattice.center:
         ws = lattice.wigner_seitz_cell
@@ -339,29 +332,7 @@ class EwaldWire:
             + ws.wrap((positions.detach() - lattice.center) @ lattice.Rbasis.T)
             @ lattice.invRbasis.T
         )
-
-        # Real-space sum:
-        r_cut = 1e-6
-        x = self.iR.view(1, 1, -1, 3) + (pos.view(-1, 1, 1, 3) - pos.view(1, -1, 1, 3))
-        r_vec = x @ lattice.Rbasis.T
-        r = r_vec.norm(dim=-1)
-        r[torch.where(r < r_cut)] = coulomb.N_SIGMAS_PER_WIDTH * sigma
-        Zprod = Z.view(-1, 1, 1) * Z.view(1, -1, 1)
-        Eterm = Zprod * torch.erfc(eta * r) / r
-        E += 0.5 * Eterm.sum()
-
-        if positions.requires_grad or lattice.requires_grad:
-            r_sq = r.square()
-            gauss_term = eta * TWO_BY_SQRT_PI * Zprod * torch.exp(-eta_sq * r_sq)
-            E_r_by_r = -(Eterm + gauss_term) / r_sq
-            if positions.requires_grad:
-                positions.grad += torch.einsum(
-                    "ijr, ijra -> ia", E_r_by_r, r_vec @ lattice.Rbasis
-                )
-            if lattice.requires_grad:
-                lattice.grad += 0.5 * torch.einsum(
-                    "ijr, ijra, ijrb -> ab", E_r_by_r, r_vec, r_vec
-                )
+        E = ewald_real_space(lattice, self.iR, pos, positions, Z, sigma)
 
         # Reciprocal-space sum:
         L = lattice.Rbasis[:, i_dir].norm().item()

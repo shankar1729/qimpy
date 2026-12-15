@@ -87,43 +87,20 @@ class EwaldPeriodic:
             return torch.tensor(0.0, dtype=Z.dtype, device=Z.device)
         sigma = self.sigma
         sigma_sq = sigma**2
-        eta = np.sqrt(0.5) / sigma
         lattice = self.lattice
 
-        # Position independent terms:
-        Ztot_sq = Z.sum().square()
-        Zsq_tot = Z.square().sum()
-        E_Gzero = 0.5 * ((4 * np.pi) * (-0.5 * sigma_sq * Ztot_sq) / lattice.volume)
-        E_self = 0.5 * (-Zsq_tot * eta * TWO_BY_SQRT_PI)
-        E = E_Gzero + E_self
+        # Position independent G=0 term:
+        E_Gzero = (
+            0.5 * (4 * np.pi) * (-0.5 * sigma_sq * Z.sum().square()) / lattice.volume
+        )
+        E = E_Gzero
         if lattice.requires_grad:
             lattice.grad -= E_Gzero * torch.eye(3, device=Z.device)
 
-        # Real-space energy:
-        r_cut = 1e-6  # cutoff to detect self-term
+        # Wrap positions and add self + real-space Ewald energy:
         pos = positions.detach()
         pos = pos - torch.floor(0.5 + pos)  # in [-0.5,0.5)
-        x = self.iR.view(1, 1, -1, 3) + (pos.view(-1, 1, 1, 3) - pos.view(1, -1, 1, 3))
-        r_vec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
-        r = r_vec.norm(dim=-1)
-        r[r < r_cut] = coulomb.N_SIGMAS_PER_WIDTH * sigma
-        Zprod = Z.view(-1, 1, 1) * Z.view(1, -1, 1)
-        Eterm = Zprod * torch.erfc(eta * r) / r
-        E += 0.5 * Eterm.sum()
-
-        # Real-space derivatives:
-        if positions.requires_grad or lattice.requires_grad:
-            r_sq = r.square()
-            gauss_term = eta * TWO_BY_SQRT_PI * Zprod * torch.exp((-(eta**2)) * r_sq)
-            E_r_by_r = -(Eterm + gauss_term) / r_sq  # (dE/dr)/r
-            if positions.requires_grad:
-                positions.grad += torch.einsum(
-                    "ijr, ijra -> ia", E_r_by_r, r_vec @ lattice.Rbasis
-                )
-            if lattice.requires_grad:
-                lattice.grad += 0.5 * torch.einsum(
-                    "ijr, ijra, ijrb -> ab", E_r_by_r, r_vec, r_vec
-                )
+        E += ewald_real_space(lattice, self.iR, pos, positions, Z, sigma)
 
         # Reciprocal-space energy:
         Sf = torch.exp((-2j * np.pi) * (self.iG @ pos.T))  # Translation phases
@@ -143,6 +120,44 @@ class EwaldPeriodic:
             lattice.grad += 0.5 * torch.einsum("g, ga, gb -> ab", stress_term, G, G)
             lattice.grad -= Erecip * torch.eye(3, device=Z.device)
         return E
+
+
+def ewald_real_space(
+    lattice: Lattice,
+    iR: torch.Tensor,
+    pos: torch.Tensor,
+    positions: torch.Tensor,
+    Z: torch.Tensor,
+    sigma: float,
+) -> torch.Tensor:
+    """Compute self-energy and real-space Ewald sum, accumulating gradients."""
+    eta = np.sqrt(0.5) / sigma
+    Zprod = Z[:, None] * Z[None, :]
+    E = -0.5 * Z.square().sum() * eta * TWO_BY_SQRT_PI
+
+    r_cut = 1e-6  # cutoff to detect self-term
+    x = iR[None, None, :, :] + (pos[:, None, None, :] - pos[None, :, None, :])
+    r_vec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
+    r = r_vec.norm(dim=-1)
+    r[r < r_cut] = coulomb.N_SIGMAS_PER_WIDTH * sigma
+    Eterm = Zprod[..., None] * torch.erfc(eta * r) / r
+    E += 0.5 * Eterm.sum()
+
+    if positions.requires_grad or lattice.requires_grad:
+        r_sq = r.square()
+        gauss_term = (
+            eta * TWO_BY_SQRT_PI * Zprod[..., None] * torch.exp((-(eta**2)) * r_sq)
+        )
+        E_r_by_r = -(Eterm + gauss_term) / r_sq  # (dE/dr)/r
+        if positions.requires_grad:
+            positions.grad += torch.einsum(
+                "ijr, ijra -> ia", E_r_by_r, r_vec @ lattice.Rbasis
+            )
+        if lattice.requires_grad:
+            lattice.grad += 0.5 * torch.einsum(
+                "ijr, ijra, ijrb -> ab", E_r_by_r, r_vec, r_vec
+            )
+    return E
 
 
 # Compute Ewald real and reciprocal meshes:

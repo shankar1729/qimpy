@@ -4,10 +4,9 @@ import numpy as np
 import torch
 
 from qimpy import log
-from qimpy.math.special import TWO_BY_SQRT_PI
 from qimpy.lattice import Lattice
-from qimpy.grid import Grid, FieldH, coulomb
-from ._periodic import get_mesh
+from qimpy.grid import Grid, FieldH
+from ._periodic import ewald_real_space, get_mesh
 
 
 class KernelSlab:
@@ -126,39 +125,13 @@ class EwaldSlab:
         eta_sq = eta**2
         eta_by_sqrt_pi = 1 / (eta * np.sqrt(np.pi))
 
-        # Position independent self-energy term:
-        E = 0.5 * (-Z.square().sum() * eta * TWO_BY_SQRT_PI)
-
         # Wrap positions around lattice center (matters only in truncated direction):
         pos = positions.detach()
         pos = pos - (pos - lattice.center).round()
-
-        # Real-space energy:
-        r_cut = 1e-6  # cutoff to detect self-term
-        x = self.iR.view(1, 1, -1, 3) + (pos.view(-1, 1, 1, 3) - pos.view(1, -1, 1, 3))
-        r_vec = x @ lattice.Rbasis.T  # Cartesian separations for all pairs
-        r = r_vec.norm(dim=-1)
-        r[torch.where(r < r_cut)] = coulomb.N_SIGMAS_PER_WIDTH * sigma
-        Zprod = Z.view(-1, 1, 1) * Z.view(1, -1, 1)
-        Eterm = Zprod * torch.erfc(eta * r) / r
-        E += 0.5 * Eterm.sum()
-
-        # Real-space derivatives:
-        if positions.requires_grad or lattice.requires_grad:
-            r_sq = r.square()
-            gauss_term = (eta * TWO_BY_SQRT_PI) * torch.exp(-eta_sq * r_sq) * Zprod
-            E_r_by_r = -(Eterm + gauss_term) / r_sq
-            if positions.requires_grad:
-                positions.grad += torch.einsum(
-                    "ijr, ijra -> ia", E_r_by_r, r_vec @ lattice.Rbasis
-                )
-            if lattice.requires_grad:
-                lattice.grad += 0.5 * torch.einsum(
-                    "ijr, ijra, ijrb -> ab", E_r_by_r, r_vec, r_vec
-                )
+        E = ewald_real_space(lattice, self.iR, pos, positions, Z, sigma)
 
         # Reciprocal-space energy:
-        prefac = Zprod[..., 0] * np.pi / self.area
+        prefac = (np.pi / self.area) * Z[:, None] * Z[None, :]
         r12 = pos.view(-1, 1, 3) - pos.view(1, -1, 3)
         z12 = L_i * r12[..., self.i_dir]
         if z12.abs().max().item() >= 0.5 * L_i:
