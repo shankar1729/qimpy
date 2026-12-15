@@ -77,6 +77,7 @@ class Kmesh(Kpoints):
         offset: Sequence[float] | np.ndarray = (0.0, 0.0, 0.0),
         size: float | Sequence[int] | np.ndarray = (1, 1, 1),
         use_inversion: bool = True,
+        allow_inversion: bool = True,
     ) -> None:
         """Construct k-mesh of specified `size` and `offset`.
 
@@ -118,20 +119,25 @@ class Kmesh(Kpoints):
             return
 
         # Select size from real-space dimension if needed:
-        if isinstance(size, float) or isinstance(size, int):
-            sup_length = float(size)
+        if np.ndim(size) == 0:
+            sup_length = float(size)  # type: ignore[arg-type]
             L_i = torch.linalg.norm(lattice.Rbasis, dim=0)  # lattice lengths
-            size = torch.ceil(sup_length / L_i).to(torch.int).tolist()
+            size = np.where(
+                lattice.periodic,
+                rc.to_np(torch.ceil(sup_length / L_i).to(torch.int)),
+                1,
+            )
             log.info(
                 f"Selecting {size[0]} x {size[1]} x {size[2]} k-mesh"
                 f" for supercell size >= {sup_length:g} bohrs"
             )
 
         # Check types and sizes:
-        offset = np.array(offset)
-        size = np.array(size)
-        assert (offset.shape == (3,)) and (offset.dtype == float)
-        assert (size.shape == (3,)) and (size.dtype == int)
+        offset = np.array(offset, dtype=float)
+        size = np.array(size, dtype=int)
+        assert offset.shape == (3,)
+        assert size.shape == (3,)
+        assert np.all(size >= 1)
         kmesh_method_str = (
             "centered at Gamma"
             if (np.linalg.norm(offset) == 0.0)
@@ -155,6 +161,8 @@ class Kmesh(Kpoints):
         mesh = torch.stack(torch.meshgrid(*tuple(grids1d), indexing="ij")).view(3, -1).T
         mesh -= torch.floor(0.5 + mesh)  # wrap to [-0.5,0.5)
 
+        not_found_index = int(size.prod())
+
         # Compute mapping of arbitrary k-points to mesh:
         def mesh_map(k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             # Sizes and dimensions on torch:
@@ -165,7 +173,6 @@ class Kmesh(Kpoints):
             stride_i = torch.tensor(
                 [size[1] * size[2], size[2], 1], dtype=torch.int, device=rc.device
             )
-            not_found_index = size.prod()
             # Compute mesh coordinates:
             mesh_coord = k * size_f - offset_f
             int_coord = torch.round(mesh_coord)
@@ -174,6 +181,9 @@ class Kmesh(Kpoints):
             return on_mesh, torch.where(on_mesh, mesh_index, not_found_index)
 
         # Check whether to add explicit inversion:
+        if (not allow_inversion) and use_inversion:
+            log.info("Disabling k-inversion symmetry for spinorial spin-polarized mode")
+            use_inversion = False
         if use_inversion and not symmetries.i_inv:
             rot = torch.cat((symmetries.rot, -symmetries.rot))
         else:
@@ -182,11 +192,13 @@ class Kmesh(Kpoints):
         # Transform every k-point under every symmetry:
         # --- k-points transform by rot.T, so no transpose on right-multiply
         on_mesh, mesh_index = mesh_map(mesh @ rot)
-        if not on_mesh.all():
+        is_sym = on_mesh.all(dim=-1)
+        if not is_sym[: symmetries.n_sym].all():
             log.info(
                 "WARNING: k-mesh symmetries are a subgroup of size "
-                + str(on_mesh.all(dim=-1).count_nonzero().item())
+                + str(int(is_sym[: symmetries.n_sym].count_nonzero().item()))
             )
+        mesh_index = torch.where(is_sym[:, None], mesh_index, not_found_index)
         first_equiv, i_sym = mesh_index.min(dim=0)  # first equiv k and sym
         reduced_index, i_reduced, reduced_counts = first_equiv.unique(
             return_inverse=True, return_counts=True
@@ -204,7 +216,7 @@ class Kmesh(Kpoints):
         self.i_reduced = i_reduced.reshape(size)  # index into k
         self.i_sym = i_sym.reshape(size)  # symmetry number to get to k
         # --- seperate combined symmetry index into symmetry and inversion:
-        self.invert = torch.where(self.i_sym > symmetries.n_sym, -1, +1)
+        self.invert = torch.where(self.i_sym >= symmetries.n_sym, -1, +1)
         self.i_sym = self.i_sym % symmetries.n_sym
         if self.invert.min() < 0:
             log.info("Note: used k-inversion (conjugation) symmetry")

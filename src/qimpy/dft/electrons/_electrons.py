@@ -142,6 +142,7 @@ class Electrons(TreeNode):
                 process_grid=process_grid,
                 symmetries=symmetries,
                 lattice=lattice,
+                allow_inversion=not (spinorial and spin_polarized),
             ),
             TreeNode.ChildOptions(
                 "k-path",
@@ -157,6 +158,11 @@ class Electrons(TreeNode):
         # Initialize spin:
         self.spin_polarized = spin_polarized
         self.spinorial = spinorial
+        if spinorial and spin_polarized:
+            if isinstance(self.kpoints, Kmesh) and self.kpoints.use_inversion:
+                raise ValueError(
+                    "k-inversion symmetry is invalid for spinorial spin-polarized mode"
+                )
         # --- set # spinor components, # spin channels and weight
         self.n_spinor = 2 if spinorial else 1
         self.n_spins = 2 if (spin_polarized and not spinorial) else 1
