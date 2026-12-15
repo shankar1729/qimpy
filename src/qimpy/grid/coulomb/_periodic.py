@@ -161,11 +161,10 @@ def get_mesh(
     Rcut = coulomb.N_SIGMAS_PER_WIDTH * sigma
 
     # Create parallelopiped mesh:
-    R_length_inv = Gbasis.norm(dim=0).to(rc.cpu) / (2 * np.pi)
-    periodic_t = torch.tensor(periodic, device=rc.device)
-    Ncut = torch.where(periodic_t, 1 + torch.ceil(Rcut * R_length_inv).to(torch.int), 0)
+    R_length_inv = rc.to_np(Gbasis.norm(dim=0)) / (2 * np.pi)
+    Ncut = np.where(periodic, 1 + np.ceil(Rcut * R_length_inv).astype(int), 0)
     iR_grids = tuple(
-        torch.arange(-N, N + 1, device=rc.device, dtype=torch.double) for N in Ncut
+        torch.arange(-N, N + 1, device=Rbasis.device, dtype=torch.double) for N in Ncut
     )
     iR = torch.stack(torch.meshgrid(*iR_grids, indexing="ij")).flatten(1).T
     if exclude_zero:
@@ -174,7 +173,8 @@ def get_mesh(
     # Add margin mesh:
     margin_grids = [
         torch.tensor(
-            [-1, 0, +1] if (include_margin and periodic_i) else [0], device=rc.device
+            [-1, 0, +1] if (include_margin and periodic_i) else [0],
+            device=Rbasis.device,
         )
         for periodic_i in periodic
     ]
