@@ -133,7 +133,7 @@ def test_wire_ewald_exact() -> None:
 def test_wire_kernel_stress(i_dir: int, analytic: bool) -> None:
     """Verify KernelWire and KernelCylindrical stress against finite differences."""
     lattice = _wire_test_lattice(i_dir)
-    shape = tuple(16 if i == i_dir else 32 for i in range(3))
+    shape = tuple(16 if i == i_dir else 35 for i in range(3))
     grid = Grid(
         lattice=lattice, symmetries=Symmetries(lattice=lattice), shape=shape, group=None
     )
@@ -166,8 +166,7 @@ def test_wire_kernel_stress(i_dir: int, analytic: bool) -> None:
             * lattice.volume
         )
         dE_fd += weight * E_s
-    tol = 1e-8 if analytic else 1e-6
-    assert abs(dE_a - dE_fd) < tol * abs(dE_fd)
+    assert abs(dE_a - dE_fd) < 1e-8 * abs(dE_fd)
 
 
 @pytest.mark.mpi_skip
