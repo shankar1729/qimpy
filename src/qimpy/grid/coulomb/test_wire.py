@@ -74,9 +74,9 @@ def test_wire_ewald(i_dir: int, analytic: bool) -> None:
 
     pos_d = pos.detach()
     lattice.requires_grad_(False, clear=True)
+    fd4 = ((-2, 1 / 12), (-1, -2 / 3), (+1, +2 / 3), (+2, -1 / 12))
     dE_force_fd = sum(
-        weight * float(coul.ewald(pos_d + scale * dx, Z))
-        for scale, weight in ((-2, 1 / 12), (-1, -2 / 3), (+1, +2 / 3), (+2, -1 / 12))
+        weight * float(coul.ewald(pos_d + scale * dx, Z)) for scale, weight in fd4
     )
     assert abs(dE_force_a - dE_force_fd) < 1e-10 * max(abs(dE_force_fd), 1.0)
 
@@ -85,10 +85,10 @@ def test_wire_ewald(i_dir: int, analytic: bool) -> None:
     assert isinstance(coul.kernel, KernelWire | KernelCylindrical)
     rho0 = coul.kernel.rho0
     dE_stress_fd = 0.0
-    for sign in (+1, -1):
-        lat_s = Lattice(Rbasis=lattice.Rbasis + sign * dR, periodic=lattice.periodic)
-        dE_stress_fd += 0.5 * sign * float(EwaldWire(lat_s, i_dir, rho0)(pos_d, Z))
-    assert abs(dE_stress_a - dE_stress_fd) < 1e-7 * max(abs(dE_stress_fd), 1.0)
+    for scale, weight in fd4:
+        lat_s = Lattice(Rbasis=lattice.Rbasis + (scale * dR), periodic=lattice.periodic)
+        dE_stress_fd += weight * float(EwaldWire(lat_s, i_dir, rho0)(pos_d, Z))
+    assert abs(dE_stress_a - dE_stress_fd) < 1e-10 * max(abs(dE_stress_fd), 1.0)
 
     # Verify wrapping around non-zero center and transverse WS boundary check:
     E_ref = float(coul.ewald(pos_d, Z))
@@ -151,8 +151,8 @@ def test_wire_kernel_stress(i_dir: int, analytic: bool) -> None:
     dE_a = float((stress * (eps * strain)).sum())
     dR = eps * (strain @ lattice.Rbasis)
     dE_fd = 0.0
-    for sign in (+1, -1):
-        lat_s = Lattice(Rbasis=lattice.Rbasis + sign * dR, periodic=lattice.periodic)
+    for scale, weight in ((-2, 1 / 12), (-1, -2 / 3), (+1, +2 / 3), (+2, -1 / 12)):
+        lat_s = Lattice(Rbasis=lattice.Rbasis + (scale * dR), periodic=lattice.periodic)
         g_s = Grid(
             lattice=lat_s,
             symmetries=Symmetries(lattice=lat_s),
@@ -165,8 +165,9 @@ def test_wire_kernel_stress(i_dir: int, analytic: bool) -> None:
             / lat_s.volume
             * lattice.volume
         )
-        dE_fd += 0.5 * sign * E_s
-    assert abs(dE_a - dE_fd) < 1e-6 * abs(dE_fd)
+        dE_fd += weight * E_s
+    tol = 1e-8 if analytic else 1e-6
+    assert abs(dE_a - dE_fd) < tol * abs(dE_fd)
 
 
 @pytest.mark.mpi_skip
