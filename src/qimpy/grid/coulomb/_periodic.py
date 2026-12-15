@@ -83,6 +83,8 @@ class EwaldPeriodic:
         )
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
+        if (not len(positions)) or (not Z.any()):
+            return torch.tensor(0.0, dtype=Z.dtype, device=Z.device)
         sigma = self.sigma
         sigma_sq = sigma**2
         eta = np.sqrt(0.5) / sigma

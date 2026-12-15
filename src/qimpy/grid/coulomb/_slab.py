@@ -115,6 +115,8 @@ class EwaldSlab:
         )
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
+        if (not len(positions)) or (not Z.any()):
+            return torch.tensor(0.0, dtype=Z.dtype, device=Z.device)
         lattice = self.lattice
         L_i = lattice.volume / self.area  # length along truncated direction
         sigma = self.sigma
@@ -156,9 +158,8 @@ class EwaldSlab:
         # Reciprocal-space energy:
         prefac = Zprod[..., 0] * np.pi / self.area
         r12 = pos.view(-1, 1, 3) - pos.view(1, -1, 3)
-        z12 = r12[..., self.i_dir]
-        z12 *= L_i
-        if z12.numel() and z12.abs().max().item() >= 0.5 * L_i:
+        z12 = L_i * r12[..., self.i_dir]
+        if z12.abs().max().item() >= 0.5 * L_i:
             raise ValueError(
                 "Inter-atomic separation along slab normal exceeds half the cell length."
             )

@@ -320,8 +320,8 @@ class EwaldWire:
         )
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
-        if not len(positions):
-            return torch.tensor(0.0, device=Z.device)
+        if (not len(positions)) or (not Z.any()):
+            return torch.tensor(0.0, dtype=Z.dtype, device=Z.device)
         lattice = self.lattice
         i_dir = self.i_dir
         sigma = self.sigma
@@ -330,8 +330,6 @@ class EwaldWire:
 
         # Self-energy term:
         Zsq_tot = Z.square().sum()
-        if not Zsq_tot:
-            return torch.tensor(0.0, device=Z.device)
         E = -0.5 * Zsq_tot * eta * TWO_BY_SQRT_PI
 
         # Reduce positions into Wigner-Seitz cell centered on lattice.center:

@@ -112,8 +112,8 @@ class EwaldIsolated:
         self.lattice = lattice
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
-        if not len(positions):
-            return torch.tensor(0.0, device=Z.device)
+        if (not len(positions)) or (not Z.any()):
+            return torch.tensor(0.0, dtype=Z.dtype, device=Z.device)
         lattice = self.lattice
         Rbasis = lattice.Rbasis
         ws = lattice.wigner_seitz_cell
