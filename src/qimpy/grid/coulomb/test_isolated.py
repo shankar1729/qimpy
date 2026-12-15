@@ -81,6 +81,17 @@ def test_isolated_ewald() -> None:
         dE_stress_fd += weight * float(EwaldIsolated(lat_s)(pos_d, Z))
     assert abs(dE_stress_a - dE_stress_fd) < 1e-10 * max(abs(dE_stress_fd), 1.0)
 
+    # Verify wrapping around non-zero center and WS boundary check:
+    lat_c = Lattice(
+        Rbasis=lattice.Rbasis, periodic=lattice.periodic, center=(0.5, 0.5, 0.5)
+    )
+    assert abs(float(EwaldIsolated(lat_c)(pos_d + 0.5, Z)) - E) < 1e-13
+    pos_bad = pos_d.clone()
+    pos_bad[0, 0] = -0.3
+    pos_bad[1, 0] = 0.3
+    with pytest.raises(ValueError):
+        coul.ewald(pos_bad, Z)
+
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("analytic", [False, True])

@@ -106,10 +106,15 @@ class EwaldIsolated:
         self.lattice = lattice
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
+        if not len(positions):
+            return torch.tensor(0.0, device=Z.device)
         lattice = self.lattice
         Rbasis = lattice.Rbasis
-        x = positions.view(-1, 1, 3) - positions.view(1, -1, 3)
-        r_vec = x @ Rbasis.T  # Cartesian separations for all pairs
+        ws = lattice.wigner_seitz_cell
+        r_pos = ws.wrap((positions - lattice.center) @ Rbasis.T)
+        r_vec = r_pos[:, None, :] - r_pos[None, :, :]  # Cartesian pair separations
+        if ws.boundary_distance(r_vec).max().item() >= 0.0:
+            raise ValueError("Inter-atomic separation exceeds Wigner-Seitz cell.")
         r = r_vec.norm(dim=-1)
         r_inv = torch.where(r == 0, 0, 1 / r)
         ZZ_by_r = Z[:, None] * r_inv * Z
