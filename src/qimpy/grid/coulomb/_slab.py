@@ -158,6 +158,10 @@ class EwaldSlab:
         r12 = pos.view(-1, 1, 3) - pos.view(1, -1, 3)
         z12 = r12[..., self.i_dir]
         z12 *= L_i
+        if z12.numel() and z12.abs().max().item() >= 0.5 * L_i:
+            raise ValueError(
+                "Inter-atomic separation along slab normal exceeds half the cell length."
+            )
         G = ((self.iG @ lattice.Gbasis.T).square().sum(dim=-1)).sqrt()
 
         expPlus = torch.exp(torch.einsum("i, jk -> jki", G, z12))

@@ -108,6 +108,18 @@ def test_slab_ewald(i_dir: int) -> None:
         dE_stress_fd += weight * float(EwaldSlab(lat_s, i_dir)(pos_d, Z))
     assert abs(dE_stress_a - dE_stress_fd) < 1e-10 * max(abs(dE_stress_fd), 1.0)
 
+    # Verify wrapping around non-zero center and separation boundary check:
+    E_ref = float(coul.ewald(pos_d, Z))
+    lat_c = Lattice(
+        Rbasis=lattice.Rbasis, periodic=lattice.periodic, center=(0.5, 0.5, 0.5)
+    )
+    assert abs(float(EwaldSlab(lat_c, i_dir)(pos_d + 0.5, Z)) - E_ref) < 1e-13
+    pos_bad = pos_d.clone()
+    pos_bad[0, i_dir] = -0.3
+    pos_bad[1, i_dir] = 0.3
+    with pytest.raises(ValueError):
+        coul.ewald(pos_bad, Z)
+
 
 @pytest.mark.mpi_skip
 def test_slab_ewald_exact() -> None:
