@@ -93,27 +93,17 @@ class KernelWire:
                 axis_hat_outer = torch.outer(axis_hat, axis_hat)
                 zz_coeff = area * (minus_val_k * k_planes_t - val)
                 rho_coeff = area * val_rho_by_rho
-                sym_idx = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
-                planes_real = torch.empty(
-                    (7, n_planes_mine, S[j_dir], S[k_dir]),
-                    device=rc.device,
-                    dtype=torch.double,
-                )
-                planes_real[0] = term
-                for i_comp, (a, b) in enumerate(sym_idx):
-                    comp = (
-                        rho_coeff * (r_vec[..., a] * r_vec[..., b])[None]
-                        + zz_coeff * axis_hat_outer[a, b]
-                    )
-                    if a == b:
-                        comp = comp + term
-                    planes_real[i_comp + 1] = comp
+                stress_real = torch.einsum(
+                    "p..., ...a, ...b -> abp...", rho_coeff, r_vec, r_vec
+                ) + torch.einsum("p..., ab -> abp...", zz_coeff, axis_hat_outer)
+                stress_real.diagonal(dim1=0, dim2=1).add_(term[..., None])
+                planes_real = torch.cat((term[None], stress_real.flatten(0, 1)), dim=0)
             else:
                 planes_real = term[None]  # (1, n_planes_mine, S[j_dir], S[k_dir])
 
             planes_tilde = torch.fft.rfft2(planes_real, norm="forward").real
         else:
-            n_arr = 7 if lattice.compute_stress else 1
+            n_arr = 10 if lattice.compute_stress else 1
             planes_tilde = torch.empty(
                 (n_arr, 0, S[j_dir], n_k_keep),
                 device=rc.device,
@@ -143,14 +133,7 @@ class KernelWire:
         mapped = planes_tilde[:, i_plane_idx, ij, ik]
         self._kernel = mapped[0]
         if lattice.compute_stress:
-            self._stress_kernel = torch.empty(
-                (3, 3) + grid.shapeH_mine, device=rc.device, dtype=torch.double
-            )
-            sym_idx = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
-            for i_comp, (a, b) in enumerate(sym_idx):
-                self._stress_kernel[a, b] = mapped[i_comp + 1]
-                if a != b:
-                    self._stress_kernel[b, a] = mapped[i_comp + 1]
+            self._stress_kernel = mapped[1:].unflatten(0, (3, 3))
 
         # Add analytical short-range part in reciprocal space:
         G = iG.to(torch.double) @ lattice.Gbasis.T
