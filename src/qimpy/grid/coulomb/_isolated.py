@@ -70,11 +70,17 @@ class KernelSpherical:
     def __init__(self, coul: coulomb.Coulomb, grid: Grid) -> None:
         """Initialize truncated coulomb calculation"""
         self.grid = grid
+        Rc_max = grid.lattice.wigner_seitz_cell.in_radius()
         if coul.radius:
+            if not (0.0 < coul.radius <= Rc_max):
+                raise ValueError(
+                    f"Spherical truncation radius {coul.radius:g} must be in "
+                    f"(0, {Rc_max:g}] bohrs (Wigner-Seitz cell in-radius)."
+                )
             self.radius = coul.radius
             method = "specified"
         else:
-            self.radius = grid.lattice.wigner_seitz_cell.in_radius()
+            self.radius = Rc_max
             method = "from Wigner-Seitz cell"
         log.info(f"Spherical truncated kernel with radius {self.radius:.5} ({method})")
         G = grid.get_mesh("H").to(torch.double) @ grid.lattice.Gbasis.T

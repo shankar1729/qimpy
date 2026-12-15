@@ -108,6 +108,9 @@ def test_isolated_kernel_stress(analytic: bool) -> None:
     rho2.randomize(seed=2)
     radius = 4.0 if analytic else 0.0
     coul = Coulomb(grid=grid, analytic=analytic, radius=radius)
+    if analytic:
+        with pytest.raises(ValueError):
+            Coulomb(grid=grid, analytic=True, radius=100.0)
     stress = coul.kernel.stress(rho1, rho2)
 
     rng = torch.Generator(device=rc.device).manual_seed(123)
