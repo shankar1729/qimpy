@@ -521,9 +521,11 @@ class FieldH(Field["FieldH"]):
             return FieldH(grid, data=self.data)
         return _change_recip(self, grid)
 
-    def symmetrize(self) -> None:
-        """Symmetrize field in-place."""
-        self.grid.field_symmetrizer(self)
+    def symmetrize(self, spin_vector: bool = False) -> None:
+        """Symmetrize field in-place.
+        If `spin_vector` is True, treat the 4 components along axis `-4` as
+        `[n, Mx, My, Mz]` and rotate `(Mx, My, Mz)` as a pseudovector."""
+        self.grid.field_symmetrizer(self, spin_vector=spin_vector)
 
 
 class FieldG(Field["FieldG"]):

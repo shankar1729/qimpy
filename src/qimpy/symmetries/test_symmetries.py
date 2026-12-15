@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc
-from qimpy.grid import FieldH, Grid
+from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.io import Unit
 from qimpy.lattice import Lattice
 from . import LabeledPositions, Symmetries
@@ -269,15 +269,29 @@ def test_grid_shape() -> None:
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("skewed", [False, True])
-def test_field_symmetrizer(skewed: bool) -> None:
+@pytest.mark.parametrize("case", ["nonsymmorphic", "skewed", "diamond"])
+@pytest.mark.parametrize("spin_vector", [False, True])
+def test_field_symmetrizer(case: str, spin_vector: bool) -> None:
     """Verify FieldSymmetrizer invariance, idempotence, and self-adjointness."""
-    if skewed:
+    if case == "skewed":
         U = torch.tensor(
             [[3.0, 2.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 1.0]], device=rc.device
         )
         lattice = Lattice(Rbasis=5.0 * U)
         labeled = None
+        shape = (12, 12, 12)
+    elif case == "diamond":
+        lattice = Lattice(
+            system=dict(name="cubic", a=6.0, modification="face-centered")
+        )
+        labeled = LabeledPositions(
+            positions=torch.tensor(
+                [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
+                dtype=torch.double,
+                device=rc.device,
+            ),
+            scalars=torch.ones((1, 2), device=rc.device),
+        )
         shape = (12, 12, 12)
     else:
         lattice = Lattice(system=dict(name="cubic", a=6.0))
@@ -294,56 +308,77 @@ def test_field_symmetrizer(skewed: bool) -> None:
     sym = Symmetries(lattice=lattice, labeled_positions=labeled)
     grid = Grid(lattice=lattice, symmetries=sym, shape=shape, group=None)
 
-    f1 = FieldH(grid, shape_batch=(2, 3))
-    f2 = FieldH(grid, shape_batch=(2, 3))
-    f1.randomize(seed=1)
-    f2.randomize(seed=2)
+    shape_batch = (2, 4) if spin_vector else (2, 3)
+    fr1 = FieldR(grid, shape_batch=shape_batch)
+    fr2 = FieldR(grid, shape_batch=shape_batch)
+    fr1.randomize(seed=1)
+    fr2.randomize(seed=2)
+    f1 = ~fr1
+    f2 = ~fr2
 
     # Self-adjointness: <f1, sym(f2)> == <sym(f1), f2>
     f1_sym = f1.clone()
     f2_sym = f2.clone()
-    f1_sym.symmetrize()
-    f2_sym.symmetrize()
-    assert torch.allclose(f1 ^ f2_sym, f1_sym ^ f2, atol=1e-12)
+    f1_sym.symmetrize(spin_vector=spin_vector)
+    f2_sym.symmetrize(spin_vector=spin_vector)
+    ip12 = f1 ^ f2_sym
+    ip21 = f1_sym ^ f2
+    if spin_vector:
+        assert torch.allclose(ip12[..., 0], ip21[..., 0], atol=1e-12)
+        assert torch.allclose(
+            ip12[..., 1:].sum(dim=-1), ip21[..., 1:].sum(dim=-1), atol=1e-12
+        )
+    else:
+        assert torch.allclose(ip12, ip21, atol=1e-12)
 
     # Idempotence: sym(sym(f1)) == sym(f1)
     f1_sym2 = f1_sym.clone()
-    f1_sym2.symmetrize()
+    f1_sym2.symmetrize(spin_vector=spin_vector)
     assert torch.allclose(f1_sym2.data, f1_sym.data, atol=1e-12)
 
-    # Real-space invariance under all space-group operations (rot, trans):
+    # Real-space invariance / covariance under all space-group operations:
     f1_R = (~f1_sym).data
     shape_t = torch.tensor(shape, dtype=torch.long, device=rc.device)
     iR = grid.get_mesh("R", mine=False)  # (Nx, Ny, Nz, 3)
     rot_i = sym.rot.round().to(torch.long)
     trans_i = (sym.trans * shape_t).round().to(torch.long)
     assert torch.allclose(trans_i.to(torch.double), sym.trans * shape_t, atol=1e-10)
-    for R, t in zip(rot_i, trans_i):
-        iR_rot = (iR @ R.T + t) % shape_t
+    rot_spin = sym.rot_cart * torch.linalg.det(sym.rot).view(-1, 1, 1)
+    for R, t, R_spin in zip(rot_i, trans_i, rot_spin):
+        iR_rot = ((iR[..., None, :] * R).sum(dim=-1) + t) % shape_t
         f1_R_rot = f1_R[..., iR_rot[..., 0], iR_rot[..., 1], iR_rot[..., 2]]
-        assert torch.allclose(f1_R_rot, f1_R, atol=1e-12)
+        if spin_vector:
+            assert torch.allclose(f1_R_rot[:, 0], f1_R[:, 0], atol=1e-12)
+            expected_M = torch.einsum("ij, bjxyz -> bixyz", R_spin, f1_R[:, 1:])
+            assert torch.allclose(f1_R_rot[:, 1:], expected_M, atol=1e-12)
+        else:
+            assert torch.allclose(f1_R_rot, f1_R, atol=1e-12)
 
 
 @pytest.mark.mpi
-def test_field_symmetrizer_mpi() -> None:
+@pytest.mark.parametrize("spin_vector", [False, True])
+def test_field_symmetrizer_mpi(spin_vector: bool) -> None:
     """Verify MPI-distributed FieldSymmetrizer matches sequential symmetrization."""
-    lattice = Lattice(system=dict(name="cubic", a=6.0))
+    lattice = Lattice(system=dict(name="cubic", a=6.0, modification="face-centered"))
     labeled = LabeledPositions(
         positions=torch.tensor(
-            [[0.0, 0.0, 0.25], [0.5, 0.0, 0.75]], dtype=torch.double, device=rc.device
+            [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
+            dtype=torch.double,
+            device=rc.device,
         ),
         scalars=torch.ones((1, 2), device=rc.device),
     )
     sym = Symmetries(lattice=lattice, labeled_positions=labeled)
-    shape = (12, 16, 12)
+    shape = (12, 12, 12)
+    shape_batch = (4,) if spin_vector else (2,)
 
     fields_sym = []
     grids = []
     for group in (None, dist.group.WORLD):
         grid = Grid(lattice=lattice, symmetries=sym, shape=shape, group=group)
-        field = FieldH(grid, shape_batch=(2,))
+        field = FieldH(grid, shape_batch=shape_batch)
         field.randomize(seed=7)
-        field.symmetrize()
+        field.symmetrize(spin_vector=spin_vector)
         grids.append(grid)
         fields_sym.append(field)
 

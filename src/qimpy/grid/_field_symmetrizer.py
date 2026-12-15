@@ -1,12 +1,12 @@
 from __future__ import annotations
+from functools import cached_property
 
 import numpy as np
 import torch
-import torch.distributed as dist
 
 from qimpy import rc, log
 from qimpy.profiler import stopwatch
-from qimpy.mpi import TaskDivision
+from qimpy.mpi import TaskDivision, TaskDivisionCustom, DistributedSparseMatrix
 from qimpy.math import cis
 from . import Grid, FieldH
 
@@ -15,28 +15,37 @@ class FieldSymmetrizer:
     """Space group symmetrization of reciprocal-space :class:`FieldH`'s."""
 
     grid: Grid
+    n_sym: int
 
     def __init__(self, grid: Grid) -> None:
         """Initialize symmetrization for fields on `grid`."""
         self.grid = grid
+        self.n_sym = grid.symmetries.n_sym
+        self._n_zxy_mine = int(np.prod(grid.shapeH_mine))
+        if self.n_sym == 1:
+            return
+
         shapeH = grid.shapeH
         rot = grid.symmetries.rot.round().to(torch.long)  # rotations (lattice coords)
         trans = grid.symmetries.trans
 
+        # Linearize H-mesh in (z, x, y) order so grid.split2H owns contiguous slices:
+        stride_zxy = torch.tensor(
+            [shapeH[1], 1, shapeH[0] * shapeH[1]], dtype=torch.long, device=rc.device
+        )
+        shapeR = torch.tensor(grid.shape, dtype=torch.long, device=rc.device)
+
         def get_index(iH: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            """Unique index in half-reciprocal space.
+            """Unique index in half-reciprocal space in (z, x, y) order.
             Also returns whether conjugation was required."""
             iH_wrapped = iH % shapeR
             is_conj = iH_wrapped[..., 2] >= shapeH[2]  # in redundant half
             iH_wrapped[is_conj] = (-iH_wrapped[is_conj]) % shapeR
-            return _bmm(iH_wrapped, strideH), is_conj
+            return _bmm(iH_wrapped, stride_zxy), is_conj
 
         # Find symmetry-reduced set:
-        iH = grid.get_mesh("H", mine=False).view(-1, 3)  # global mesh
-        strideH = torch.tensor(
-            [shapeH[1] * shapeH[2], shapeH[2], 1], dtype=torch.long, device=rc.device
-        )
-        shapeR = torch.tensor(grid.shape, dtype=torch.long, device=rc.device)
+        iH = grid.get_mesh("H", mine=False).movedim(2, 0).reshape(-1, 3)
+        self._n_grid = iH.shape[0]
         min_equiv_index = get_index(iH)[0]  # lowest equivalent index
         for rot_i in rot:
             # iH transforms by rot.T, so no transpose on right-multiply:
@@ -47,138 +56,145 @@ class FieldSymmetrizer:
                 torch.minimum(min_equiv_index, index),
             )
         iH_reduced = iH[min_equiv_index.unique()]
+        self._n_orbits = iH_reduced.shape[0]
 
         # Set up indices and multiplicities of each point in reduced set:
-        index, is_conj = get_index(_bmm(iH_reduced, rot).transpose(0, 1))
-        _, multiplicity = index.unique(sorted=True, return_counts=True)
-
-        if grid.n_procs > 1:
-            # Set up 'dest' split over orbits:
-            div_dest = TaskDivision(
-                n_tot=iH_reduced.shape[0], n_procs=grid.n_procs, i_proc=grid.i_proc
-            )
-
-            # Reduce 'dest' quantities to local subset:
-            mine_dest = slice(div_dest.i_start, div_dest.i_stop)
-            is_conj = is_conj[mine_dest]
-            iH_reduced = iH_reduced[mine_dest]  # to calculate phase below
-
-            # Identify source process of each index ('src' split over grid):
-            div_src = grid.split2H
-            whose_src = div_src.whose_each(iH[index, 2])
-
-            # Identify what grid data to send from this process and to whom:
-            mine_src = torch.where(whose_src == grid.i_proc)
-            dest_n_prev = rc.from_np(div_dest.n_prev)
-            send_prev = torch.searchsorted(mine_src[0].contiguous(), dest_n_prev)
-            iH_local = iH[index[mine_src]] % shapeR  # wrap to positive
-            iH_local[..., 2] -= div_src.i_start  # now local H-space index
-            strideH_local = torch.tensor(
-                [shapeH[1] * grid.shapeH_mine[2], grid.shapeH_mine[2], 1],
-                dtype=torch.long,
-                device=rc.device,
-            )
-            grid_index = _bmm(iH_local, strideH_local)
-            multiplicity = multiplicity.view(grid.shapeH)[
-                ..., div_src.i_start : div_src.i_stop
-            ].flatten()
-
-            # Identify what data is received from each process:
-            whose_src_mine = whose_src[mine_dest].flatten()
-            local_index = torch.arange(len(whose_src_mine), device=rc.device)
-            recv_index = (
-                whose_src_mine * len(whose_src_mine) + local_index
-            ).argsort()  # indices of recv'd data
-            recv_prev = torch.searchsorted(
-                whose_src_mine[recv_index],
-                torch.arange(grid.n_procs + 1, device=rc.device),
-            )
-
-            # Store required indexing arrays:
-            self.send_prev = rc.to_np(send_prev)
-            self.recv_prev = rc.to_np(recv_prev)
-            self.grid_index = grid_index
-            self.recv_index = recv_index
-            self.orbit_index = torch.empty_like(local_index)
-            self.orbit_index[recv_index] = local_index  # inverse of recv_index
-
-        else:
-            self.index = index  # direct grid index by orbits in non-MPI mode
-
-        self.n_orbits_mine = is_conj.shape[0]
-        self.n_sym = is_conj.shape[1]
-        self.inv_multiplicity = (1.0 / self.n_sym) / multiplicity
+        self._index, is_conj = get_index(_bmm(iH_reduced, rot).transpose(0, 1))
+        multiplicity = torch.bincount(self._index.flatten(), minlength=self._n_grid)
+        self._inv_multiplicity = (1.0 / self.n_sym) / multiplicity
 
         # Combine translation phase and conjugation into a 2 x 2 real matrix:
         phase = cis((-2 * np.pi) * (iH_reduced[:, None] * trans).sum(dim=-1))
-        self.phase_conj = (
+        phase_conj = (
             phase.real[..., None, None] * torch.eye(2, device=rc.device)[None, None]
         )
-        self.phase_conj[..., 0, 1] = phase.imag
-        self.phase_conj[..., 1, 0] = -phase.imag
-        self.phase_conj[:, :, 1][is_conj] *= -1
-        log.info(f"Initialized field symmetrization in {len(index)} orbits")
+        phase_conj[..., 0, 1] = phase.imag
+        phase_conj[..., 1, 0] = -phase.imag
+        phase_conj[:, :, 1][is_conj] *= -1
+        self._phase_conj = phase_conj
+
+        self._scalar_operators = self._build_operators(phase_conj.transpose(-2, -1))
+        log.info(f"Initialized field symmetrization in {self._n_orbits} orbits")
+
+    def _build_operators(
+        self, blocks: torch.Tensor
+    ) -> tuple[DistributedSparseMatrix, DistributedSparseMatrix]:
+        """Build gather (grid -> orbits) and scatter (orbits -> grid) sparse ops.
+        Here `blocks` has shape `(n_orbits, n_sym, d, d)` and gives the real
+        linear transformation matrix per symmetry mapping each grid point in
+        `self._index` into its orbit representative (`d = 2 * n_vec`)."""
+        d = blocks.shape[-1]
+        assert blocks.shape == (self._n_orbits, self.n_sym, d, d)
+
+        # Combine equivalent symmetry hits within each (orbit, grid) pair:
+        orbit_index = (
+            torch.arange(self._n_orbits, device=rc.device)[:, None]
+            .expand(self._n_orbits, self.n_sym)
+            .flatten()
+        )
+        grid_index = self._index.flatten()
+        coo = torch.sparse_coo_tensor(
+            torch.stack((orbit_index, grid_index)),
+            blocks.reshape(-1, d, d),
+            size=(self._n_orbits, self._n_grid, d, d),
+        ).coalesce()
+        orbit_unique, grid_unique = coo.indices()
+        values = coo.values()
+
+        # Expand non-zero matrix blocks to scalar COO entries:
+        nz_block, row_local, col_local = torch.where(values.abs() > 1e-14)
+        rows_orbit = d * orbit_unique[nz_block] + row_local
+        cols_grid = d * grid_unique[nz_block] + col_local
+        values_gather = values[nz_block, row_local, col_local]
+        values_scatter = values_gather * self._inv_multiplicity[grid_unique[nz_block]]
+
+        # Create distributed sparse gather and scatter matrices:
+        grid = self.grid
+        split_orbit = TaskDivision(
+            n_tot=self._n_orbits, n_procs=grid.n_procs, i_proc=grid.i_proc
+        )
+        split_orbit_block = TaskDivisionCustom(
+            n_mine=d * split_orbit.n_mine, group=grid.group
+        )
+        split_grid_block = TaskDivisionCustom(
+            n_mine=d * self._n_zxy_mine, group=grid.group
+        )
+        gather = DistributedSparseMatrix(
+            rows_orbit,
+            cols_grid,
+            values_gather,
+            split_orbit_block,
+            split_grid_block,
+            grid.group,
+        )
+        scatter = DistributedSparseMatrix(
+            cols_grid,
+            rows_orbit,
+            values_scatter,
+            split_grid_block,
+            split_orbit_block,
+            grid.group,
+        )
+        return gather, scatter
+
+    @cached_property
+    def _spin_operators(
+        self,
+    ) -> tuple[DistributedSparseMatrix, DistributedSparseMatrix]:
+        """Distributed sparse matrices for vector-spin fields (built on demand)."""
+        sym = self.grid.symmetries
+        rot_spin = sym.rot_cart * torch.linalg.det(sym.rot).view(-1, 1, 1)
+        phase_conj_T = self._phase_conj.transpose(-2, -1)
+        blocks = (
+            rot_spin[None, :, :, None, :, None] * phase_conj_T[:, :, None, :, None, :]
+        ).reshape(self._n_orbits, self.n_sym, 6, 6)
+        return self._build_operators(blocks)
+
+    def _apply(
+        self,
+        data: torch.Tensor,
+        operators: tuple[DistributedSparseMatrix, DistributedSparseMatrix],
+    ) -> None:
+        """Apply `(gather, scatter)` in-place on `data` (`*batch, n_vec, Nx, Ny, NzH`)."""
+        Nx, Ny, NzH_mine = self.grid.shapeH_mine
+        n_vec = data.shape[-4]
+        n_batch = int(np.prod(data.shape[:-4]))
+        if not n_batch:
+            return
+        if self._n_zxy_mine:
+            x = (
+                torch.view_as_real(data.reshape(n_batch, n_vec, Nx, Ny, NzH_mine))
+                .permute(4, 2, 3, 1, 5, 0)
+                .reshape(2 * n_vec * self._n_zxy_mine, n_batch)
+            )
+        else:
+            x = torch.empty((0, n_batch), dtype=torch.double, device=data.device)
+        gather, scatter = operators
+        x_sym = scatter @ (gather @ x)
+        if not self._n_zxy_mine:
+            return
+        out_real = x_sym.reshape(NzH_mine, Nx, Ny, n_vec, 2, n_batch).permute(
+            5, 3, 1, 2, 0, 4
+        )
+        out = torch.complex(out_real[..., 0], out_real[..., 1])
+        data.copy_(out.reshape(data.shape))
 
     @stopwatch(name="FieldH.symmetrize")
-    def __call__(self, v: FieldH) -> None:
-        """Symmetrize field `v` in-place."""
-        grid = self.grid
-        assert v.grid == grid
-        n_batch = int(np.prod(v.data.shape[:-3]))
-        n_grid = int(np.prod(grid.shapeH_mine))
-        v_data = v.data.reshape((n_batch, n_grid))  # flatten batch, grid
-        i_batch = torch.arange(n_batch, device=v_data.device)
-
-        # Collect data by orbits, transfering over MPI as needed:
-        if grid.n_procs > 1:
-            assert grid.group is not None
-            # Send data from grid to process containing orbit:
-            src_data = v_data[:, self.grid_index].T.contiguous()
-            dest_data = torch.empty(
-                (len(self.recv_index), n_batch),
-                dtype=v_data.dtype,
-                device=rc.device,
-            )
-            send_counts = np.diff(self.send_prev)
-            recv_counts = np.diff(self.recv_prev)
-            dist.all_to_all_single(
-                dest_data, src_data, recv_counts, send_counts, group=grid.group
-            )
-            # Rearrange data by orbit:
-            v_orbits = dest_data[self.orbit_index].T.view(
-                n_batch, self.n_orbits_mine, self.n_sym
-            )
+    def __call__(self, v: FieldH, spin_vector: bool = False) -> None:
+        """Symmetrize field `v` in-place.
+        If `spin_vector` is True, expect 4 spin components `[n, Mx, My, Mz]` along
+        the leading spin dimension (`shape[-4] == 4`) and rotate `(Mx, My, Mz)`
+        as a Cartesian pseudovector."""
+        assert v.grid == self.grid
+        if spin_vector:
+            assert (len(v.data.shape) >= 4) and (v.data.shape[-4] == 4)
+        if self.n_sym == 1:
+            return
+        if spin_vector:
+            self._apply(v.data[..., :1, :, :, :], self._scalar_operators)
+            self._apply(v.data[..., 1:, :, :, :], self._spin_operators)
         else:
-            index = (i_batch[:, None, None], self.index[None])
-            v_orbits = v_data[index]
-
-        # Symmetrize in each orbit:
-        v_sym = torch.einsum(
-            "bosx, osxy -> boy", torch.view_as_real(v_orbits), self.phase_conj
-        )
-        v_orbits = torch.view_as_complex(
-            torch.einsum("boy, osxy -> bosx", v_sym, self.phase_conj)
-        )
-
-        # Set results back to original grid, transfering over MPI as needed:
-        v_data.zero_()
-        if grid.n_procs > 1:
-            assert grid.group is not None
-            # Rerrange data and send to process that holds grid point:
-            dest_data = v_orbits.flatten(1).T[self.recv_index].contiguous()
-            dist.all_to_all_single(
-                src_data, dest_data, send_counts, recv_counts, group=grid.group
-            )
-            # Set back to grid (accumulate with all possible rotations):
-            v_data.index_put_(
-                (i_batch[None], self.grid_index[:, None]), src_data, accumulate=True
-            )
-        else:
-            v_data.index_put_(index, v_orbits, accumulate=True)
-
-        # Account for multiple accumulated rotations of same grid point:
-        v_data *= self.inv_multiplicity[None]
-        v.data = v_data.view(v.data.shape)
+            self._apply(v.data[..., None, :, :, :], self._scalar_operators)
 
 
 def _bmm(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:

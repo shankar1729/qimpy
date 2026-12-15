@@ -300,6 +300,11 @@ class Electrons(TreeNode):
         return (4 if self.spinorial else 2) if self.spin_polarized else 1
 
     @property
+    def need_Mvec(self) -> bool:
+        """Whether electron densities should contain a magnetization vector."""
+        return self.spinorial and self.spin_polarized
+
+    @property
     def need_full_projectors(self) -> bool:
         """Whether full-basis projectors are necessary."""
         return isinstance(self.diagonalize, CheFSI) and (
@@ -342,11 +347,11 @@ class Electrons(TreeNode):
         Result is in system grid in reciprocal space."""
         f = self.fillings.f
         C = self.C[:, :, : self.fillings.n_bands]  # ignore extra bands in n
-        need_Mvec = self.spinorial and self.spin_polarized
+        need_Mvec = self.need_Mvec
         self.n_tilde = (~(self.basis.collect_density(C, f, need_Mvec))).to(system.grid)
         if (augmentation := system.ions.augmentation) is not None:
             self.n_tilde += augmentation.density(C, f, need_Mvec)
-        self.n_tilde.symmetrize()
+        self.n_tilde.symmetrize(spin_vector=need_Mvec)
         if self.xc.need_tau:
             self.tau_tilde = self.n_tilde.zeros_like()
             for i_dir in range(3):
@@ -355,7 +360,7 @@ class Electrons(TreeNode):
                     ~(self.basis.collect_density(C_grad, f, need_Mvec)).to(system.grid),
                     alpha=0.5,
                 )
-            self.tau_tilde.symmetrize()
+            self.tau_tilde.symmetrize(spin_vector=need_Mvec)
         else:
             self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
 
@@ -395,7 +400,7 @@ class Electrons(TreeNode):
 
         if requires_grad:
             self.n_tilde.grad += n_xc_tilde.grad
-            self.n_tilde.grad.symmetrize()
+            self.n_tilde.grad.symmetrize(spin_vector=self.need_Mvec)
             if (augmentation := system.ions.augmentation) is not None:
                 augmentation.density_grad(self.n_tilde.grad)
 
