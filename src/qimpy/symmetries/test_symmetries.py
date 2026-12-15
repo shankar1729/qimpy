@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc
-from qimpy.grid import FieldH, FieldR, Grid
+from qimpy.grid import FieldH, Grid
 from qimpy.io import Unit
 from qimpy.lattice import Lattice
 from . import LabeledPositions, Symmetries
@@ -309,18 +309,14 @@ def test_field_symmetrizer(case: str, spin_vector: bool) -> None:
     grid = Grid(lattice=lattice, symmetries=sym, shape=shape, group=None)
 
     shape_batch = (2, 4) if spin_vector else (2, 3)
-    fr1 = FieldR(grid, shape_batch=shape_batch)
-    fr2 = FieldR(grid, shape_batch=shape_batch)
-    fr1.randomize(seed=1)
-    fr2.randomize(seed=2)
-    f1 = ~fr1
-    f2 = ~fr2
+    f = FieldH(grid, shape_batch=shape_batch)
+    f.randomize(seed=1)
 
     # Self-adjointness: <f1, sym(f2)> == <sym(f1), f2>
-    f1_sym = f1.clone()
-    f2_sym = f2.clone()
-    f1_sym.symmetrize(spin_vector=spin_vector)
-    f2_sym.symmetrize(spin_vector=spin_vector)
+    f_sym = f.clone()
+    f_sym.symmetrize(spin_vector=spin_vector)
+    f1, f2 = f
+    f1_sym, f2_sym = f_sym
     ip12 = f1 ^ f2_sym
     ip21 = f1_sym ^ f2
     if spin_vector:
@@ -331,13 +327,13 @@ def test_field_symmetrizer(case: str, spin_vector: bool) -> None:
     else:
         assert torch.allclose(ip12, ip21, atol=1e-12)
 
-    # Idempotence: sym(sym(f1)) == sym(f1)
-    f1_sym2 = f1_sym.clone()
-    f1_sym2.symmetrize(spin_vector=spin_vector)
-    assert torch.allclose(f1_sym2.data, f1_sym.data, atol=1e-12)
+    # Idempotence: sym(sym(f)) == sym(f)
+    f_sym2 = f_sym.clone()
+    f_sym2.symmetrize(spin_vector=spin_vector)
+    assert torch.allclose(f_sym2.data, f_sym.data, atol=1e-12)
 
     # Real-space invariance / covariance under all space-group operations:
-    f1_R = (~f1_sym).data
+    f_R = (~f_sym).data
     shape_t = torch.tensor(shape, dtype=torch.long, device=rc.device)
     iR = grid.get_mesh("R", mine=False)  # (Nx, Ny, Nz, 3)
     rot_i = sym.rot.round().to(torch.long)
@@ -346,13 +342,13 @@ def test_field_symmetrizer(case: str, spin_vector: bool) -> None:
     rot_spin = sym.rot_cart * torch.linalg.det(sym.rot).view(-1, 1, 1)
     for R, t, R_spin in zip(rot_i, trans_i, rot_spin):
         iR_rot = ((iR[..., None, :] * R).sum(dim=-1) + t) % shape_t
-        f1_R_rot = f1_R[..., iR_rot[..., 0], iR_rot[..., 1], iR_rot[..., 2]]
+        f_R_rot = f_R[..., iR_rot[..., 0], iR_rot[..., 1], iR_rot[..., 2]]
         if spin_vector:
-            assert torch.allclose(f1_R_rot[:, 0], f1_R[:, 0], atol=1e-12)
-            expected_M = torch.einsum("ij, bjxyz -> bixyz", R_spin, f1_R[:, 1:])
-            assert torch.allclose(f1_R_rot[:, 1:], expected_M, atol=1e-12)
+            assert torch.allclose(f_R_rot[:, 0], f_R[:, 0], atol=1e-12)
+            expected_M = torch.einsum("ij, bjxyz -> bixyz", R_spin, f_R[:, 1:])
+            assert torch.allclose(f_R_rot[:, 1:], expected_M, atol=1e-12)
         else:
-            assert torch.allclose(f1_R_rot, f1_R, atol=1e-12)
+            assert torch.allclose(f_R_rot, f_R, atol=1e-12)
 
 
 @pytest.mark.mpi

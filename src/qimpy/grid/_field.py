@@ -401,11 +401,15 @@ class Field(Gradable[FieldType]):
 
         # Enforce hermitian symmetry for FieldH:
         if self.is_tilde and (not self.is_complex):
-            if grid.split2H.is_mine(0):
-                self.data[..., 0].imag.zero_()
-            half_n2 = grid.shape[2] // 2
-            if (2 * half_n2 == grid.shape[2]) and grid.split2H.is_mine(half_n2):
-                self.data[..., half_n2 - grid.split2H.i_start].imag.zero_()
+            planes = [0]
+            half_n2, rem_n2 = divmod(grid.shape[2], 2)
+            if rem_n2 == 0:
+                planes.append(half_n2)
+            for iz in planes:
+                if grid.split2H.is_mine(iz):
+                    plane = self.data[..., iz - grid.split2H.i_start]
+                    plane_neg = plane.flip((-2, -1)).roll((1, 1), dims=(-2, -1))
+                    plane.copy_(np.sqrt(0.5) * (plane + plane_neg.conj()))
 
 
 class FieldR(Field["FieldR"]):
