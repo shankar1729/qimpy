@@ -121,6 +121,17 @@ class WignerSeitz:
             faces = faces[(faces @ axis).abs() < self.tol]
         return 0.5 * faces.norm(dim=-1).min().item()
 
+    def circum_radius(self, i_axis: int = -1) -> float:
+        """Calculate radius of circum-sphere of Wigner-Seitz cell if `i_axis` < 0.
+        Otherwise, calculate radius of circum-circle perpendicular to `i_axis`.
+        """
+        vertices = self.vertices
+        if i_axis >= 0:
+            axis_hat = self.v_basis[:, i_axis]
+            axis_hat = axis_hat / axis_hat.norm()
+            vertices = vertices - (vertices @ axis_hat)[:, None] * axis_hat[None, :]
+        return vertices.norm(dim=-1).max().item()
+
     def plot_boundary(self, ax, style: str = "k") -> None:
         """Visualize boundary on `ax` (must have 3D projection)."""
         edges = rc.to_np(self.edges)

@@ -139,11 +139,13 @@ class Coulomb(TreeNode):
             self.ewald = EwaldSlab(lattice, i_dir)
         elif n_periodic == 1:
             i_dir = i_periodic[0]  # only periodic direction
-            if self.analytic:
-                self.kernel = KernelCylindrical(self, i_dir, grid_kernel)
-            else:
-                self.kernel = KernelWire(self, i_dir, grid_kernel)
-            self.ewald = EwaldWire(lattice, i_dir)
+            kernel: KernelCylindrical | KernelWire = (
+                KernelCylindrical(self, i_dir, grid_kernel)
+                if self.analytic
+                else KernelWire(self, i_dir, grid_kernel)
+            )
+            self.kernel = kernel
+            self.ewald = EwaldWire(lattice, i_dir, kernel.rho0)
         else:
             if self.analytic:
                 self.kernel = KernelSpherical(self, grid_kernel)

@@ -29,6 +29,10 @@ def test_wigner_seitz(
     assert len(ws.edges) == n_edges
     assert len(ws.vertices) == n_vertices
     assert torch.all(ws.boundary_distance(r_reduced) < r_tol)
+    assert ws.circum_radius() >= ws.in_radius()
+    if torch.allclose(v_basis, 5.9 * torch.eye(3)):
+        assert abs(ws.in_radius(2) - 2.95) < 1e-12
+        assert abs(ws.circum_radius(2) - 2.95 * (2**0.5)) < 1e-12
 
 
 def make_wigner_seitz(v_basis: torch.Tensor) -> tuple[WignerSeitz, torch.Tensor, float]:
