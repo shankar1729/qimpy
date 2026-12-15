@@ -36,11 +36,7 @@ class Embedder:
         )
         grid_large = Grid(
             lattice=lattice_large,
-            symmetries=Symmetries(
-                lattice=lattice_large,
-                labeled_positions=grid_small.symmetries.labeled_positions,
-                tolerance=grid_small.symmetries.tolerance,
-            ),
+            symmetries=Symmetries(lattice=lattice_large, override="identity"),
             shape=tuple(dim_scale * grid_small.shape),
             group=grid_small.group,
         )

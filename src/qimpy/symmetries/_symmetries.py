@@ -78,32 +78,40 @@ class Symmetries(TreeNode):
         self.labeled_positions = labeled_positions
         self.tolerance = tolerance
         log.info("\n--- Initializing Symmetries ---")
-        if checkpoint_in:
-            rot = checkpoint_in.read("rot")
-            trans = checkpoint_in.read("trans")
-            position_map = checkpoint_in.read("position_map")
-        else:
-            rot, trans, position_map = Symmetries.detect(
-                lattice, labeled_positions, {} if axes is None else axes, tolerance
+        if isinstance(override, str):
+            assert override == "identity"
+            n_ions = (
+                0 if labeled_positions is None else len(labeled_positions.positions)
             )
-
-        # Down-select to manual symmetries (if any):
-        if override is not None:
-            if isinstance(override, str):
-                assert override == "identity"
-                sel = [Symmetries.find_identity(rot, trans, tolerance)]
+            rot = torch.eye(3, dtype=torch.double, device=rc.device)[None]
+            trans = torch.zeros((1, 3), dtype=torch.double, device=rc.device)
+            position_map = torch.arange(n_ions, dtype=torch.long, device=rc.device)[
+                None
+            ]
+            log.info("Override: 1 space-group symmetry (identity)")
+        else:
+            if checkpoint_in:
+                rot = checkpoint_in.read("rot")
+                trans = checkpoint_in.read("trans")
+                position_map = checkpoint_in.read("position_map")
             else:
+                rot, trans, position_map = Symmetries.detect(
+                    lattice, labeled_positions, {} if axes is None else axes, tolerance
+                )
+
+            # Down-select to manual symmetries (if any):
+            if override is not None:
                 ops = torch.tensor(override, dtype=torch.double, device=rc.device)
                 assert len(ops.shape) == 3
                 assert ops.shape[-2:] == (4, 3)
                 rot_in = ops[:, :3, :]
                 trans_in = ops[:, 3, :]
                 sel = Symmetries.find(rot, trans, rot_in, trans_in, tolerance)
-            log.info(f"Override: {len(sel)} space-group symmetries")
-            rot = rot[sel]
-            trans = trans[sel]
-            position_map = position_map[sel]
-            Symmetries.check_group(rot, trans, tolerance)
+                log.info(f"Override: {len(sel)} space-group symmetries")
+                rot = rot[sel]
+                trans = trans[sel]
+                position_map = position_map[sel]
+                Symmetries.check_group(rot, trans, tolerance)
 
         # Set and enforce symmetries:
         self.rot = rot
@@ -111,10 +119,11 @@ class Symmetries(TreeNode):
         self.position_map = position_map
         self.n_sym = self.rot.shape[0]
         self.report()
-        self.enforce(
-            lattice,
-            None if (labeled_positions is None) else labeled_positions.positions,
-        )
+        if self.n_sym > 1:
+            self.enforce(
+                lattice,
+                None if (labeled_positions is None) else labeled_positions.positions,
+            )
         self.i_id = Symmetries.find_identity(rot, trans, tolerance)
         self.i_inv = Symmetries.find_inversion(rot, tolerance)
 

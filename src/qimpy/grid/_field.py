@@ -402,8 +402,8 @@ class Field(Gradable[FieldType]):
         # Enforce hermitian symmetry for FieldH:
         if self.is_tilde and (not self.is_complex):
             planes = [0]
-            half_n2, rem_n2 = divmod(grid.shape[2], 2)
-            if rem_n2 == 0:
+            half_n2, remainder_n2 = divmod(grid.shape[2], 2)
+            if remainder_n2 == 0:
                 planes.append(half_n2)
             for iz in planes:
                 if grid.split2H.is_mine(iz):
