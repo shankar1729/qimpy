@@ -187,7 +187,6 @@ class Lattice(TreeNode):
         # Compute dependent quantities:
         self.update(self.Rbasis, report_change=False)
         self.report(report_grad=False)
-        check_perpendicular(self.Rbasis, self.periodic)
         self.requires_grad_(False, clear=True)  # initialize gradient
         if stress is not None:
             self.grad = self.volume * stress
@@ -229,6 +228,7 @@ class Lattice(TreeNode):
                 f"Relative change in Rbasis: {change_Rbasis:e}"
                 f" and volume: {change_volume:e}"
             )
+        check_perpendicular(Rbasis, self.periodic)
         self.Rbasis = Rbasis
         self.Gbasis = Gbasis
         self.volume = volume
@@ -314,7 +314,7 @@ def check_perpendicular(
     cos_theta = inv_lengths * metric * inv_lengths[:, None]
     violations = []
     for i in range(3):
-        j = (i + 1) % 2
+        j = (i + 1) % 3
         if (periodic[i] != periodic[j]) and (abs(cos_theta[i, j]) > ORTHO_TOL):
             violations.append((i, j))
     if violations:
