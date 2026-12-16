@@ -48,7 +48,7 @@ class Lowdin:
         and optional `symmetries` symmetrizes the per-ion charges and moments."""
         basis = self.C.basis
         ions = basis.ions
-        index = ions.get_atomic_orbital_index(basis)
+        index = ions.get_atomic_orbital_index(basis.n_spinor)
         i_ion = index[:, 0]  # atom index by atomic orbital
         Z = ions.Z[ions.types]  # neutral electron count per atom
         lowdin = ortho_matrix(self.psi_Opsi, use_cholesky=False) @ self.psi_OC
@@ -115,7 +115,7 @@ class Lowdin:
             # Drag orbitals with appropriate translation phase:
             iGk = basis.iG[:, basis.mine] + basis.k[:, None]  # fractional G + k
             phase = cis((-2 * np.pi) * (iGk @ delta_positions.T))
-            i_ion = basis.ions.get_atomic_orbital_index(basis)[:, 0]
+            i_ion = basis.ions.get_atomic_orbital_index(basis.n_spinor)[:, 0]
             self.psi *= phase[..., i_ion].transpose(1, 2)[None, :, :, None, :]
         # Restore atomic projections:
         self.C += self.psi @ self.coeff

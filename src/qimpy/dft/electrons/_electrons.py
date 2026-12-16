@@ -204,6 +204,9 @@ class Electrons(TreeNode):
             xc,
             checkpoint_in,
             spin_polarized=spin_polarized,
+            ions=ions,
+            symmetries=symmetries,
+            n_spinor=self.n_spinor,
         )
 
         # Initial wavefunctions and eigenvalues:

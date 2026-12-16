@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -6,6 +8,8 @@ from qimpy import log, TreeNode
 from qimpy.profiler import StopWatch
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.grid import FieldH, FieldR
+from qimpy.dft.ions import Ions
+from qimpy.symmetries import Symmetries
 from .functional import Functional, get_libxc_functional_names, FunctionalsLibxc
 from . import lda, gga, mgga, PlusU
 
@@ -26,6 +30,9 @@ class XC(TreeNode):
         self,
         *,
         spin_polarized: bool,
+        ions: Ions | None = None,
+        symmetries: Symmetries | None = None,
+        n_spinor: int = 1,
         checkpoint_in: CheckpointPath = CheckpointPath(),
         functional: str | list[str] = "gga-pbe",
         plus_U: dict | PlusU | None = None,
@@ -85,7 +92,15 @@ class XC(TreeNode):
         if libxc_names:
             self._functionals.append(FunctionalsLibxc(spin_polarized, libxc_names))
 
-        self.add_child("plus_U", PlusU, plus_U, checkpoint_in)
+        self.add_child(
+            "plus_U",
+            PlusU,
+            plus_U,
+            checkpoint_in,
+            ions=ions,
+            symmetries=symmetries,
+            n_spinor=n_spinor,
+        )
 
         # Collect overall needs:
         self.need_sigma = any(func.needs_sigma for func in self._functionals)

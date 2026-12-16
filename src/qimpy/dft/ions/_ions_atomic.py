@@ -9,15 +9,12 @@ from qimpy.grid import Grid, FieldH
 from qimpy.dft import ions
 
 
-def get_atomic_orbital_index(
-    self: ions.Ions, basis: dft.electrons.Basis
-) -> torch.Tensor:
-    """Get ion index and quantum numbers of atomic orbitals.
+def get_atomic_orbital_index(self: ions.Ions, n_spinor: int) -> torch.Tensor:
+    """Get ion index and quantum numbers of atomic orbitals for `n_spinor` components.
     The result is an n_orbitals x 5 integer tensor, with ion index as the first column.
     For non-spinorial pseudopotentials, the remaining columns are (n, l, m, 0)
     in non-spinorial calculations, and (n, l, m, 2m_s) in spinorial calculations.
     For spinorial pseudopotentials, the remaining columns are (n, l, 2j, 2m_j)."""
-    n_spinor = basis.n_spinor
     n_psi_tot = self.n_atomic_orbitals(n_spinor)
     result = torch.empty((n_psi_tot, 5), dtype=torch.long, device=rc.device)
     i_psi_start = 0
@@ -42,10 +39,12 @@ def get_atomic_orbital_index(
 
 
 def get_atomic_orbitals(
-    self: ions.Ions, basis: dft.electrons.Basis
+    self: ions.Ions, basis: dft.electrons.Basis, full_basis: bool = False
 ) -> dft.electrons.Wavefunction:
-    """Get atomic orbitals (across all species) for specified `basis`."""
-    psi = self._get_projectors(basis, get_psi=True)
+    """Get atomic orbitals (across all species) for specified `basis`.
+    If `full_basis` is True, return orbitals on the full basis rather than the
+    process-local basis slice (matching `get_projectors(..., full_basis=True)`)."""
+    psi = self._get_projectors(basis, get_psi=True, full_basis=full_basis)
     n_spinor = basis.n_spinor
     if n_spinor == 2:
         # Convert projectors to orbitals with spinor components:
