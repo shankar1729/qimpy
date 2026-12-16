@@ -1,5 +1,4 @@
 from __future__ import annotations
-from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -7,7 +6,6 @@ import torch.distributed as dist
 from qimpy import TreeNode, log, rc
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.lattice import Kmesh
-from qimpy.math import spherical_harmonics as sh
 from qimpy.symmetries import Symmetries
 from qimpy.dft.ions import Ions
 from .. import Basis, Wavefunction, Fillings
@@ -96,6 +94,7 @@ class PlusU(TreeNode):
     def rhoAtom_computeU(self, C: Wavefunction, fillings: Fillings) -> torch.Tensor:
         """Compute symmetrized atomic density matrices, DFT+U energy, and potential."""
         basis = C.basis
+        assert isinstance(basis.kpoints, Kmesh)
         psi_U = self._get_psi_U(basis, full_basis=bool(C.band_division))
         n_orb_tot = psi_U.coeff.shape[2]
         n_spins = basis.n_spins
@@ -109,22 +108,13 @@ class PlusU(TreeNode):
 
         C_occ = C[:, :, : fillings.n_bands]
         P_all = C_occ.dot_O(psi_U).wait()  # (n_spins, nk_mine, n_bands, n_orb_tot)
-        use_t_inv = (
-            isinstance(basis.kpoints, Kmesh)
-            and basis.kpoints.use_inversion
-            and ((self.symmetries is None) or (not self.symmetries.i_inv))
-        )
 
         Utot = torch.tensor(0.0, device=rc.device)
         U_rho = torch.zeros(
             (n_spins, n_orb_tot, n_orb_tot), dtype=torch.cdouble, device=rc.device
         )
         for term in self.terms:
-            if not term.n_atoms:
-                continue
-            E_term, U_rho_term = term.compute_U(
-                P_all, basis.wk, fillings, basis.kpoints.group, use_t_inv
-            )
+            E_term, U_rho_term = term.compute_U(P_all, basis, fillings)
             Utot = Utot + w_spin * E_term
             (
                 U_rho[:, term.orb_slice, term.orb_slice]
@@ -247,25 +237,18 @@ class UTerm:
     def compute_U(
         self,
         P_all: torch.Tensor,
-        wk: torch.Tensor,
+        basis: Basis,
         fillings: Fillings,
-        k_group: dist.ProcessGroup,
-        use_t_inv: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Update `rho_atom` and return `(E_term_unweighted, U_rho_term)`."""
+        kpoints = basis.kpoints
+        assert isinstance(kpoints, Kmesh)
         # P has <C | O | phi>: rho_{m, M} = sum_kb w_k f_{skb} <phi_m | O | C><C | O | phi_M>
         P = P_all[..., self.orb_slice].unflatten(-1, (self.n_atoms, self.dim))
         rho = torch.einsum(
-            "k, skb, skbam, skbaM -> samM", wk, fillings.f, P.conj(), P
+            "k, skb, skbam, skbaM -> samM", basis.wk, fillings.f, P.conj(), P
         ).contiguous()
-        dist.all_reduce(rho, group=k_group)
-
-        if use_t_inv:
-            if self.spinor:
-                U_T = _time_reversal_spinor(self.l, self.is_relativistic)
-                rho = 0.5 * (rho + U_T.adjoint() @ rho.conj() @ U_T)
-            else:
-                rho = 0.5 * (rho + rho.conj())
+        dist.all_reduce(rho, group=kpoints.group)
 
         if self.symmetries is not None:
             rho = self.symmetries.symmetrize_spherical(
@@ -274,6 +257,7 @@ class UTerm:
                 self.l,
                 spinor=self.spinor,
                 relativistic=self.is_relativistic,
+                use_k_inversion=kpoints.use_inversion,
             )
         self.rho_atom = rho
 
@@ -285,18 +269,3 @@ class UTerm:
 
 
 _ORBITAL_L = {"s": 0, "p": 1, "d": 2, "f": 3}
-
-
-@cache
-def _time_reversal_spinor(l: int, relativistic: bool) -> torch.Tensor:
-    """Spinorial time-reversal unitary matrix U_T for T(|psi>) = U_T |psi>*."""
-    i_sigma_y = torch.tensor(
-        [[0.0, 1.0], [-1.0, 0.0]], dtype=torch.cdouble, device=rc.device
-    )
-    U_T = torch.kron(
-        torch.eye(2 * l + 1, dtype=torch.cdouble, device=rc.device), i_sigma_y
-    )
-    if relativistic:
-        C = rc.from_np(sh.get_Ylm_to_spin_angle(l))
-        U_T = C.adjoint() @ U_T @ C.conj()
-    return U_T

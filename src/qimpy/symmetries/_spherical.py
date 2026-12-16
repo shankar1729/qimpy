@@ -108,12 +108,23 @@ def symmetrize_spherical(
     l: int,
     spinor: bool = False,
     relativistic: bool = False,
+    use_k_inversion: bool = False,
 ) -> torch.Tensor:
     """Symmetrize per-atom density matrices `rho` of shape `(*batch, n_atoms, dim, dim)`
     for atoms selected by `atom_slice` and angular momentum `l`.
+    If `use_k_inversion` is True, also enforce k-inversion symmetry (complex
+    conjugation in non-spinorial mode, or spinor time-reversal in spinorial mode).
     """
     n_atoms = rho.shape[-3]
-    if (self.n_sym == 1) or (n_atoms == 0):
+    if n_atoms == 0:
+        return rho
+    if use_k_inversion:
+        if spinor:
+            U_T = _time_reversal_spinor(l, relativistic).to(rho.dtype)
+            rho = 0.5 * (rho + U_T.adjoint() @ rho.conj() @ U_T)
+        else:
+            rho = 0.5 * (rho + rho.conj())
+    if self.n_sym == 1:
         return rho
     local_map = self.position_map[:, atom_slice] - (atom_slice.start or 0)
     assert (local_map >= 0).all() and (local_map < n_atoms).all()
@@ -124,3 +135,18 @@ def symmetrize_spherical(
     rho_mapped = rho[..., local_map, :, :]  # (*batch, n_sym, n_atoms, dim, dim)
     sym_s = sym_l.unsqueeze(-3)  # (n_sym, 1, dim, dim)
     return (sym_s.adjoint() @ rho_mapped @ sym_s).mean(dim=-4)
+
+
+@cache
+def _time_reversal_spinor(l: int, relativistic: bool) -> torch.Tensor:
+    """Spinorial time-reversal unitary matrix U_T for T(|psi>) = U_T |psi>*."""
+    i_sigma_y = torch.tensor(
+        [[0.0, 1.0], [-1.0, 0.0]], dtype=torch.cdouble, device=rc.device
+    )
+    U_T = torch.kron(
+        torch.eye(2 * l + 1, dtype=torch.cdouble, device=rc.device), i_sigma_y
+    )
+    if relativistic:
+        C = rc.from_np(sh.get_Ylm_to_spin_angle(l))
+        U_T = C.adjoint() @ U_T @ C.conj()
+    return U_T

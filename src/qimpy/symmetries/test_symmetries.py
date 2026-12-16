@@ -481,6 +481,8 @@ def test_symmetrize_spherical() -> None:
     )
     assert sym.n_sym >= 6
 
+    sym_id = Symmetries(lattice=lattice, override="identity")
+    assert sym_id.n_sym == 1
     rng = torch.Generator().manual_seed(11)
     for l in range(4):
         for spinor, relativistic in ((False, False), (True, False), (True, True)):
@@ -500,6 +502,54 @@ def test_symmetrize_spherical() -> None:
             for s in range(sym.n_sym):
                 transformed = D[s].adjoint() @ rho_sym[:, sym.position_map[s]] @ D[s]
                 assert torch.allclose(transformed, rho_sym, atol=1e-12)
+
+            # Verify k-inversion symmetrization (including trivial n_sym == 1 group):
+            rho_c = torch.randn(
+                (2, 3, dim, dim), dtype=torch.cdouble, generator=rng
+            ).to(rc.device)
+            rho_c = 0.5 * (rho_c + rho_c.adjoint())
+            rho_k_id = sym_id.symmetrize_spherical(
+                rho_c,
+                slice(None),
+                l,
+                spinor=spinor,
+                relativistic=relativistic,
+                use_k_inversion=True,
+            )
+            rho_k_sym = sym.symmetrize_spherical(
+                rho_c,
+                slice(None),
+                l,
+                spinor=spinor,
+                relativistic=relativistic,
+                use_k_inversion=True,
+            )
+            if dim > 1:
+                assert not torch.allclose(rho_k_id, rho_c, atol=1e-6)
+            for rho_k in (rho_k_id, rho_k_sym):
+                assert torch.allclose(rho_k, rho_k.adjoint(), atol=1e-13)
+                assert torch.allclose(
+                    sym_id.symmetrize_spherical(
+                        rho_k,
+                        slice(None),
+                        l,
+                        spinor=spinor,
+                        relativistic=relativistic,
+                        use_k_inversion=True,
+                    ),
+                    rho_k,
+                    atol=1e-13,
+                )
+                if not spinor:
+                    assert torch.allclose(
+                        rho_k.imag, torch.zeros_like(rho_k.imag), atol=1e-13
+                    )
+            D_c = D.to(rho_k_sym.dtype)
+            for s in range(sym.n_sym):
+                transformed = (
+                    D_c[s].adjoint() @ rho_k_sym[:, sym.position_map[s]] @ D_c[s]
+                )
+                assert torch.allclose(transformed, rho_k_sym, atol=1e-12)
 
     # In D6h (contains sigma_z mirror plane), in-plane radial pseudovector M must vanish:
     rot_cart = sym.rot_cart
