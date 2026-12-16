@@ -278,7 +278,7 @@ class Species:
             rho = rho.reshape(self.n_atoms, self.n_proj, 2, self.n_proj, 2)
             rho = torch.einsum("dsS, aiSjs -> daij", self.PAULI[:n_densities], rho)
         elif self.augmentation.n_spins == 2:
-            rho = torch.einsum("ds, saij -> daij", spin_map(), rho)
+            rho = torch.einsum("ds, saij -> daij", spin_map(), rho.real)
         Q_coeff = self.ps.Q.f_tilde_coeff
         return torch.einsum("cq, qLij, daij -> cdaL", Q_coeff, self.gaunt, rho.real)
 

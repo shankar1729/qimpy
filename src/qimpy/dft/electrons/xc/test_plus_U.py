@@ -9,8 +9,8 @@ from qimpy import dft, rc
 from qimpy.mpi import globalreduce
 
 
-def _write_test_upf(path: Path, relativistic: bool) -> str:
-    """Create a tiny norm-conserving UPF with 1s, 2s, and 1p atomic orbitals."""
+def _write_test_upf(path: Path, relativistic: bool, ultrasoft: bool = False) -> str:
+    """Create a tiny synthetic UPF with two s and one p atomic orbitals."""
     n_grid = 121
     r = np.linspace(1e-3, 8.0, n_grid)
     dr = np.full(n_grid, r[1] - r[0])
@@ -54,7 +54,25 @@ def _write_test_upf(path: Path, relativistic: bool) -> str:
                 f'<PP_RELWFC.{i} index="{i}" els="{label}" lchi="{l}" jchi="{j}"/>'
             )
 
-    zero_str = " ".join("0.0" for _ in r)
+    if ultrasoft:
+        beta_val = r * np.exp(-0.35 * (r**2))
+        beta_str = " ".join(f"{val:.8e}" for val in beta_val)
+        dij_str = "0.2"
+        qij_str = " ".join(
+            f"{val:.8e}" for val in 0.02 * (r**2) * np.exp(-0.25 * (r**2))
+        )
+        aug_xml = (
+            '\n    <PP_AUGMENTATION q_with_l="F" nqf="0" nqlc="1">\n'
+            "      <PP_Q>0.0</PP_Q>\n"
+            f'      <PP_QIJ.1.1 first_index="1" second_index="1" composite_index="1">'
+            f"{qij_str}</PP_QIJ.1.1>\n"
+            "    </PP_AUGMENTATION>"
+        )
+    else:
+        beta_str = " ".join("0.0" for _ in r)
+        dij_str = "0.0"
+        aug_xml = ""
+
     rel_mode = "full" if relativistic else "scalar"
     spin_orb = (
         f"<PP_SPIN_ORB>\n{''.join(rel_xml)}\n</PP_SPIN_ORB>" if relativistic else ""
@@ -62,20 +80,23 @@ def _write_test_upf(path: Path, relativistic: bool) -> str:
     xml = (
         f'<UPF version="2.0.1">\n'
         f'  <PP_HEADER element="C" functional="PBE" relativistic="{rel_mode}" '
-        f'is_ultrasoft="F" is_paw="F" z_valence="{Z}" l_max="1" mesh_size="{n_grid}" '
+        f'is_ultrasoft="{"T" if ultrasoft else "F"}" is_paw="F" z_valence="{Z}" '
+        f'l_max="1" mesh_size="{n_grid}" '
         f'number_of_wfc="{len(wfc_specs)}" number_of_proj="1"/>\n'
         f"  <PP_MESH><PP_R>{r_str}</PP_R><PP_RAB>{dr_str}</PP_RAB></PP_MESH>\n"
         f"  <PP_LOCAL>{Vloc_str}</PP_LOCAL>\n"
         f"  <PP_NONLOCAL>\n"
-        f'    <PP_BETA.1 type="real" size="{n_grid}" angular_momentum="0">{zero_str}</PP_BETA.1>\n'
-        f"    <PP_DIJ>0.0</PP_DIJ>\n"
+        f'    <PP_BETA.1 type="real" size="{n_grid}" angular_momentum="0">{beta_str}</PP_BETA.1>\n'
+        f"    <PP_DIJ>{dij_str}</PP_DIJ>{aug_xml}\n"
         f"  </PP_NONLOCAL>\n"
         f'  <PP_PSWFC>\n{"".join(wfc_xml)}\n  </PP_PSWFC>\n'
         f"  <PP_RHOATOM>{rho_str}</PP_RHOATOM>\n"
         f"  {spin_orb}\n"
         f"</UPF>\n"
     )
-    upf_path = path / f"C_{'rel' if relativistic else 'nrel'}.upf"
+    upf_path = path / (
+        f"C_{'rel' if relativistic else 'nrel'}_{'us' if ultrasoft else 'nc'}.upf"
+    )
     upf_path.write_text(xml)
     return str(upf_path)
 
@@ -123,15 +144,18 @@ def _make_system(
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize(
-    "real_wfn, spinorial, spin_polarized, relativistic",
+    "real_wfn, spinorial, spin_polarized, relativistic, ultrasoft",
     [
-        (True, False, False, False),
-        (False, False, False, False),
-        (False, False, True, False),
-        (False, True, False, False),
-        (False, True, True, False),
-        (False, True, False, True),
-        (False, True, True, True),
+        (True, False, False, False, False),
+        (False, False, False, False, False),
+        (False, False, True, False, False),
+        (False, True, False, False, False),
+        (False, True, True, False, False),
+        (False, True, False, True, False),
+        (False, True, True, True, False),
+        (False, False, False, False, True),
+        (False, True, False, True, True),
+        (False, True, True, True, True),
     ],
 )
 def test_plus_U_variational_grad(
@@ -140,15 +164,17 @@ def test_plus_U_variational_grad(
     spinorial: bool,
     spin_polarized: bool,
     relativistic: bool,
+    ultrasoft: bool,
 ) -> None:
     """Verify DFT+U energy matches 4th-order finite difference against rhoAtom_grad."""
-    upf_file = _write_test_upf(tmp_path, relativistic=relativistic)
+    upf_file = _write_test_upf(tmp_path, relativistic=relativistic, ultrasoft=ultrasoft)
     system = _make_system(
         upf_file,
         real_wfn=real_wfn,
         spinorial=spinorial,
         spin_polarized=spin_polarized,
     )
+    assert system.ions.has_ultrasoft == ultrasoft
     el = system.electrons
     plus_U = el.xc.plus_U
     assert plus_U is not None
@@ -273,26 +299,29 @@ def test_plus_U_ibz_vs_full_bz(
 
 
 @pytest.mark.mpi_skip
-def test_plus_U_scf(tmp_path: Path) -> None:
+@pytest.mark.parametrize("ultrasoft", [False, True])
+def test_plus_U_scf(tmp_path: Path, ultrasoft: bool) -> None:
     """Verify end-to-end SCF convergence with DFT+U enabled."""
-    upf_file = _write_test_upf(tmp_path, relativistic=False)
+    upf_file = _write_test_upf(tmp_path, relativistic=False, ultrasoft=ultrasoft)
     system = _make_system(
         upf_file,
         spinorial=False,
         spin_polarized=True,
         plus_U={"C p": 0.2},
     )
+    assert system.ions.has_ultrasoft == ultrasoft
     system.electrons.run(system)
     assert "U" in system.energy
     assert float(system.energy["U"]) > 0.0
 
 
 @pytest.mark.mpi
-def test_plus_U_mpi(tmp_path: Path) -> None:
+@pytest.mark.parametrize("ultrasoft", [False, True])
+def test_plus_U_mpi(tmp_path: Path, ultrasoft: bool) -> None:
     """Verify MPI-parallel DFT+U energy and gradient match 4th-order FD."""
     import torch.distributed as dist
 
-    upf_file = _write_test_upf(tmp_path, relativistic=False)
+    upf_file = _write_test_upf(tmp_path, relativistic=False, ultrasoft=ultrasoft)
     sys_mpi = _make_system(
         upf_file, spinorial=True, spin_polarized=True, k_size=(2, 2, 2)
     )

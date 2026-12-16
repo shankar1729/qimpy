@@ -262,14 +262,10 @@ class Electrons(TreeNode):
         self.add_child("scf", SCF, scf, checkpoint_in, group=self.group)
 
         # Check for unsupported feature combinations:
-        if ions.has_ultrasoft:
-            unsupported = {
-                "DFT+U": bool(self.xc.plus_U),
-                "meta-GGA functionals": self.xc.need_tau,
-            }
-            if any(unsupported.values()):
-                names = ", ".join(name for name, flag in unsupported.items() if flag)
-                raise NotImplementedError(f"Ultrasoft pseudopotentials with {names}")
+        if ions.has_ultrasoft and self.xc.need_tau:
+            raise NotImplementedError(
+                "Ultrasoft pseudopotentials with meta-GGA functionals"
+            )
 
     def initialize_wavefunctions(self, system: dft.System) -> None:
         """Initialize wavefunctions to LCAO / random (if not from checkpoint).

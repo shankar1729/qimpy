@@ -19,7 +19,7 @@ class PlusU(TreeNode):
     _orb_sel: torch.Tensor
     _basis: Basis | None
     _beta_version: int
-    _psi_U: dict[bool, Wavefunction]
+    _O_psi_U: dict[bool, Wavefunction]
     _U_rho: torch.Tensor | None
 
     def __init__(
@@ -74,29 +74,29 @@ class PlusU(TreeNode):
         )
         self._basis = None
         self._beta_version = -1
-        self._psi_U = {}
+        self._O_psi_U = {}
         self._U_rho = None
 
-    def _get_psi_U(self, basis: Basis, full_basis: bool = False) -> Wavefunction:
-        """Return cached DFT+U atomic orbitals collected across all active terms."""
+    def _get_O_psi_U(self, basis: Basis, full_basis: bool = False) -> Wavefunction:
+        """Return cached O|psi_U> atomic orbitals collected across all active terms."""
         ions = basis.ions
         if (basis is not self._basis) or (ions.beta_version != self._beta_version):
             self._basis = basis
             self._beta_version = ions.beta_version
-            self._psi_U.clear()
+            self._O_psi_U.clear()
 
-        if full_basis not in self._psi_U:
+        if full_basis not in self._O_psi_U:
             orbitals = ions.get_atomic_orbitals(basis, full_basis=full_basis)
-            self._psi_U[full_basis] = orbitals[:, :, self._orb_sel]
+            self._O_psi_U[full_basis] = orbitals[:, :, self._orb_sel].overlap()
 
-        return self._psi_U[full_basis]
+        return self._O_psi_U[full_basis]
 
     def rhoAtom_computeU(self, C: Wavefunction, fillings: Fillings) -> torch.Tensor:
         """Compute symmetrized atomic density matrices, DFT+U energy, and potential."""
         basis = C.basis
         assert isinstance(basis.kpoints, Kmesh)
-        psi_U = self._get_psi_U(basis, full_basis=bool(C.band_division))
-        n_orb_tot = psi_U.coeff.shape[2]
+        O_psi_U = self._get_O_psi_U(basis, full_basis=bool(C.band_division))
+        n_orb_tot = O_psi_U.coeff.shape[2]
         n_spins = basis.n_spins
         w_spin = 2 // (n_spins * basis.n_spinor)
 
@@ -107,7 +107,7 @@ class PlusU(TreeNode):
             return torch.tensor(0.0, device=rc.device)
 
         C_occ = C[:, :, : fillings.n_bands]
-        P_all = C_occ.dot_O(psi_U).wait()  # (n_spins, nk_mine, n_bands, n_orb_tot)
+        P_all = (C_occ ^ O_psi_U).wait()  # (n_spins, nk_mine, n_bands, n_orb_tot)
 
         Utot = torch.tensor(0.0, device=rc.device)
         U_rho = torch.zeros(
@@ -132,9 +132,9 @@ class PlusU(TreeNode):
         assert self._U_rho is not None
         if not self._U_rho.shape[-1]:
             return C.zeros_like()
-        psi_U = self._get_psi_U(C.basis, full_basis=bool(C.band_division))
-        psi_C = psi_U.dot_O(C).wait()
-        result = psi_U @ (self._U_rho @ psi_C)
+        O_psi_U = self._get_O_psi_U(C.basis, full_basis=bool(C.band_division))
+        psi_C = (O_psi_U ^ C).wait()
+        result = O_psi_U @ (self._U_rho @ psi_C)
         result.band_division = C.band_division
         return result
 

@@ -140,9 +140,7 @@ def _overlap(self: electrons.Wavefunction) -> electrons.Wavefunction:
     if (augmentation := ions.augmentation) is None:
         return self  # norm-conserving: O = 1
     # Augment overlap:
-    beta = ions.beta_full if self.band_division else ions.beta
-    assert beta is not None
-    return self + beta @ (augmentation.q_all @ self.proj)
+    return self + self.beta @ (augmentation.q_all @ self.proj)
 
 
 def _overlap_inv(self: electrons.Wavefunction) -> electrons.Wavefunction:
@@ -154,9 +152,7 @@ def _overlap_inv(self: electrons.Wavefunction) -> electrons.Wavefunction:
     if (augmentation := ions.augmentation) is None:
         return self  # norm-conserving: O = 1
     # Augment overlap:
-    beta = ions.beta_full if self.band_division else ions.beta
-    assert beta is not None
-    return self + beta @ (augmentation.q_inv @ self.proj)
+    return self + self.beta @ (augmentation.q_inv @ self.proj)
 
 
 @stopwatch(name="Wavefunction.matmul")

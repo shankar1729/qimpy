@@ -113,6 +113,16 @@ class Wavefunction(Gradable["Wavefunction"]):
             self.coeff = coeff
 
     @property
+    def beta(self) -> Wavefunction:
+        """Split or full-basis ionic projectors matching `self`."""
+        ions = self.basis.ions
+        if self.band_division or (self.coeff.shape[-1] == self.basis.n_tot):
+            if ions.beta_full is not None:
+                return ions.beta_full
+            assert not (self.band_division and (self.basis.division.n_procs > 1))
+        return ions.beta
+
+    @property
     def proj(self) -> torch.Tensor:
         """Projection of wavefunction on current projector in :class:`Ions`.
         This is computed, cached and invalidated automatically."""
@@ -121,12 +131,7 @@ class Wavefunction(Gradable["Wavefunction"]):
             return self._proj
         else:
             ions = self.basis.ions
-            if self.band_division:
-                assert ions.beta_full is not None
-                beta = ions.beta_full
-            else:
-                beta = ions.beta
-            self._proj = (beta ^ self).wait()
+            self._proj = (self.beta ^ self).wait()
             self._proj_version = ions.beta_version
             assert self._proj is not None
             return self._proj

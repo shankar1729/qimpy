@@ -19,10 +19,7 @@ def _hamiltonian(self: dft.electrons.Electrons, C: Wavefunction) -> Wavefunction
                 i_dir,
             )
     # Nonlocal ps:
-    beta_C = C.proj
-    beta = ions.beta_full if C.band_division else ions.beta
-    assert beta is not None
-    HC += beta @ (ions.D_eff @ beta_C)
+    HC += C.beta @ (ions.D_eff @ C.proj)
 
     # DFT+U:
     if self.xc.plus_U:
