@@ -66,8 +66,7 @@ class Pseudopotential:
             read_uspp(self, filename)
         else:
             raise ValueError(f"Unknown pseudopotential format '{suffix}' in {filename}")
-        if not hasattr(self, "Opsi"):
-            self.Opsi = self.psi
+        self._setup_orbitals()
         self.Gmax = 0.0  # reciprocal space versions not yet initialized
         self.pqn_beta = PseudoQuantumNumbers(self.beta.l, self.j_beta)
         self.pqn_psi = PseudoQuantumNumbers(self.psi.l, self.j_psi)
@@ -133,10 +132,7 @@ class Pseudopotential:
         r_sq = r**2
         l_beta = self.beta.l.tolist()
         n_beta = len(l_beta)
-        # Integration weights for r^2 dr, matching RadialFunction.transform:
-        w = (2.0 / 3) * (r**2) * rc.to_np(self.dr)
-        w[1::2] *= 2.0
-        w[[0, -1]] *= 0.5
+        w = rc.to_np(self.beta.wr) / (4 * np.pi)
 
         # Collect nonzero Q^L_ij(r) for i <= j:
         Q_f: list[np.ndarray] = []  # Q^L_ij(r) / r^L
@@ -165,40 +161,47 @@ class Pseudopotential:
             log.info("  No augmentation functions: treated as norm-conserving.")
             self.is_ultrasoft = False
             self.q = self.Q = self.Q_pair = None
-            self.Opsi = self.psi
             return
         self.is_ultrasoft = True
         self.q = torch.tensor(q, device=rc.device)
         self.Q = RadialFunction(self.r, self.dr, np.array(Q_f), np.array(Q_l))
         self.Q_pair = torch.tensor(Q_pair, device=rc.device)
-
-        # Apply overlap operator to atomic orbitals and ensure O-normalization:
-        l_psi = rc.to_np(self.psi.l)
-        psi_f = rc.to_np(self.psi.f).copy()
-        beta_f = rc.to_np(self.beta.f)
-        Opsi_f = psi_f.copy()
-        l_beta_arr = np.array(l_beta)
-        j_beta = None if self.j_beta is None else rc.to_np(self.j_beta)
-        j_psi = None if self.j_psi is None else rc.to_np(self.j_psi)
-        for i_psi, l in enumerate(l_psi):
-            match = l_beta_arr == l
-            if (j_beta is not None) and (j_psi is not None):
-                match &= np.isclose(j_beta, j_psi[i_psi])
-            idx_b = np.where(match)[0]
-            r_to_l = r**l
-            psi_l = psi_f[i_psi] * r_to_l
-            if len(idx_b):
-                beta_psi = (beta_f[idx_b] * (r_to_l * psi_l * w)).sum(axis=-1)
-                Opsi_f[i_psi] += (q[np.ix_(idx_b, idx_b)] @ beta_psi) @ beta_f[idx_b]
-            norm = np.sqrt((psi_l * (Opsi_f[i_psi] * r_to_l) * w).sum())
-            if norm > 0.0:
-                psi_f[i_psi] /= norm
-                Opsi_f[i_psi] /= norm
-        self.psi = RadialFunction(self.r, self.dr, psi_f, self.psi.l)
-        self.Opsi = RadialFunction(self.r, self.dr, Opsi_f, self.psi.l)
         log.info(
             f"  {len(Q_f)} augmentation functions, with L_max = {max(Q_l)},"
             f" overlap integrals within {np.abs(q - q_file).max():.1e} of file."
+        )
+
+    def _setup_orbitals(self) -> None:
+        """Apply overlap operator (for ultrasoft) and normalize atomic orbitals."""
+        if not len(self.psi.l):
+            self.Opsi = self.psi
+            return
+        w = self.psi.wr / (4 * np.pi)
+        psi_f = self.psi.f.clone()
+        Opsi_f = psi_f if (self.q is None) else psi_f.clone()
+        for i_psi, l in enumerate(self.psi.l.tolist()):
+            r_to_l = self.r**l
+            psi_l = psi_f[i_psi] * r_to_l
+            if self.q is not None:
+                match = self.beta.l == l
+                if (self.j_beta is not None) and (self.j_psi is not None):
+                    match &= (self.j_beta - self.j_psi[i_psi]).abs() < 0.1
+                idx_b = torch.where(match)[0]
+                if len(idx_b):
+                    beta_psi = (self.beta.f[idx_b] * (r_to_l * psi_l * w)).sum(dim=-1)
+                    Opsi_f[i_psi] += (self.q[idx_b][:, idx_b] @ beta_psi) @ self.beta.f[
+                        idx_b
+                    ]
+            norm = (psi_l * (Opsi_f[i_psi] * r_to_l) * w).sum().sqrt()
+            if norm > 0.0:
+                psi_f[i_psi] /= norm
+                if Opsi_f is not psi_f:
+                    Opsi_f[i_psi] /= norm
+        self.psi = RadialFunction(self.r, self.dr, psi_f, self.psi.l)
+        self.Opsi = (
+            self.psi
+            if (Opsi_f is psi_f)
+            else RadialFunction(self.r, self.dr, Opsi_f, self.psi.l)
         )
 
     @cached_property

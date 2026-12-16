@@ -56,6 +56,21 @@ class RadialFunction:
         assert self.l.shape == self.f.shape[:-1]
         self.Gmax = 0  # No reciprocal space versions available yet
 
+    @property
+    def wr(self) -> torch.Tensor:
+        """Simpson 1/3-rule integration weights for :math:`4\\pi r^2 dr`
+        (with a trapezoidal last interval when ``len(r)`` is even)."""
+        n = len(self.r)
+        w = torch.zeros_like(self.r)
+        n_simp = n if (n % 2) else (n - 1)
+        if n_simp >= 3:
+            w[:n_simp] = 2.0 / 3
+            w[1 : n_simp - 1 : 2] = 4.0 / 3
+            w[0] = w[n_simp - 1] = 1.0 / 3
+        if n_simp < n:
+            w[-2:] += 0.5
+        return w * (4 * np.pi) * (self.r**2 * self.dr)
+
     @classmethod
     def transform(
         cls,
@@ -79,13 +94,7 @@ class RadialFunction:
         )
         r_slice = slice(r_div.i_start, r_div.i_stop)
         r = radial_functions[0].r[r_slice]
-        dr = radial_functions[0].dr[r_slice]
-        wr = (2.0 / 3) * (4 * np.pi) * (r**2 * dr)  # Simpson 1/3-rule odd weights
-        wr[(r_div.i_start + 1) % 2 :: 2] *= 2.0  # ... modify to even weights
-        if not r_div.i_start:
-            wr[0] *= 0.5  # ... modify left end-point weight
-        if (r_div.i_stop == r_div.n_tot) and r_div.n_mine:
-            wr[-1] *= 0.5  # ... modify right end-point weight
+        wr = radial_functions[0].wr[r_slice]
         f = torch.cat([rf.f[:, r_slice] for rf in radial_functions])
         l = torch.cat([rf.l for rf in radial_functions])
         l_max = int(l.max().item())
