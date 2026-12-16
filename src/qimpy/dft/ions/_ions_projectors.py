@@ -17,14 +17,26 @@ def get_projectors(
     basis: dft.electrons.Basis,
     get_psi: bool = False,
     full_basis: bool = False,
+    with_overlap: bool = False,
 ) -> dft.electrons.Wavefunction:
-    """Get projectors corresponding to specified `basis`.
-    If get_psi is True, get atomic orbitals instead. This mode is only for
-    internal use by :meth:`get_atomic_orbitals`, which does additional
-    transformations on the spin and spinorial dimensions.
-    If `full_basis` is True, return projectors or orbitals on the entire basis,
-    rather than on the slice of basis local to current process for the default
-    case when `full_basis` is False."""
+    """Get projectors or atomic orbitals corresponding to `basis`.
+
+    Parameters
+    ----------
+    basis
+        Wavefunction basis to evaluate the projectors or orbitals on.
+    get_psi
+        If True, return atomic orbitals instead of nonlocal projectors. This mode
+        is only for internal use by :meth:`get_atomic_orbitals`, which handles
+        additional transformations on the spin and spinorial dimensions.
+    full_basis
+        If True, return projectors or orbitals on the full basis rather than on
+        the slice of basis local to the current process.
+    with_overlap
+        If True (requires `get_psi` to be True), return overlap-applied atomic
+        orbitals ``ps.Opsi`` instead of bare atomic orbitals ``ps.psi``.
+    """
+    assert (not with_overlap) or get_psi
     basis_slice = slice(None) if full_basis else basis.mine
     iGk = basis.iG[:, basis_slice] + basis.k[:, None]  # fractional G + k
     Gk = iGk @ self.lattice.Gbasis.T  # Cartesian G + k (of this process)
@@ -52,9 +64,10 @@ def get_projectors(
     for ps, n_ions_i, slice_i in zip(
         self.pseudopotentials, self.n_ions_type, self.slices
     ):
-        # Select projectors (beta) or orbitals (psi) as requested:
+        # Select projectors (beta) or orbitals (psi / Opsi) as requested:
         pqn = ps.pqn_psi if get_psi else ps.pqn_beta
-        f_t_coeff = (ps.psi if get_psi else ps.beta).f_tilde_coeff
+        psi_rf = ps.Opsi if with_overlap else ps.psi
+        f_t_coeff = (psi_rf if get_psi else ps.beta).f_tilde_coeff
         # Current range:
         n_proj_cur = pqn.n_tot * n_ions_i
         i_proj_stop = i_proj_start + n_proj_cur
@@ -74,14 +87,29 @@ def get_projectors(
 
 @stopwatch(name="Ions.projectors_grad")
 def projectors_grad(
-    self: ions.Ions, proj: dft.electrons.Wavefunction, is_psi: bool = False
+    self: ions.Ions,
+    proj: dft.electrons.Wavefunction,
+    is_psi: bool = False,
+    with_overlap: bool = False,
 ) -> None:
     """Propagate `proj.grad` to forces and stresses.
     Each contribution is accumulated to a `grad` attribute,
     only if the corresponding `requires_grad` is enabled.
     Force contributions are collected in `self.positions.grad`.
     Stress contributions are collected in `self.lattice.grad`.
+
+    Parameters
+    ----------
+    proj
+        Projectors or atomic orbitals whose ``proj.grad`` is propagated to
+        ionic forces and lattice stress.
+    is_psi
+        If True, `proj` contains atomic orbitals rather than nonlocal projectors.
+    with_overlap
+        If True (requires `is_psi` to be True), differentiate overlap-applied
+        atomic orbitals ``ps.Opsi`` rather than ``ps.psi``.
     """
+    assert (not with_overlap) or is_psi
     basis = proj.basis
     iGk = basis.iG[:, basis.mine] + basis.k[:, None]  # fractional G + k
 
@@ -160,7 +188,8 @@ def projectors_grad(
             trans_cur = translations[None, :, slice_i, None, None]  # 1,k,atom,1,1,G
             p_grad_atom = (trans_cur.conj() * p_grad_cur).sum(dim=2)  # 1,k,i_proj,1,G
             # Propagate to derivative w.r.t Gk:
-            f_t_coeff = (ps.psi if is_psi else ps.beta).f_tilde_coeff
+            psi_rf = ps.Opsi if with_overlap else ps.psi
+            f_t_coeff = (psi_rf if is_psi else ps.beta).f_tilde_coeff
             proj_atom_prime = (
                 Gk_hat * (Ginterp_prime(f_t_coeff)[pqn.i_rf] * Ylm_tilde[pqn.i_lm])
                 + Ginterp(f_t_coeff)[pqn.i_rf] * Ylm_tilde_prime[:, pqn.i_lm]

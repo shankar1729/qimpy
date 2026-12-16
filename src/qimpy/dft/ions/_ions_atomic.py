@@ -39,12 +39,18 @@ def get_atomic_orbital_index(self: ions.Ions, n_spinor: int) -> torch.Tensor:
 
 
 def get_atomic_orbitals(
-    self: ions.Ions, basis: dft.electrons.Basis, full_basis: bool = False
+    self: ions.Ions,
+    basis: dft.electrons.Basis,
+    full_basis: bool = False,
+    with_overlap: bool = False,
 ) -> dft.electrons.Wavefunction:
     """Get atomic orbitals (across all species) for specified `basis`.
     If `full_basis` is True, return orbitals on the full basis rather than the
-    process-local basis slice (matching `get_projectors(..., full_basis=True)`)."""
-    psi = self._get_projectors(basis, get_psi=True, full_basis=full_basis)
+    process-local basis slice (matching `get_projectors(..., full_basis=True)`).
+    If `with_overlap` is True, return overlap-applied atomic orbitals `Opsi`."""
+    psi = self._get_projectors(
+        basis, get_psi=True, full_basis=full_basis, with_overlap=with_overlap
+    )
     n_spinor = basis.n_spinor
     if n_spinor == 2:
         # Convert projectors to orbitals with spinor components:

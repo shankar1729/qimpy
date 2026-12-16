@@ -34,6 +34,7 @@ class Pseudopotential:
     ion_width: float  #: Gaussian width to extract long-ranged part of Vloc
     beta: RadialFunction  #: Nonlocal projectors
     psi: RadialFunction  #: Atomic orbitals
+    Opsi: RadialFunction  #: Atomic orbitals with overlap operator applied
     is_relativistic: bool  #: Whether this is a relativistic pseudopotential
     j_beta: torch.Tensor | None  #: l+s of projectors (if relativistic)
     j_psi: torch.Tensor | None  #: l+s of atomic orbitals (if relativistic)
@@ -65,6 +66,8 @@ class Pseudopotential:
             read_uspp(self, filename)
         else:
             raise ValueError(f"Unknown pseudopotential format '{suffix}' in {filename}")
+        if not hasattr(self, "Opsi"):
+            self.Opsi = self.psi
         self.Gmax = 0.0  # reciprocal space versions not yet initialized
         self.pqn_beta = PseudoQuantumNumbers(self.beta.l, self.j_beta)
         self.pqn_psi = PseudoQuantumNumbers(self.psi.l, self.j_psi)
@@ -93,6 +96,8 @@ class Pseudopotential:
         # Update radial transforms if necessary:
         if Gmax > self.Gmax:
             transform_list = [self.rho_atom, self.Vloc, self.beta, self.psi]
+            if self.Opsi is not self.psi:
+                transform_list.append(self.Opsi)
             if hasattr(self, "n_core"):
                 transform_list.append(self.n_core)
             if self.Q is not None:
@@ -160,11 +165,37 @@ class Pseudopotential:
             log.info("  No augmentation functions: treated as norm-conserving.")
             self.is_ultrasoft = False
             self.q = self.Q = self.Q_pair = None
+            self.Opsi = self.psi
             return
         self.is_ultrasoft = True
         self.q = torch.tensor(q, device=rc.device)
         self.Q = RadialFunction(self.r, self.dr, np.array(Q_f), np.array(Q_l))
         self.Q_pair = torch.tensor(Q_pair, device=rc.device)
+
+        # Apply overlap operator to atomic orbitals and ensure O-normalization:
+        l_psi = rc.to_np(self.psi.l)
+        psi_f = rc.to_np(self.psi.f).copy()
+        beta_f = rc.to_np(self.beta.f)
+        Opsi_f = psi_f.copy()
+        l_beta_arr = np.array(l_beta)
+        j_beta = None if self.j_beta is None else rc.to_np(self.j_beta)
+        j_psi = None if self.j_psi is None else rc.to_np(self.j_psi)
+        for i_psi, l in enumerate(l_psi):
+            match = l_beta_arr == l
+            if (j_beta is not None) and (j_psi is not None):
+                match &= np.isclose(j_beta, j_psi[i_psi])
+            idx_b = np.where(match)[0]
+            r_to_l = r**l
+            psi_l = psi_f[i_psi] * r_to_l
+            if len(idx_b):
+                beta_psi = (beta_f[idx_b] * (r_to_l * psi_l * w)).sum(axis=-1)
+                Opsi_f[i_psi] += (q[np.ix_(idx_b, idx_b)] @ beta_psi) @ beta_f[idx_b]
+            norm = np.sqrt((psi_l * (Opsi_f[i_psi] * r_to_l) * w).sum())
+            if norm > 0.0:
+                psi_f[i_psi] /= norm
+                Opsi_f[i_psi] /= norm
+        self.psi = RadialFunction(self.r, self.dr, psi_f, self.psi.l)
+        self.Opsi = RadialFunction(self.r, self.dr, Opsi_f, self.psi.l)
         log.info(
             f"  {len(Q_f)} augmentation functions, with L_max = {max(Q_l)},"
             f" overlap integrals within {np.abs(q - q_file).max():.1e} of file."

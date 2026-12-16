@@ -299,6 +299,29 @@ def test_plus_U_ibz_vs_full_bz(
 
 
 @pytest.mark.mpi_skip
+@pytest.mark.parametrize("relativistic", [False, True])
+def test_atomic_orbitals_with_overlap(tmp_path: Path, relativistic: bool) -> None:
+    """Verify radial Opsi atomic orbitals match plane-wave overlap at high cutoff."""
+    upf_file = _write_test_upf(tmp_path, relativistic=relativistic, ultrasoft=True)
+    system = dft.System(
+        lattice=dict(system=dict(name="hexagonal", a=9.6, c=11.0)),
+        ions=dict(pseudopotentials=upf_file, coordinates=[["C", 0.0, 0.0, 0.0]]),
+        electrons=dict(
+            k_mesh=dict(size=(1, 1, 1)),
+            basis=dict(ke_cutoff=6.0),
+            lcao=dict(n_iterations=0),
+            spinorial=relativistic,
+        ),
+    )
+    basis = system.electrons.basis
+    psi = system.ions.get_atomic_orbitals(basis)
+    Opsi_rad = system.ions.get_atomic_orbitals(basis, with_overlap=True)
+    Opsi_pw = psi.overlap()
+    assert not torch.allclose(Opsi_rad.coeff, psi.coeff, atol=1e-3)
+    assert torch.allclose(Opsi_rad.coeff, Opsi_pw.coeff, atol=1e-6)
+
+
+@pytest.mark.mpi_skip
 @pytest.mark.parametrize("ultrasoft", [False, True])
 def test_plus_U_scf(tmp_path: Path, ultrasoft: bool) -> None:
     """Verify end-to-end SCF convergence with DFT+U enabled."""
@@ -307,7 +330,7 @@ def test_plus_U_scf(tmp_path: Path, ultrasoft: bool) -> None:
         upf_file,
         spinorial=False,
         spin_polarized=True,
-        plus_U={"C p": 0.2},
+        plus_U={"C 2s": 0.1, "C p": 0.2},
     )
     assert system.ions.has_ultrasoft == ultrasoft
     system.electrons.run(system)

@@ -86,8 +86,10 @@ class PlusU(TreeNode):
             self._O_psi_U.clear()
 
         if full_basis not in self._O_psi_U:
-            orbitals = ions.get_atomic_orbitals(basis, full_basis=full_basis)
-            self._O_psi_U[full_basis] = orbitals[:, :, self._orb_sel].overlap()
+            orbitals = ions.get_atomic_orbitals(
+                basis, full_basis=full_basis, with_overlap=True
+            )
+            self._O_psi_U[full_basis] = orbitals[:, :, self._orb_sel]
 
         return self._O_psi_U[full_basis]
 
