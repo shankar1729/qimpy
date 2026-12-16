@@ -99,6 +99,7 @@ class XC(TreeNode):
             checkpoint_in,
             ions=ions,
             symmetries=symmetries,
+            n_spins=(2 if (spin_polarized and n_spinor == 1) else 1),
             n_spinor=n_spinor,
         )
 

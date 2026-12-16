@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dataclasses import dataclass
 import os
 
 import torch
@@ -12,7 +13,7 @@ from qimpy.grid import FieldH
 from qimpy.profiler import StopWatch
 
 
-class SCF(Pulay[FieldH]):
+class SCF(Pulay["Variable"]):
     """Electronic self-consistent field iteration."""
 
     mix_fraction_mag: float  #: Mix-fraction for magnetization
@@ -22,6 +23,10 @@ class SCF(Pulay[FieldH]):
     n_eig_steps: int  #: Number of eigenvalue steps per cycle
     eig_threshold: float  #: Eigenvalue convergence threshold
     mix_density: bool  #: Mix density if True, else mix potential
+    scale_kinetic: (
+        float  #: Preconditioning scale for kinetic density/potential (meta-GGA)
+    )
+    scale_atomic: float  #: Preconditioning scale for atomic density/potential (DFT+U)
     system: dft.System  #: Current system being optimized
     K_kerker: torch.Tensor  #: Kernel for Kerker mixing (preconditioner)
     K_metric: torch.Tensor  #: Kernel for metric used in Pulay overlaps
@@ -44,6 +49,8 @@ class SCF(Pulay[FieldH]):
         n_eig_steps: int = 2,
         eig_threshold: float = 1e-8,
         mix_density: bool = True,
+        scale_kinetic: float = 0.0,
+        scale_atomic: float = 0.0,
     ):
         """Initialize parameters of self-consistent field iteration (SCF).
 
@@ -93,6 +100,12 @@ class SCF(Pulay[FieldH]):
         mix_density
             :yaml:`Whether to mix density or potential.`
             Mix density if True, and potential if False.
+        scale_kinetic
+            :yaml:`Preconditioning scale for kinetic density/potential vs n (meta-GGA).`
+            Non-zero values enable kinetic mixing when meta-GGA is active.
+        scale_atomic
+            :yaml:`Preconditioning scale for atomic density/potential vs n (DFT+U).`
+            Non-zero values enable atomic density-matrix mixing when DFT+U is active.
         """
         self.mix_fraction_mag = mix_fraction_mag
         self.q_kerker = q_kerker
@@ -101,6 +114,8 @@ class SCF(Pulay[FieldH]):
         self.n_eig_steps = n_eig_steps
         self.eig_threshold = float(eig_threshold)
         self.mix_density = mix_density
+        self.scale_kinetic = float(scale_kinetic)
+        self.scale_atomic = float(scale_atomic)
         super().__init__(
             group=group,
             name="SCF",
@@ -136,6 +151,8 @@ class SCF(Pulay[FieldH]):
         attrs["n_eig_steps"] = self.n_eig_steps
         attrs["eig_threshold"] = self.eig_threshold
         attrs["mix_density"] = self.mix_density
+        attrs["scale_kinetic"] = self.scale_kinetic
+        attrs["scale_atomic"] = self.scale_atomic
         return list(attrs.keys())
 
     def update(self, system: dft.System) -> None:
@@ -190,28 +207,169 @@ class SCF(Pulay[FieldH]):
         return self.system.energy
 
     @property
-    def variable(self) -> FieldH:
-        """Get density or potential, depending on `mix_density`."""
+    def _mix_tau(self) -> bool:
+        return bool(self.scale_kinetic) and self.system.electrons.xc.need_tau
+
+    @property
+    def _mix_rho_atom(self) -> bool:
+        return bool(self.scale_atomic) and bool(self.system.electrons.xc.plus_U)
+
+    @property
+    def variable(self) -> Variable:
+        """Get density or potential variables, depending on `mix_density`."""
         electrons = self.system.electrons
-        return electrons.n_tilde if self.mix_density else electrons.n_tilde.grad
+        n = electrons.n_tilde if self.mix_density else electrons.n_tilde.grad
+        tau = (
+            (electrons.tau_tilde if self.mix_density else electrons.tau_tilde.grad)
+            if self._mix_tau
+            else None
+        )
+        rho_atom: list[torch.Tensor] | None = None
+        if self._mix_rho_atom:
+            assert electrons.xc.plus_U is not None
+            rho_atom = (
+                electrons.xc.plus_U.rho_atom
+                if self.mix_density
+                else electrons.xc.plus_U.U_rho
+            )
+        return Variable(n=n, tau=tau, rho_atom=rho_atom)
 
     @variable.setter
-    def variable(self, v: FieldH) -> None:
-        """Set density or potential, depending on `mix_density`."""
+    def variable(self, v: Variable) -> None:
+        """Set density or potential variables, depending on `mix_density`."""
         electrons = self.system.electrons
         if self.mix_density:
-            electrons.n_tilde = v
+            electrons.n_tilde = v.n
+            if v.tau is not None:
+                electrons.tau_tilde = v.tau
+            if v.rho_atom is not None:
+                assert electrons.xc.plus_U is not None
+                electrons.xc.plus_U.rho_atom = v.rho_atom
             electrons.update_potential(self.system)
         else:
-            electrons.n_tilde.grad = v
+            electrons.n_tilde.grad = v.n
             if (augmentation := self.system.ions.augmentation) is not None:
-                augmentation.density_grad(v)
+                augmentation.density_grad(v.n)
+            if v.tau is not None:
+                electrons.tau_tilde.grad = v.tau
+            if v.rho_atom is not None:
+                assert electrons.xc.plus_U is not None
+                electrons.xc.plus_U.U_rho = v.rho_atom
 
-    def precondition(self, v: FieldH) -> FieldH:
-        result = v.convolve(self.K_kerker)
+    def _precondition_field(self, f: FieldH) -> FieldH:
+        result = f.convolve(self.K_kerker)
         if result.data.shape[0] > 1:  # Different fraction for magnetization
             result.data[1:] *= self.mix_fraction_mag / self.mix_fraction
         return result
 
-    def metric(self, v: FieldH) -> FieldH:
-        return v.convolve(self.K_metric)
+    def precondition(self, v: Variable) -> Variable:
+        return Variable(
+            n=self._precondition_field(v.n),
+            tau=(
+                None
+                if v.tau is None
+                else self._precondition_field(v.tau) * self.scale_kinetic
+            ),
+            rho_atom=(
+                None
+                if v.rho_atom is None
+                else [m * self.scale_atomic for m in v.rho_atom]
+            ),
+        )
+
+    def metric(self, v: Variable) -> Variable:
+        return Variable(
+            n=v.n.convolve(self.K_metric),
+            tau=(None if v.tau is None else v.tau.convolve(self.K_metric)),
+            rho_atom=(None if v.rho_atom is None else [m.clone() for m in v.rho_atom]),
+        )
+
+
+@dataclass
+class Variable:
+    """Electronic variable(s) mixed during SCF (density or potential)."""
+
+    n: FieldH  #: Electron density (or Kohn-Sham potential)
+    tau: FieldH | None = None  #: Kinetic energy density (or kinetic potential)
+    rho_atom: list[torch.Tensor] | None = None  #: Atomic density matrices (or U_rho)
+
+    def _check_compatible(self, other: Variable) -> None:
+        assert (self.tau is None) == (other.tau is None)
+        assert (self.rho_atom is None) == (other.rho_atom is None)
+        if self.rho_atom is not None:
+            assert other.rho_atom is not None
+            assert len(self.rho_atom) == len(other.rho_atom)
+
+    def __add__(self, other: Variable) -> Variable:
+        self._check_compatible(other)
+        return Variable(
+            n=self.n + other.n,
+            tau=(None if self.tau is None else self.tau + other.tau),  # type: ignore
+            rho_atom=(
+                None
+                if self.rho_atom is None
+                else [a + b for a, b in zip(self.rho_atom, other.rho_atom)]  # type: ignore
+            ),
+        )
+
+    def __iadd__(self, other: Variable) -> Variable:
+        self._check_compatible(other)
+        self.n += other.n
+        if self.tau is not None:
+            self.tau += other.tau  # type: ignore
+        if self.rho_atom is not None:
+            for a, b in zip(self.rho_atom, other.rho_atom):  # type: ignore
+                a += b
+        return self
+
+    def __sub__(self, other: Variable) -> Variable:
+        self._check_compatible(other)
+        return Variable(
+            n=self.n - other.n,
+            tau=(None if self.tau is None else self.tau - other.tau),  # type: ignore
+            rho_atom=(
+                None
+                if self.rho_atom is None
+                else [a - b for a, b in zip(self.rho_atom, other.rho_atom)]  # type: ignore
+            ),
+        )
+
+    def __isub__(self, other: Variable) -> Variable:
+        self._check_compatible(other)
+        self.n -= other.n
+        if self.tau is not None:
+            self.tau -= other.tau  # type: ignore
+        if self.rho_atom is not None:
+            for a, b in zip(self.rho_atom, other.rho_atom):  # type: ignore
+                a -= b
+        return self
+
+    def __mul__(self, other: float) -> Variable:
+        return Variable(
+            n=self.n * other,
+            tau=(None if self.tau is None else self.tau * other),
+            rho_atom=(
+                None if self.rho_atom is None else [m * other for m in self.rho_atom]
+            ),
+        )
+
+    __rmul__ = __mul__
+
+    def __imul__(self, other: float) -> Variable:
+        self.n *= other
+        if self.tau is not None:
+            self.tau *= other
+        if self.rho_atom is not None:
+            for m in self.rho_atom:
+                m *= other
+        return self
+
+    def vdot(self, other: Variable) -> torch.Tensor:
+        self._check_compatible(other)
+        result = self.n.vdot(other.n)
+        if self.tau is not None:
+            result = result + self.tau.vdot(other.tau)  # type: ignore
+        if self.rho_atom is not None:
+            for a, b in zip(self.rho_atom, other.rho_atom):  # type: ignore
+                result = result + torch.vdot(a.flatten(), b.flatten()).real
+        return result

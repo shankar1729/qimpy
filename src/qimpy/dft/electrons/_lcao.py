@@ -71,6 +71,8 @@ class LCAO(Minimize[MatrixArray]):
                 el.tau_tilde = self.tau_tf(n_tilde=el.n_tilde, grid=system.grid)
             else:
                 el.tau_tilde = FieldH(system.grid, shape_batch=(0,))
+            if el.xc.plus_U:
+                el.xc.plus_U.update_rho_atom(el.C, el.fillings)
             el.update_potential(system)
         C_OC = el.C.dot_O(el.C).wait()
         C_HC = el.C ^ el.hamiltonian(el.C)

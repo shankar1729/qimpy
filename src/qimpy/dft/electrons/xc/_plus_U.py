@@ -16,6 +16,8 @@ class PlusU(TreeNode):
 
     terms: list[UTerm]  #: Active DFT+U orbital terms
     symmetries: Symmetries | None
+    _n_spins: int
+    _w_spin: int
     _orb_sel: torch.Tensor
     _basis: Basis | None
     _beta_version: int
@@ -27,6 +29,7 @@ class PlusU(TreeNode):
         *,
         ions: Ions | None = None,
         symmetries: Symmetries | None = None,
+        n_spins: int = 1,
         n_spinor: int = 1,
         checkpoint_in: CheckpointPath = CheckpointPath(),
         **U_values: float,
@@ -50,6 +53,8 @@ class PlusU(TreeNode):
         """
         super().__init__()
         self.symmetries = symmetries
+        self._n_spins = n_spins
+        self._w_spin = 2 // (n_spins * n_spinor)
         self.terms = []
         if U_values:
             assert ions is not None
@@ -93,41 +98,85 @@ class PlusU(TreeNode):
 
         return self._O_psi_U[full_basis]
 
-    def rhoAtom_computeU(self, C: Wavefunction, fillings: Fillings) -> torch.Tensor:
-        """Compute symmetrized atomic density matrices, DFT+U energy, and potential."""
+    @staticmethod
+    def _U_rho_view(U_rho: torch.Tensor, term: UTerm) -> torch.Tensor:
+        """View into `U_rho` (n_spins x n_orb_tot x n_orb_tot) for `term`."""
+        return (
+            U_rho[:, term.orb_slice, term.orb_slice]
+            .unflatten(1, (term.n_atoms, term.dim))
+            .unflatten(3, (term.n_atoms, term.dim))
+            .diagonal(dim1=1, dim2=3)
+        )
+
+    @property
+    def rho_atom(self) -> list[torch.Tensor]:
+        """Current atomic density matrices for each active term."""
+        result: list[torch.Tensor] = []
+        for term in self.terms:
+            assert term.rho_atom is not None
+            result.append(term.rho_atom.clone())
+        return result
+
+    @rho_atom.setter
+    def rho_atom(self, values: list[torch.Tensor]) -> None:
+        assert len(values) == len(self.terms)
+        for term, rho in zip(self.terms, values):
+            term.rho_atom = rho.clone()
+
+    @property
+    def U_rho(self) -> list[torch.Tensor]:
+        """Current +U potential matrices for each active term."""
+        assert self._U_rho is not None
+        return [
+            self._U_rho_view(self._U_rho[:, 0], term).movedim(-1, 1).clone()
+            for term in self.terms
+        ]
+
+    @U_rho.setter
+    def U_rho(self, values: list[torch.Tensor]) -> None:
+        assert (self._U_rho is not None) and (len(values) == len(self.terms))
+        for term, U_rho_term in zip(self.terms, values):
+            self._U_rho_view(self._U_rho[:, 0], term).copy_(U_rho_term.movedim(1, -1))
+
+    def update_rho_atom(self, C: Wavefunction, fillings: Fillings) -> None:
+        """Update atomic density matrices from wavefunctions `C` and `fillings`."""
         basis = C.basis
         assert isinstance(basis.kpoints, Kmesh)
         O_psi_U = self._get_O_psi_U(basis, full_basis=bool(C.band_division))
         n_orb_tot = O_psi_U.coeff.shape[2]
-        n_spins = basis.n_spins
-        w_spin = 2 // (n_spins * basis.n_spinor)
-
         if not n_orb_tot:
-            self._U_rho = torch.zeros(
-                (n_spins, 1, 0, 0), dtype=torch.cdouble, device=rc.device
-            )
-            return torch.tensor(0.0, device=rc.device)
+            return
 
         C_occ = C[:, :, : fillings.n_bands]
         P_all = (C_occ ^ O_psi_U).wait()  # (n_spins, nk_mine, n_bands, n_orb_tot)
+        for term in self.terms:
+            term.update_rho(P_all, basis, fillings)
+
+    def update_potential(self) -> torch.Tensor:
+        """Compute DFT+U energy and potential `_U_rho` from current `rho_atom`."""
+        n_orb_tot = len(self._orb_sel)
+        if not n_orb_tot:
+            self._U_rho = torch.zeros(
+                (self._n_spins, 1, 0, 0), dtype=torch.cdouble, device=rc.device
+            )
+            return torch.tensor(0.0, device=rc.device)
 
         Utot = torch.tensor(0.0, device=rc.device)
         U_rho = torch.zeros(
-            (n_spins, n_orb_tot, n_orb_tot), dtype=torch.cdouble, device=rc.device
+            (self._n_spins, n_orb_tot, n_orb_tot), dtype=torch.cdouble, device=rc.device
         )
         for term in self.terms:
-            E_term, U_rho_term = term.compute_U(P_all, basis, fillings)
-            Utot = Utot + w_spin * E_term
-            (
-                U_rho[:, term.orb_slice, term.orb_slice]
-                .unflatten(1, (term.n_atoms, term.dim))
-                .unflatten(3, (term.n_atoms, term.dim))
-                .diagonal(dim1=1, dim2=3)
-                .copy_(U_rho_term.movedim(1, -1))
-            )
+            E_term, U_rho_term = term.compute_U()
+            Utot = Utot + self._w_spin * E_term
+            self._U_rho_view(U_rho, term).copy_(U_rho_term.movedim(1, -1))
 
         self._U_rho = U_rho.unsqueeze(1)  # broadcast along k-points in rhoAtom_grad
         return Utot
+
+    def rhoAtom_computeU(self, C: Wavefunction, fillings: Fillings) -> torch.Tensor:
+        """Compute symmetrized atomic density matrices, DFT+U energy, and potential."""
+        self.update_rho_atom(C, fillings)
+        return self.update_potential()
 
     def rhoAtom_grad(self, C: Wavefunction) -> Wavefunction:
         """Apply DFT+U Hamiltonian contribution to wavefunction `C`."""
@@ -236,13 +285,13 @@ class UTerm:
         self.orb_sel = sel[orb_index[sel, 0].argsort(stable=True)]
         self.orb_slice = slice(i_orb_start, i_orb_start + len(self.orb_sel))
 
-    def compute_U(
+    def update_rho(
         self,
         P_all: torch.Tensor,
         basis: Basis,
         fillings: Fillings,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Update `rho_atom` and return `(E_term_unweighted, U_rho_term)`."""
+    ) -> None:
+        """Update atomic density matrix `rho_atom` from orbital projections."""
         kpoints = basis.kpoints
         assert isinstance(kpoints, Kmesh)
         # P has <C | O | phi>: rho_{m, M} = sum_kb w_k f_{skb} <phi_m | O | C><C | O | phi_M>
@@ -263,6 +312,10 @@ class UTerm:
             )
         self.rho_atom = rho
 
+    def compute_U(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute `(E_term_unweighted, U_rho_term)` from current `rho_atom`."""
+        rho = self.rho_atom
+        assert rho is not None
         Uprefac = 0.5 * self.UminusJ
         E_term = Uprefac * torch.einsum("samm->", rho - rho @ rho).real
         eye_dim = torch.eye(self.dim, dtype=torch.cdouble, device=rc.device)

@@ -368,6 +368,8 @@ class Electrons(TreeNode):
             self.tau_tilde.symmetrize(spin_vector=need_Mvec)
         else:
             self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
+        if self.xc.plus_U:
+            self.xc.plus_U.update_rho_atom(self.C, self.fillings)
 
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
         """Update density-dependent energy terms and electron potential.
@@ -390,9 +392,7 @@ class Electrons(TreeNode):
 
         # +U contributions:
         if self.xc.plus_U:
-            system.energy["U"] = self.xc.plus_U.rhoAtom_computeU(
-                system.electrons.C, system.electrons.fillings
-            )
+            system.energy["U"] = self.xc.plus_U.update_potential()
 
         # Fluid contributions
         if system.fluid.enabled:
@@ -406,6 +406,8 @@ class Electrons(TreeNode):
         if requires_grad:
             self.n_tilde.grad += n_xc_tilde.grad
             self.n_tilde.grad.symmetrize(spin_vector=self.need_Mvec)
+            if self.xc.need_tau:
+                self.tau_tilde.grad.symmetrize(spin_vector=self.need_Mvec)
             if (augmentation := system.ions.augmentation) is not None:
                 augmentation.density_grad(self.n_tilde.grad)
 
