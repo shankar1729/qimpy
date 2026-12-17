@@ -44,3 +44,6 @@ Homepage = "https://qimpy.org"
 minversion = "6.0"
 addopts = "-v"
 testpaths = ["src"]
+filterwarnings = [
+    "ignore:Sparse CSR tensor support is in beta state:UserWarning",
+]
