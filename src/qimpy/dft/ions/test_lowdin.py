@@ -12,23 +12,24 @@ from qimpy.symmetries import Symmetries
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize(
-    "spinorial, spin_polarized, relativistic",
+    "variant",
     [
-        (False, False, False),
-        (False, True, False),
-        (True, False, False),
-        (True, True, False),
-        (True, False, True),
-        (True, True, True),
+        "complex",
+        "polarized",
+        "spinorial",
+        "spinorial-polarized",
+        "spinorial-rel",
+        "spinorial-polarized-rel",
     ],
 )
 def test_lowdin_symmetries(
-    make_dft_system: Callable[..., dft.System],
-    spinorial: bool,
-    spin_polarized: bool,
-    relativistic: bool,
+    make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
     """Verify Lowdin.analyze symmetrizes Q and M cleanly in a real plane-wave basis."""
+    tags = variant.split("-")
+    spinorial = "spinorial" in tags
+    spin_polarized = "polarized" in tags
+    relativistic = "rel" in tags
     system = make_dft_system(
         "D3h_ring",
         a=6.0,

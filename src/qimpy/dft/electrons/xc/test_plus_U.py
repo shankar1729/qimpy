@@ -10,29 +10,30 @@ from qimpy.mpi import globalreduce
 
 
 @pytest.mark.parametrize(
-    "real_wfn, spinorial, spin_polarized, relativistic, ultrasoft",
+    "variant",
     [
-        (True, False, False, False, False),
-        (False, False, False, False, False),
-        (False, False, True, False, False),
-        (False, True, False, False, False),
-        (False, True, True, False, False),
-        (False, True, False, True, False),
-        (False, True, True, True, False),
-        (False, False, False, False, True),
-        (False, True, False, True, True),
-        (False, True, True, True, True),
+        "real",
+        "complex",
+        "polarized",
+        "spinorial",
+        "spinorial-polarized",
+        "spinorial-rel",
+        "spinorial-polarized-rel",
+        "uspp",
+        "spinorial-rel-uspp",
+        "spinorial-polarized-rel-uspp",
     ],
 )
 def test_plus_U_variational_grad(
-    make_dft_system: Callable[..., dft.System],
-    real_wfn: bool,
-    spinorial: bool,
-    spin_polarized: bool,
-    relativistic: bool,
-    ultrasoft: bool,
+    make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
     """Verify DFT+U energy matches 4th-order finite difference against rhoAtom_grad."""
+    tags = variant.split("-")
+    real_wfn = "real" in tags
+    spinorial = "spinorial" in tags
+    spin_polarized = "polarized" in tags
+    relativistic = "rel" in tags
+    ultrasoft = "uspp" in tags
     system = make_dft_system(
         "D3h_ring",
         a=9.6,
@@ -155,20 +156,16 @@ def test_plus_U_variational_grad(
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize(
-    "spinorial, spin_polarized, relativistic",
-    [
-        (False, False, False),
-        (True, False, True),
-        (True, True, True),
-    ],
+    "variant", ["complex", "spinorial-rel", "spinorial-polarized-rel"]
 )
 def test_plus_U_ibz_vs_full_bz(
-    make_dft_system: Callable[..., dft.System],
-    spinorial: bool,
-    spin_polarized: bool,
-    relativistic: bool,
+    make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
     """Verify IBZ +U (with spatial and k-inversion symmetries) matches full BZ."""
+    tags = variant.split("-")
+    spinorial = "spinorial" in tags
+    spin_polarized = "polarized" in tags
+    relativistic = "rel" in tags
     # D3h ring lacks spatial inversion so Kmesh uses T-reversal for SpinNone/SpinOrbit:
     common = dict(
         a=9.6,
@@ -216,11 +213,12 @@ def test_plus_U_ibz_vs_full_bz(
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("relativistic", [False, True])
+@pytest.mark.parametrize("variant", ["uspp", "rel-uspp"])
 def test_atomic_orbitals_with_overlap(
-    make_dft_system: Callable[..., dft.System], relativistic: bool
+    make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
     """Verify radial Opsi atomic orbitals match plane-wave overlap in large cell."""
+    relativistic = "rel" in variant.split("-")
     system = make_dft_system(
         "Oh_atom",
         a=16.0,
@@ -240,23 +238,24 @@ def test_atomic_orbitals_with_overlap(
 
 
 @pytest.mark.parametrize(
-    "real_wfn, spinorial, spin_polarized, relativistic, ultrasoft",
+    "variant",
     [
-        (True, False, False, False, False),
-        (False, False, True, False, True),
-        (False, True, False, False, True),
-        (False, True, True, True, True),
+        "real",
+        "polarized-uspp",
+        "spinorial-uspp",
+        "spinorial-polarized-rel-uspp",
     ],
 )
 def test_plus_U_forces_stress(
-    make_dft_system: Callable[..., dft.System],
-    real_wfn: bool,
-    spinorial: bool,
-    spin_polarized: bool,
-    relativistic: bool,
-    ultrasoft: bool,
+    make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
     """Verify DFT+U forces and stresses match central finite differences."""
+    tags = variant.split("-")
+    real_wfn = "real" in tags
+    spinorial = "spinorial" in tags
+    spin_polarized = "polarized" in tags
+    relativistic = "rel" in tags
+    ultrasoft = "uspp" in tags
     system = make_dft_system(
         "C1_triclinic",
         relativistic=relativistic,
