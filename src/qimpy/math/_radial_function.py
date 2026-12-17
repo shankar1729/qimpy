@@ -121,7 +121,7 @@ class RadialFunction:
         for i_rf, rf in enumerate(radial_functions):
             rf.G = G
             rf.f_tilde = f_tilde_split[i_rf]
-            rf.f_tilde_coeff = f_tilde_coeff_split[i_rf]
+            rf.f_tilde_coeff = f_tilde_coeff_split[i_rf].contiguous()
         if name:
             log.info(
                 f"Transformed {f.shape[0]} radial functions for {name}"

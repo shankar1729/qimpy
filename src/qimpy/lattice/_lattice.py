@@ -170,7 +170,7 @@ class Lattice(TreeNode):
         # Apply scale:
         scale_vector = cast_tensor(scale).flatten()
         assert len(scale_vector) in (1, 3)
-        self.Rbasis = scale_vector[None, :] * self.Rbasis
+        self.Rbasis = (scale_vector[None, :] * self.Rbasis).contiguous()
 
         self.movable = movable
         self.compute_stress = compute_stress or self.movable

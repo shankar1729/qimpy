@@ -97,6 +97,7 @@ class Interpolator:
                 ],
                 device=x.device,
             )
+        BLIP_TO_POLY = Interpolator._BLIP_TO_POLY.to(x.device)
 
         # Compute blip polynomials (or derivative to order deriv) for each t:
         powers = torch.arange(6, device=x.device, dtype=torch.int)[None, :]
@@ -106,14 +107,12 @@ class Interpolator:
             prefac = powers[:, deriv:] * ((1.0 / dx) ** deriv)
             for order in range(1, deriv):
                 prefac *= powers[:, deriv - order : -order]
-            f = ((t ** powers[:, :-deriv]) * prefac) @ Interpolator._BLIP_TO_POLY[
-                deriv:
-            ]
+            f = ((t ** powers[:, :-deriv]) * prefac) @ BLIP_TO_POLY[deriv:]
         else:
-            f = (t**powers) @ Interpolator._BLIP_TO_POLY
+            f = (t**powers) @ BLIP_TO_POLY
         # Construct the sparse marix interpolator:
         n_x = t.shape[0]
-        indices = torch.empty((2, n_x, 6))
+        indices = torch.empty((2, n_x, 6), dtype=torch.long, device=x.device)
         indices[0] = torch.arange(n_x, device=x.device)[:, None]
         indices[1] = i + powers  # fetch 6 adjacent coefficients for each
         mat = torch.sparse_coo_tensor(indices.flatten(1), f.flatten(), device=x.device)
@@ -128,7 +127,7 @@ class Interpolator:
         if len(coeff.shape) == 1:
             return (self._mat @ coeff[:n_coeff_needed]).view(self._shape)
         else:
-            result = (self._mat @ coeff[:n_coeff_needed].flatten(1)).T
+            result = (self._mat @ coeff[:n_coeff_needed].flatten(1).contiguous()).T
             return result.view(coeff.shape[1:] + self._shape)
 
     def grad(self, values: torch.Tensor) -> torch.Tensor:
@@ -136,5 +135,5 @@ class Interpolator:
         n_x, n_coeff_needed = self._mat.shape
         batch_shape = values.shape[: values.dim() - len(self._shape)]
         n_batch = int(np.prod(batch_shape))
-        result = self._mat_T @ values.reshape(n_batch, n_x).T
+        result = self._mat_T @ values.reshape(n_batch, n_x).T.contiguous()
         return result.view((n_coeff_needed,) + batch_shape)

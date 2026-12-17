@@ -34,6 +34,25 @@ def test_interpolator():
     assert (y_fine - Interpolator(x_fine, dx, 0)(y_coeff)).norm() < dx**4
     assert (y_prime_fine - Interpolator(x_fine, dx, 1)(y_coeff)).norm() < dx**3
 
+    # Verify batched / strided coefficient slices and adjoint gradient:
+    n_c = len(y_coeff)
+    rng = torch.Generator(device=rc.device).manual_seed(0)
+    full_coeff = torch.randn((n_c, 7), generator=rng, device=rc.device)
+    for cols in (slice(2, 3), slice(1, 5)):
+        strided = full_coeff[:, cols]
+        assert not strided.is_contiguous()
+        interp = Interpolator(x_fine, dx, 0, need_grad=True)
+        val_strided = interp(strided)
+        val_contig = interp(strided.contiguous())
+        assert torch.allclose(val_strided, val_contig, atol=1e-14)
+        w = torch.randn_like(val_strided)
+        grad_w = interp.grad(w)
+        assert torch.allclose(
+            (val_strided * w).sum(),
+            (strided[: grad_w.shape[0]] * grad_w).sum(),
+            atol=1e-12,
+        )
+
 
 def main():
     """Run test and additionally plot for visual inspection."""

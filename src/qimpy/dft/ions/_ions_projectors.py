@@ -205,5 +205,6 @@ def projectors_grad(
             # Prepare for next species:
             i_proj_start = i_proj_stop
 
+        lattice_grad = lattice_grad.contiguous()
         dist.all_reduce(lattice_grad, group=basis.kpoints.group)
         self.lattice.grad += lattice_grad
