@@ -533,6 +533,10 @@ class Electrons(TreeNode):
                 )
             system.ions.beta.grad = C.non_spinor @ beta_C_grad.transpose(-2, -1).conj()
 
+        # DFT+U:
+        if self.xc.plus_U:
+            self.xc.plus_U.accumulate_geometry_grad(C, wf)
+
         # Contributions from density augmentation:
         if augmentation is not None:
             augmentation.geometry_grad(self.n_tilde.grad)

@@ -189,6 +189,69 @@ class PlusU(TreeNode):
         result.band_division = C.band_division
         return result
 
+    def accumulate_geometry_grad(self, C_occ: Wavefunction, wf: torch.Tensor) -> None:
+        """Accumulate DFT+U forces and stresses to `ions.positions.grad` and
+        `lattice.grad`."""
+        assert self._U_rho is not None
+        if not self._U_rho.shape[-1]:
+            return
+        basis = C_occ.basis
+        ions = basis.ions
+        if not (ions.positions.requires_grad or ions.lattice.requires_grad):
+            return
+
+        assert not C_occ.band_division
+        O_psi_U = self._get_O_psi_U(basis, full_basis=False)
+        P_C = (O_psi_U ^ C_occ).wait()
+        P_C_grad = (self._U_rho @ P_C) * wf[:, :, None]
+        O_psi_U_grad = C_occ @ P_C_grad.transpose(-2, -1).conj()
+
+        n_spins, nk_mine, _, n_spinor, n_basis_mine = O_psi_U_grad.coeff.shape
+        orb_grad = torch.zeros(
+            (
+                n_spins,
+                nk_mine,
+                ions.n_atomic_orbitals(n_spinor),
+                n_spinor,
+                n_basis_mine,
+            ),
+            dtype=torch.cdouble,
+            device=rc.device,
+        )
+        orb_grad.index_add_(2, self._orb_sel, O_psi_U_grad.coeff)
+
+        if n_spinor == 2:
+            proj_grad = torch.empty(
+                (1, nk_mine, ions.n_orbital_projectors, 1, n_basis_mine),
+                dtype=torch.cdouble,
+                device=rc.device,
+            )
+            i_proj_start = 0
+            i_psi_start = 0
+            for n_ions_i, ps in zip(ions.n_ions_type, ions.pseudopotentials):
+                n_proj_each = ps.n_orbital_projectors
+                n_psi_each = ps.n_atomic_orbitals(n_spinor)
+                i_proj_stop = i_proj_start + n_ions_i * n_proj_each
+                i_psi_stop = i_psi_start + n_ions_i * n_psi_each
+                orb_cur = orb_grad[0, :, i_psi_start:i_psi_stop]
+                if ps.is_relativistic:
+                    orb_cur = orb_cur.unflatten(1, (n_ions_i, n_psi_each))
+                    Ylm_to_spin_angle = ps.pqn_psi.get_spin_angle_transform()
+                    proj_cur = torch.einsum(
+                        "kibsg, psb -> kipg", orb_cur, Ylm_to_spin_angle.conj()
+                    ).flatten(1, 2)
+                else:
+                    proj_cur = orb_cur[:, 0::2, 0] + orb_cur[:, 1::2, 1]
+                proj_grad[0, :, i_proj_start:i_proj_stop, 0] = proj_cur
+                i_proj_start = i_proj_stop
+                i_psi_start = i_psi_stop
+        else:
+            proj_grad = orb_grad.sum(dim=0, keepdim=True)
+
+        O_psi = ions._get_projectors(basis, get_psi=True, with_overlap=True)
+        O_psi.grad = Wavefunction(basis, coeff=proj_grad)
+        ions._projectors_grad(O_psi, is_psi=True, with_overlap=True)
+
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
     ) -> list[str]:

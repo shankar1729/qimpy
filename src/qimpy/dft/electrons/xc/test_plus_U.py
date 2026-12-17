@@ -382,3 +382,133 @@ def test_plus_U_mpi(tmp_path: Path, ultrasoft: bool) -> None:
     for term in plus_U.terms:
         assert term.rho_atom is not None
         assert torch.allclose(term.rho_atom, term.rho_atom.adjoint(), atol=1e-13)
+
+    # Check MPI-parallel DFT+U forces against 4th-order FD at fixed wavefunctions:
+    C_occ = C0[:, :, : el.fillings.n_bands]
+    wf = el.fillings.f * el.basis.w_sk
+    ions = sys_mpi.ions
+    ions.positions.requires_grad_(True)
+    ions.positions.grad = torch.zeros_like(ions.positions)
+    plus_U.rhoAtom_computeU(C0, el.fillings)
+    plus_U.accumulate_geometry_grad(C_occ, wf)
+    assert ions.positions.grad is not None
+    pos_grad_0 = ions.positions.grad.clone()
+    dist.broadcast(pos_grad_0, src=0)
+    assert torch.allclose(ions.positions.grad, pos_grad_0, atol=1e-12)
+
+    torch.manual_seed(7)
+    dx = torch.randn_like(ions.positions)
+    dE_f_analytic = float((ions.positions.grad.detach() * dx).sum())
+    dE_f_fd = 0.0
+    pos0 = ions.positions.clone()
+    for step, weight in ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12)):
+        ions.positions.data.copy_(pos0 + (step * h) * dx)
+        plus_U._beta_version = -1  # invalidate cached O_psi_U for updated positions
+        E_t = plus_U.rhoAtom_computeU(C0, el.fillings)
+        dE_f_fd += weight * float(E_t) / h
+    ions.positions.data.copy_(pos0)
+    ions.positions.requires_grad_(False)
+    ions.positions.grad = None
+    assert np.isclose(dE_f_analytic, dE_f_fd, rtol=1e-7, atol=1e-9)
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize(
+    "real_wfn, spinorial, spin_polarized, relativistic, ultrasoft",
+    [
+        (True, False, False, False, False),
+        (False, False, True, False, True),
+        (False, True, False, False, True),
+        (False, True, True, True, True),
+    ],
+)
+def test_plus_U_forces_stress(
+    tmp_path: Path,
+    real_wfn: bool,
+    spinorial: bool,
+    spin_polarized: bool,
+    relativistic: bool,
+    ultrasoft: bool,
+) -> None:
+    """Verify DFT+U forces and stresses match central finite differences."""
+    upf_file = _write_test_upf(tmp_path, relativistic=relativistic, ultrasoft=ultrasoft)
+    positions = [[0.15, 0.05, 0.02], [-0.08, 0.22, -0.04], [-0.21, -0.17, 0.09]]
+    m_init = (
+        [0.0, 0.0, 1.0]
+        if (spinorial and spin_polarized)
+        else (1.0 if spin_polarized else None)
+    )
+    coords = [["C", *p, {} if m_init is None else {"M": m_init}] for p in positions]
+    n_bands = 30 if spinorial else 15
+    fillings_cfg: dict = dict(n_bands=n_bands, smearing="Gauss", sigma=0.02)
+    if spin_polarized:
+        fillings_cfg["M"] = [0.0, 0.0, 1.0] if spinorial else 1.0
+    system = dft.System(
+        lattice=dict(
+            system=dict(
+                name="triclinic",
+                a=7.5,
+                b=8.0,
+                c=8.5,
+                alpha=1.45,
+                beta=1.60,
+                gamma=1.70,
+            ),
+            compute_stress=True,
+        ),
+        ions=dict(pseudopotentials=upf_file, coordinates=coords),
+        electrons=dict(
+            k_mesh=dict(size=(1, 1, 1) if real_wfn else (2, 2, 2)),
+            basis=dict(ke_cutoff=3.0, real_wavefunctions=real_wfn),
+            spinorial=spinorial,
+            spin_polarized=spin_polarized,
+            fillings=fillings_cfg,
+            xc=dict(plus_U={"C 2s": 0.25, "C p": 0.40}),
+            scf=dict(energy_threshold=1e-10, residual_threshold=1e-9),
+        ),
+    )
+    system.run()
+    ions = system.ions
+    lattice = system.lattice
+    forces0 = ions.forces.clone()
+    assert lattice.grad is not None
+    stress0 = lattice.grad.clone()
+
+    torch.manual_seed(0)
+    dr = (
+        system.symmetries.symmetrize_forces(
+            torch.randn_like(ions.positions) @ lattice.Rbasis
+        )
+        @ lattice.invRbasis
+    )
+    dx = dr @ lattice.invRbasis.T
+
+    def step_pos(scale: float) -> float:
+        ions.positions += scale * dx
+        system.energy.clear()
+        ions.update(system)
+        system.electrons.C = system.electrons.C.orthonormalize()
+        system.electrons.update(system)
+        return float(system.energy)
+
+    dE_force_a = -float((forces0 * dr).sum())
+    delta = 5.0e-4
+    dE_force_n = (step_pos(delta) - step_pos(-2 * delta)) / (2 * delta)
+    step_pos(delta)  # restore positions
+    assert abs(dE_force_a / dE_force_n - 1.0) < 1e-3
+
+    strain = system.symmetries.symmetrize_matrix(torch.rand_like(stress0))
+    dRbasis = strain @ lattice.Rbasis
+
+    def step_lat(scale: float) -> float:
+        lattice.update(lattice.Rbasis + scale * dRbasis, report_change=False)
+        system.coulomb.update_lattice_dependent()
+        system.energy.clear()
+        ions.update(system)
+        system.electrons.C = system.electrons.C.orthonormalize()
+        system.electrons.update(system)
+        return float(system.energy)
+
+    dE_stress_a = float((stress0.detach() * strain).sum())
+    dE_stress_n = (step_lat(delta) - step_lat(-2 * delta)) / (2 * delta)
+    assert abs(dE_stress_a / dE_stress_n - 1.0) < 1e-3
