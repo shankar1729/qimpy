@@ -134,3 +134,24 @@ def test_scf_atomic_mixing(tmp_path: Path, mix_density: bool) -> None:
         assert (var.rho_atom is not None) == bool(scale_atomic)
         energies.append(float(system.energy))
     assert np.isclose(energies[0], energies[1], rtol=1e-7, atol=1e-7)
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize("mix_density", [True, False])
+def test_scf_unconverged_consistent(tmp_path: Path, mix_density: bool) -> None:
+    """Verify unconverged SCF does not overwrite variable/energy after final cycle."""
+    upf_file = _write_test_upf(tmp_path, relativistic=False, ultrasoft=True)
+    system = _make_scf_system(upf_file, mix_density=mix_density)
+    system.electrons.scf.n_iterations = 2
+    system.electrons.scf.energy_threshold = 1e-16
+    system.electrons.scf.residual_threshold = 1e-16
+    system.electrons.run(system)
+
+    E_after_scf = float(system.energy)
+    n_tilde_grad_before = system.electrons.n_tilde.grad.data.clone()
+    # Recomputing potential and energy from final state should match:
+    system.electrons.update_potential(system)
+    assert np.isclose(float(system.energy), E_after_scf, rtol=0.0, atol=1e-14)
+    assert torch.allclose(system.electrons.n_tilde.grad.data, n_tilde_grad_before)
+    system.electrons.update(system)
+    assert np.isclose(float(system.energy), E_after_scf, rtol=0.0, atol=1e-9)

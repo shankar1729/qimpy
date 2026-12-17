@@ -183,6 +183,11 @@ class Pulay(Generic[Variable], ABC, TreeNode):
             if not np.isfinite(E):
                 log.info(f"{self.name}: Stopping due to non-finite energy.")
                 break
+            if i_iter == self.n_iterations - 1:
+                log.info(
+                    f"{self.name}: Not converged in {self.n_iterations} iterations."
+                )
+                break
 
             # Pulay mixing / DIIS step:
             watch = StopWatch("Pulay.optimize")
