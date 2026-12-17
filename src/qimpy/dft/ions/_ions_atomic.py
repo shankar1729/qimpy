@@ -96,6 +96,53 @@ def get_atomic_orbitals(
             return dft.electrons.Wavefunction(basis, coeff=coeff_spin)
 
 
+def get_atomic_orbitals_grad(
+    self: ions.Ions,
+    orb_grad: dft.electrons.Wavefunction,
+    with_overlap: bool = False,
+) -> None:
+    """Propagate gradient `orb_grad` w.r.t. atomic orbitals (from `get_atomic_orbitals`)
+    to ionic forces (`positions.grad`) and lattice stress (`lattice.grad`).
+    If `with_overlap` is True, `orb_grad` is w.r.t. overlap-applied orbitals `Opsi`."""
+    if not (self.positions.requires_grad or self.lattice.requires_grad):
+        return
+    assert not orb_grad.band_division
+    basis = orb_grad.basis
+    n_spinor = basis.n_spinor
+    _, nk_mine, _, _, n_basis_mine = orb_grad.coeff.shape
+    if n_spinor == 2:
+        proj_grad = torch.empty(
+            (1, nk_mine, self.n_orbital_projectors, 1, n_basis_mine),
+            dtype=torch.cdouble,
+            device=rc.device,
+        )
+        i_proj_start = 0
+        i_psi_start = 0
+        for n_ions_i, ps in zip(self.n_ions_type, self.pseudopotentials):
+            n_proj_each = ps.n_orbital_projectors
+            n_psi_each = ps.n_atomic_orbitals(n_spinor)
+            i_proj_stop = i_proj_start + n_ions_i * n_proj_each
+            i_psi_stop = i_psi_start + n_ions_i * n_psi_each
+            orb_cur = orb_grad.coeff[0, :, i_psi_start:i_psi_stop]
+            if ps.is_relativistic:
+                orb_cur = orb_cur.unflatten(1, (n_ions_i, n_psi_each))
+                Ylm_to_spin_angle = ps.pqn_psi.get_spin_angle_transform()
+                proj_cur = torch.einsum(
+                    "kibsg, psb -> kipg", orb_cur, Ylm_to_spin_angle.conj()
+                ).flatten(1, 2)
+            else:
+                proj_cur = orb_cur[:, 0::2, 0] + orb_cur[:, 1::2, 1]
+            proj_grad[0, :, i_proj_start:i_proj_stop, 0] = proj_cur
+            i_proj_start = i_proj_stop
+            i_psi_start = i_psi_stop
+    else:
+        proj_grad = orb_grad.coeff.sum(dim=0, keepdim=True)
+
+    psi = self._get_projectors(basis, get_psi=True, with_overlap=with_overlap)
+    psi.grad = dft.electrons.Wavefunction(basis, coeff=proj_grad)
+    self._projectors_grad(psi, is_psi=True, with_overlap=with_overlap)
+
+
 def get_atomic_density(
     self: ions.Ions, grid: Grid, n_electrons: float, M_tot: torch.Tensor
 ) -> FieldH:

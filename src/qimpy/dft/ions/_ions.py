@@ -47,6 +47,7 @@ class Ions(TreeNode):
     _projectors_grad = _ions_projectors.projectors_grad
     get_atomic_orbital_index = _ions_atomic.get_atomic_orbital_index
     get_atomic_orbitals = _ions_atomic.get_atomic_orbitals
+    get_atomic_orbitals_grad = _ions_atomic.get_atomic_orbitals_grad
     get_atomic_density = _ions_atomic.get_atomic_density
     update = _ions_update.update
     accumulate_geometry_grad = _ions_update.accumulate_geometry_grad
