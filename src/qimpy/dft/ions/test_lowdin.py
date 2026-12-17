@@ -1,7 +1,6 @@
 from __future__ import annotations
-from pathlib import Path
+from collections.abc import Callable
 
-import numpy as np
 import pytest
 import torch
 
@@ -9,65 +8,6 @@ from qimpy import rc, dft
 from qimpy.dft.ions import Lowdin, PseudoQuantumNumbers
 from qimpy.lattice import Lattice
 from qimpy.symmetries import LabeledPositions, Symmetries
-
-
-def _write_test_upf(path: Path, relativistic: bool) -> str:
-    """Create a minimal norm-conserving UPF file with s and p atomic orbitals."""
-    n_grid = 101
-    r = np.linspace(1e-3, 6.0, n_grid)
-    dr = np.full(n_grid, r[1] - r[0])
-    r_str = " ".join(f"{val:.8e}" for val in r)
-    dr_str = " ".join(f"{val:.8e}" for val in dr)
-    Z = 4.0
-    erf_r = torch.erf(torch.from_numpy(r)).numpy()
-    Vloc = -2.0 * Z * erf_r / r
-    Vloc_str = " ".join(f"{val:.8e}" for val in Vloc)
-    rho_atom = 4.0 * np.pi * (r**2) * (Z / np.pi**1.5) * np.exp(-(r**2))
-    rho_str = " ".join(f"{val:.8e}" for val in rho_atom)
-
-    wfc_specs = (
-        [(0, "2S", 2.0, 0.5), (1, "2P", 1.0, 0.5), (1, "2P", 1.0, 1.5)]
-        if relativistic
-        else [(0, "2S", 2.0, None), (1, "2P", 2.0, None)]
-    )
-    wfc_xml = []
-    rel_xml = ['<PP_RELBETA.1 index="1" lll="0" jjj="0.5"/>'] if relativistic else []
-    for i, (l, label, occ, j) in enumerate(wfc_specs, start=1):
-        chi = (r ** (l + 1)) * np.exp(-0.5 * (r**2))
-        chi_str = " ".join(f"{val:.8e}" for val in chi)
-        wfc_xml.append(
-            f'<PP_CHI.{i} type="real" size="{n_grid}" l="{l}" occupation="{occ}" '
-            f'pseudo_energy="-0.5" label="{label}">\n{chi_str}\n</PP_CHI.{i}>'
-        )
-        if relativistic:
-            rel_xml.append(
-                f'<PP_RELWFC.{i} index="{i}" els="{label}" lchi="{l}" jchi="{j}"/>'
-            )
-
-    zero_str = " ".join("0.0" for _ in r)
-    rel_mode = "full" if relativistic else "scalar"
-    spin_orb_section = (
-        f"<PP_SPIN_ORB>\n{''.join(rel_xml)}\n</PP_SPIN_ORB>" if relativistic else ""
-    )
-    xml = (
-        f'<UPF version="2.0.1">\n'
-        f'  <PP_HEADER element="C" functional="PBE" relativistic="{rel_mode}" '
-        f'is_ultrasoft="F" is_paw="F" z_valence="{Z}" l_max="1" mesh_size="{n_grid}" '
-        f'number_of_wfc="{len(wfc_specs)}" number_of_proj="1"/>\n'
-        f"  <PP_MESH><PP_R>{r_str}</PP_R><PP_RAB>{dr_str}</PP_RAB></PP_MESH>\n"
-        f"  <PP_LOCAL>{Vloc_str}</PP_LOCAL>\n"
-        f"  <PP_NONLOCAL>\n"
-        f'    <PP_BETA.1 type="real" size="{n_grid}" angular_momentum="0">{zero_str}</PP_BETA.1>\n'
-        f"    <PP_DIJ>0.0</PP_DIJ>\n"
-        f"  </PP_NONLOCAL>\n"
-        f'  <PP_PSWFC>\n{"".join(wfc_xml)}\n  </PP_PSWFC>\n'
-        f"  <PP_RHOATOM>{rho_str}</PP_RHOATOM>\n"
-        f"  {spin_orb_section}\n"
-        f"</UPF>\n"
-    )
-    upf_path = path / f"C_{'rel' if relativistic else 'nrel'}.upf"
-    upf_path.write_text(xml)
-    return str(upf_path)
 
 
 @pytest.mark.mpi_skip
@@ -83,10 +23,13 @@ def _write_test_upf(path: Path, relativistic: bool) -> str:
     ],
 )
 def test_lowdin_symmetries(
-    tmp_path: Path, spinorial: bool, spin_polarized: bool, relativistic: bool
+    get_test_pseudo: Callable[..., str],
+    spinorial: bool,
+    spin_polarized: bool,
+    relativistic: bool,
 ) -> None:
     """Verify Lowdin.analyze symmetrizes Q and M cleanly in a real plane-wave basis."""
-    upf_file = _write_test_upf(tmp_path, relativistic=relativistic)
+    upf_file = get_test_pseudo("Si", relativistic=relativistic)
     # 3 symmetry-equivalent atoms on a hexagonal ring (D6h without M, C6h/C3 with z-axis M):
     positions = [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.2, -0.2, 0.0]]
     m_init = (
@@ -94,11 +37,13 @@ def test_lowdin_symmetries(
         if (spinorial and spin_polarized)
         else (1.0 if spin_polarized else None)
     )
-    coords = [["C", *pos, {} if m_init is None else {"M": m_init}] for pos in positions]
+    coords = [
+        ["Si", *pos, {} if m_init is None else {"M": m_init}] for pos in positions
+    ]
     n_bands = 16 if spinorial else 10
     electrons_cfg: dict = dict(
         k_mesh=dict(size=(2, 2, 2)),
-        basis=dict(ke_cutoff=3.0),
+        basis=dict(ke_cutoff=4.0),
         spinorial=spinorial,
         spin_polarized=spin_polarized,
         fillings=dict(

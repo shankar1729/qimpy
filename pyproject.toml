@@ -40,6 +40,9 @@ Homepage = "https://qimpy.org"
 
 [tool.setuptools_scm]
 
+[tool.setuptools.package-data]
+"qimpy.dft.ions.test_pseudos" = ["*.xz"]
+
 [tool.pytest.ini_options]
 minversion = "6.0"
 addopts = "-v"

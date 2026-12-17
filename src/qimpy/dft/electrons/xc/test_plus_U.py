@@ -1,5 +1,5 @@
 from __future__ import annotations
-from pathlib import Path
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -7,98 +7,6 @@ import torch
 
 from qimpy import dft, rc
 from qimpy.mpi import globalreduce
-
-
-def _write_test_upf(path: Path, relativistic: bool, ultrasoft: bool = False) -> str:
-    """Create a tiny synthetic UPF with two s and one p atomic orbitals."""
-    n_grid = 121
-    r = np.linspace(1e-3, 8.0, n_grid)
-    dr = np.full(n_grid, r[1] - r[0])
-    r_str = " ".join(f"{val:.8e}" for val in r)
-    dr_str = " ".join(f"{val:.8e}" for val in dr)
-    Z = 4.0
-    erf_r = torch.erf(torch.from_numpy(0.5 * r)).numpy()
-    Vloc = -2.0 * Z * erf_r / r
-    Vloc_str = " ".join(f"{val:.8e}" for val in Vloc)
-    rho_atom = (
-        4.0 * np.pi * (r**2) * (Z * (0.25 / np.pi) ** 1.5) * np.exp(-0.25 * (r**2))
-    )
-    rho_str = " ".join(f"{val:.8e}" for val in rho_atom)
-
-    if relativistic:
-        # Intentionally place j = l + 1/2 before j = l - 1/2 on p to test sorting:
-        wfc_specs = [
-            (0, "2S", 2.0, 0.5, 0.4),
-            (0, "3S", 0.0, 0.5, 0.55),
-            (1, "2P", 2.0, 1.5, 0.45),
-            (1, "2P", 0.0, 0.5, 0.45),
-        ]
-    else:
-        wfc_specs = [
-            (0, "2S", 2.0, None, 0.4),
-            (0, "3S", 0.0, None, 0.55),
-            (1, "2P", 2.0, None, 0.45),
-        ]
-
-    wfc_xml = []
-    rel_xml = ['<PP_RELBETA.1 index="1" lll="0" jjj="0.5"/>'] if relativistic else []
-    for i, (l, label, occ, j, alpha) in enumerate(wfc_specs, start=1):
-        chi = (r ** (l + 1)) * np.exp(-alpha * (r**2))
-        chi_str = " ".join(f"{val:.8e}" for val in chi)
-        wfc_xml.append(
-            f'<PP_CHI.{i} type="real" size="{n_grid}" l="{l}" occupation="{occ}" '
-            f'pseudo_energy="-0.5" label="{label}">\n{chi_str}\n</PP_CHI.{i}>'
-        )
-        if relativistic:
-            rel_xml.append(
-                f'<PP_RELWFC.{i} index="{i}" els="{label}" lchi="{l}" jchi="{j}"/>'
-            )
-
-    if ultrasoft:
-        beta_val = r * np.exp(-0.35 * (r**2))
-        beta_str = " ".join(f"{val:.8e}" for val in beta_val)
-        dij_str = "0.2"
-        qij_str = " ".join(
-            f"{val:.8e}" for val in 0.02 * (r**2) * np.exp(-0.25 * (r**2))
-        )
-        aug_xml = (
-            '\n    <PP_AUGMENTATION q_with_l="F" nqf="0" nqlc="1">\n'
-            "      <PP_Q>0.0</PP_Q>\n"
-            f'      <PP_QIJ.1.1 first_index="1" second_index="1" composite_index="1">'
-            f"{qij_str}</PP_QIJ.1.1>\n"
-            "    </PP_AUGMENTATION>"
-        )
-    else:
-        beta_str = " ".join("0.0" for _ in r)
-        dij_str = "0.0"
-        aug_xml = ""
-
-    rel_mode = "full" if relativistic else "scalar"
-    spin_orb = (
-        f"<PP_SPIN_ORB>\n{''.join(rel_xml)}\n</PP_SPIN_ORB>" if relativistic else ""
-    )
-    xml = (
-        f'<UPF version="2.0.1">\n'
-        f'  <PP_HEADER element="C" functional="PBE" relativistic="{rel_mode}" '
-        f'is_ultrasoft="{"T" if ultrasoft else "F"}" is_paw="F" z_valence="{Z}" '
-        f'l_max="1" mesh_size="{n_grid}" '
-        f'number_of_wfc="{len(wfc_specs)}" number_of_proj="1"/>\n'
-        f"  <PP_MESH><PP_R>{r_str}</PP_R><PP_RAB>{dr_str}</PP_RAB></PP_MESH>\n"
-        f"  <PP_LOCAL>{Vloc_str}</PP_LOCAL>\n"
-        f"  <PP_NONLOCAL>\n"
-        f'    <PP_BETA.1 type="real" size="{n_grid}" angular_momentum="0">{beta_str}</PP_BETA.1>\n'
-        f"    <PP_DIJ>{dij_str}</PP_DIJ>{aug_xml}\n"
-        f"  </PP_NONLOCAL>\n"
-        f'  <PP_PSWFC>\n{"".join(wfc_xml)}\n  </PP_PSWFC>\n'
-        f"  <PP_RHOATOM>{rho_str}</PP_RHOATOM>\n"
-        f"  {spin_orb}\n"
-        f"</UPF>\n"
-    )
-    upf_path = path / (
-        f"C_{'rel' if relativistic else 'nrel'}_{'us' if ultrasoft else 'nc'}.upf"
-    )
-    upf_path.write_text(xml)
-    return str(upf_path)
 
 
 def _make_system(
@@ -121,7 +29,9 @@ def _make_system(
         if (spinorial and spin_polarized)
         else (1.0 if spin_polarized else None)
     )
-    coords = [["C", *pos, {} if m_init is None else {"M": m_init}] for pos in positions]
+    coords = [
+        ["Si", *pos, {} if m_init is None else {"M": m_init}] for pos in positions
+    ]
     n_bands = 30 if spinorial else 15
     fillings_cfg: dict = dict(n_bands=n_bands, smearing="Gauss", sigma=0.02)
     if spin_polarized:
@@ -132,12 +42,12 @@ def _make_system(
         symmetries=({} if override is None else dict(override=override)),
         electrons=dict(
             k_mesh=dict(size=(1, 1, 1) if real_wfn else k_size),
-            basis=dict(ke_cutoff=1.5, real_wavefunctions=real_wfn),
+            basis=dict(ke_cutoff=3.0, real_wavefunctions=real_wfn),
             lcao=dict(n_iterations=0),
             spinorial=spinorial,
             spin_polarized=spin_polarized,
             fillings=fillings_cfg,
-            xc=dict(plus_U={"C 2s": 0.1, "C p": 0.15} if plus_U is None else plus_U),
+            xc=dict(plus_U={"Si s": 0.1, "Si p": 0.15} if plus_U is None else plus_U),
         ),
     )
 
@@ -159,7 +69,7 @@ def _make_system(
     ],
 )
 def test_plus_U_variational_grad(
-    tmp_path: Path,
+    get_test_pseudo: Callable[..., str],
     real_wfn: bool,
     spinorial: bool,
     spin_polarized: bool,
@@ -167,7 +77,7 @@ def test_plus_U_variational_grad(
     ultrasoft: bool,
 ) -> None:
     """Verify DFT+U energy matches 4th-order finite difference against rhoAtom_grad."""
-    upf_file = _write_test_upf(tmp_path, relativistic=relativistic, ultrasoft=ultrasoft)
+    upf_file = get_test_pseudo("Si", relativistic=relativistic, ultrasoft=ultrasoft)
     system = _make_system(
         upf_file,
         real_wfn=real_wfn,
@@ -249,10 +159,13 @@ def test_plus_U_variational_grad(
     ],
 )
 def test_plus_U_ibz_vs_full_bz(
-    tmp_path: Path, spinorial: bool, spin_polarized: bool, relativistic: bool
+    get_test_pseudo: Callable[..., str],
+    spinorial: bool,
+    spin_polarized: bool,
+    relativistic: bool,
 ) -> None:
     """Verify IBZ +U (with spatial and k-inversion symmetries) matches full BZ."""
-    upf_file = _write_test_upf(tmp_path, relativistic=relativistic)
+    upf_file = get_test_pseudo("Si", relativistic=relativistic)
     # Polar z-shifted triangle breaks spatial inversion so Kmesh uses T-reversal for SpinNone/SpinOrbit:
     sys_ibz = _make_system(
         upf_file,
@@ -300,15 +213,17 @@ def test_plus_U_ibz_vs_full_bz(
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("relativistic", [False, True])
-def test_atomic_orbitals_with_overlap(tmp_path: Path, relativistic: bool) -> None:
-    """Verify radial Opsi atomic orbitals match plane-wave overlap at high cutoff."""
-    upf_file = _write_test_upf(tmp_path, relativistic=relativistic, ultrasoft=True)
+def test_atomic_orbitals_with_overlap(
+    get_test_pseudo: Callable[..., str], relativistic: bool
+) -> None:
+    """Verify radial Opsi atomic orbitals match plane-wave overlap in large cell."""
+    upf_file = get_test_pseudo("Si", relativistic=relativistic, ultrasoft=True)
     system = dft.System(
-        lattice=dict(system=dict(name="hexagonal", a=9.6, c=11.0)),
-        ions=dict(pseudopotentials=upf_file, coordinates=[["C", 0.0, 0.0, 0.0]]),
+        lattice=dict(system=dict(name="cubic", a=16.0)),
+        ions=dict(pseudopotentials=upf_file, coordinates=[["Si", 0.0, 0.0, 0.0]]),
         electrons=dict(
             k_mesh=dict(size=(1, 1, 1)),
-            basis=dict(ke_cutoff=6.0),
+            basis=dict(ke_cutoff=10.0),
             lcao=dict(n_iterations=0),
             spinorial=relativistic,
         ),
@@ -323,14 +238,14 @@ def test_atomic_orbitals_with_overlap(tmp_path: Path, relativistic: bool) -> Non
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("ultrasoft", [False, True])
-def test_plus_U_scf(tmp_path: Path, ultrasoft: bool) -> None:
+def test_plus_U_scf(get_test_pseudo: Callable[..., str], ultrasoft: bool) -> None:
     """Verify end-to-end SCF convergence with DFT+U enabled."""
-    upf_file = _write_test_upf(tmp_path, relativistic=False, ultrasoft=ultrasoft)
+    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=ultrasoft)
     system = _make_system(
         upf_file,
         spinorial=False,
         spin_polarized=True,
-        plus_U={"C 2s": 0.1, "C p": 0.2},
+        plus_U={"Si s": 0.1, "Si p": 0.2},
     )
     assert system.ions.has_ultrasoft == ultrasoft
     system.electrons.run(system)
@@ -340,11 +255,11 @@ def test_plus_U_scf(tmp_path: Path, ultrasoft: bool) -> None:
 
 @pytest.mark.mpi
 @pytest.mark.parametrize("ultrasoft", [False, True])
-def test_plus_U_mpi(tmp_path: Path, ultrasoft: bool) -> None:
+def test_plus_U_mpi(get_test_pseudo: Callable[..., str], ultrasoft: bool) -> None:
     """Verify MPI-parallel DFT+U energy and gradient match 4th-order FD."""
     import torch.distributed as dist
 
-    upf_file = _write_test_upf(tmp_path, relativistic=False, ultrasoft=ultrasoft)
+    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=ultrasoft)
     sys_mpi = _make_system(
         upf_file, spinorial=True, spin_polarized=True, k_size=(2, 2, 2)
     )
@@ -423,7 +338,7 @@ def test_plus_U_mpi(tmp_path: Path, ultrasoft: bool) -> None:
     ],
 )
 def test_plus_U_forces_stress(
-    tmp_path: Path,
+    get_test_pseudo: Callable[..., str],
     real_wfn: bool,
     spinorial: bool,
     spin_polarized: bool,
@@ -431,14 +346,14 @@ def test_plus_U_forces_stress(
     ultrasoft: bool,
 ) -> None:
     """Verify DFT+U forces and stresses match central finite differences."""
-    upf_file = _write_test_upf(tmp_path, relativistic=relativistic, ultrasoft=ultrasoft)
+    upf_file = get_test_pseudo("Si", relativistic=relativistic, ultrasoft=ultrasoft)
     positions = [[0.15, 0.05, 0.02], [-0.08, 0.22, -0.04], [-0.21, -0.17, 0.09]]
     m_init = (
         [0.0, 0.0, 1.0]
         if (spinorial and spin_polarized)
         else (1.0 if spin_polarized else None)
     )
-    coords = [["C", *p, {} if m_init is None else {"M": m_init}] for p in positions]
+    coords = [["Si", *p, {} if m_init is None else {"M": m_init}] for p in positions]
     n_bands = 30 if spinorial else 15
     fillings_cfg: dict = dict(n_bands=n_bands, smearing="Gauss", sigma=0.02)
     if spin_polarized:
@@ -459,11 +374,11 @@ def test_plus_U_forces_stress(
         ions=dict(pseudopotentials=upf_file, coordinates=coords),
         electrons=dict(
             k_mesh=dict(size=(1, 1, 1) if real_wfn else (2, 2, 2)),
-            basis=dict(ke_cutoff=3.0, real_wavefunctions=real_wfn),
+            basis=dict(ke_cutoff=8.0, real_wavefunctions=real_wfn),
             spinorial=spinorial,
             spin_polarized=spin_polarized,
             fillings=fillings_cfg,
-            xc=dict(plus_U={"C 2s": 0.25, "C p": 0.40}),
+            xc=dict(plus_U={"Si s": 0.25, "Si p": 0.40}),
             scf=dict(energy_threshold=1e-10, residual_threshold=1e-9),
         ),
     )

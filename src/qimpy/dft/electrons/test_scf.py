@@ -1,5 +1,5 @@
 from __future__ import annotations
-from pathlib import Path
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -7,7 +7,6 @@ import torch
 
 from qimpy import dft, rc
 from qimpy.dft.electrons._scf import Variable
-from qimpy.dft.electrons.xc.test_plus_U import _write_test_upf
 from qimpy.grid import FieldH, Grid
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
@@ -66,9 +65,9 @@ def _make_scf_system(
 ) -> dft.System:
     positions = [[0.0, 0.0, -0.2], [0.0, 0.0, 0.2]]
     coords = (
-        [["C", *p, {"M": 1.0}] for p in positions]
+        [["Si", *p, {"M": 1.0}] for p in positions]
         if spin_polarized
-        else [["C", *p] for p in positions]
+        else [["Si", *p] for p in positions]
     )
     fillings_cfg: dict = dict(n_bands=10, smearing="Gauss", sigma=0.02)
     if spin_polarized:
@@ -78,7 +77,7 @@ def _make_scf_system(
         ions=dict(pseudopotentials=upf_file, coordinates=coords),
         electrons=dict(
             k_mesh=dict(size=(1, 1, 1)),
-            basis=dict(ke_cutoff=4.0),
+            basis=dict(ke_cutoff=5.0),
             spin_polarized=spin_polarized,
             fillings=fillings_cfg,
             xc=dict(functional=functional, plus_U=plus_U),
@@ -95,9 +94,11 @@ def _make_scf_system(
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("mix_density", [True, False])
-def test_scf_kinetic_mixing(tmp_path: Path, mix_density: bool) -> None:
+def test_scf_kinetic_mixing(
+    get_test_pseudo: Callable[..., str], mix_density: bool
+) -> None:
     """Verify meta-GGA SCF convergence with and without kinetic mixing."""
-    upf_file = _write_test_upf(tmp_path, relativistic=False, ultrasoft=False)
+    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=False)
     energies = []
     for scale_kinetic in (0.5, 0.0):
         system = _make_scf_system(
@@ -116,14 +117,16 @@ def test_scf_kinetic_mixing(tmp_path: Path, mix_density: bool) -> None:
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("mix_density", [True, False])
-def test_scf_atomic_mixing(tmp_path: Path, mix_density: bool) -> None:
+def test_scf_atomic_mixing(
+    get_test_pseudo: Callable[..., str], mix_density: bool
+) -> None:
     """Verify DFT+U SCF convergence with and without atomic matrix mixing."""
-    upf_file = _write_test_upf(tmp_path, relativistic=False, ultrasoft=True)
+    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=True)
     energies = []
     for scale_atomic in (0.5, 0.0):
         system = _make_scf_system(
             upf_file,
-            plus_U={"C 2s": 0.1, "C p": 0.2},
+            plus_U={"Si s": 0.1, "Si p": 0.2},
             mix_density=mix_density,
             scale_atomic=scale_atomic,
             spin_polarized=True,
@@ -138,9 +141,11 @@ def test_scf_atomic_mixing(tmp_path: Path, mix_density: bool) -> None:
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("mix_density", [True, False])
-def test_scf_unconverged_consistent(tmp_path: Path, mix_density: bool) -> None:
+def test_scf_unconverged_consistent(
+    get_test_pseudo: Callable[..., str], mix_density: bool
+) -> None:
     """Verify unconverged SCF does not overwrite variable/energy after final cycle."""
-    upf_file = _write_test_upf(tmp_path, relativistic=False, ultrasoft=True)
+    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=True)
     system = _make_scf_system(upf_file, mix_density=mix_density)
     system.electrons.scf.n_iterations = 2
     system.electrons.scf.energy_threshold = 1e-16
