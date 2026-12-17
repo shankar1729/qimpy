@@ -184,7 +184,14 @@ class _ApplyPotentialKernel(_KernelCommon):
             # Expand -> ifft -> multiply V -> fft -> reduce back (on block)
             VCb = self.expand_ifft(C.coeff, fft_block_slice)
             if self.spin_dm_mode:
-                VCb = torch.einsum("uvxyz, skbvxyz -> skbuxyz", self.Vdata, VCb)
+                # Effectively VCb = torch.einsum("uv..., skbv... -> skbu...", V, Cb),
+                # but much faster to unroll the 2x2 matrix multiplication this way:
+                Cb0, Cb1 = VCb[:, :, :, 0], VCb[:, :, :, 1]
+                V = self.Vdata
+                VCb0 = (V[0, 0] * Cb0).addcmul_(V[0, 1], Cb1)
+                VCb1 = (V[1, 0] * Cb0).addcmul_(V[1, 1], Cb1)
+                Cb0.copy_(VCb0)
+                Cb1.copy_(VCb1)
             else:
                 VCb *= self.Vdata
             VCb = self.grid.fft(VCb).flatten(-3)
