@@ -296,12 +296,14 @@ class Geometry(TreeNode):
         self.stash_probe.t.append(t)
         # Interior cell regions:
         obserables = self.material.measure_observables(self.rho[self.probe_cells], t)
-        region_averages = (self.probe_mat_cell @ obserables).contiguous()
+        region_averages = (self.probe_mat_cell @ obserables.contiguous()).contiguous()
         dist.all_reduce(region_averages, group=self.group)
         if self.flux_indices:
             flux, rho_faces = self.get_flux(t, boundary_only=True)
             observables = self.material.measure_observables(rho_faces, t)
-            surface_averages = (self.boundary_scalar_op @ observables).contiguous()
+            surface_averages = (
+                self.boundary_scalar_op @ observables.contiguous()
+            ).contiguous()
             dist.all_reduce(surface_averages, group=self.group)
             region_averages = torch.cat((region_averages, surface_averages))
             self.stash_probe.flux.append(flux.detach().cpu())

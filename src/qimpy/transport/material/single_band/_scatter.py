@@ -148,7 +148,8 @@ class Scatter(TreeNode):
             rho_sel = rho[sel]
             rho_pair = rho_sel[..., None] * (1 - rho_sel[:, None, :])
             rho_pair_dot = (
-                self.ST @ (self.Msq * (self.S @ rho_pair.flatten(-2, -1).T))
+                self.ST
+                @ (self.Msq * (self.S @ rho_pair.flatten(-2, -1).T.contiguous()))
             ).T.unflatten(1, rho_pair.shape[1:])
             rho_pair_dot *= rho_pair.swapaxes(-1, -2)
             rho_dot[sel] = rho_pair_dot.sum(dim=-1) - rho_pair_dot.sum(dim=-2)

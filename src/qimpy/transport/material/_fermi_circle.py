@@ -349,7 +349,9 @@ class Reflector:
         n_boundary, n_theta, _ = self.flux_out.shape
         shape_nt_r = (n_boundary * n_theta, -1)  # flatten except n_r
         shape_n_t_r = (n_boundary, n_theta, -1)  # all dimensions separate
-        out = (self.specular_matrix @ rho.reshape(shape_nt_r)).reshape(shape_n_t_r)
+        out = (self.specular_matrix @ rho.reshape(shape_nt_r).contiguous()).reshape(
+            shape_n_t_r
+        )
         # Fix difference between in and out fluxes diffusively:
         # (handles specularity < 1, and fixes norm errors for un-aligned walls)
         out += (rho.reshape(shape_n_t_r) * self.flux_out - out * self.flux_in).sum(

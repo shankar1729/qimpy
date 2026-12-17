@@ -3,6 +3,8 @@
 # List exported symbols for doc generation
 __all__ = ["get_coeff", "Interpolator"]
 
+from functools import cache
+
 import numpy as np
 import torch
 from scipy.linalg import solve_banded
@@ -68,7 +70,6 @@ class Interpolator:
 
     _shape: tuple[int, ...]  #: Dimensions of x to reproduced at output
     _mat: torch.Tensor  #: internal sparse matrix used for interpolation
-    _BLIP_TO_POLY: torch.Tensor | None = None  #: blip to poly transform
 
     def __init__(
         self, x: torch.Tensor, dx: float, deriv: int = 0, need_grad=False
@@ -84,20 +85,7 @@ class Interpolator:
         t = x.view(-1, 1) / dx  # dimensionless coordinate (flattened)
         i = torch.floor(t).to(torch.int)  # interval index
         t -= i  # convert to fractional coordinate within interval
-        # Initialize blip matrix if not done so:
-        if Interpolator._BLIP_TO_POLY is None:
-            Interpolator._BLIP_TO_POLY = (1.0 / 66) * torch.tensor(
-                [
-                    [+1.0, 26.0, 66.0, 26.0, 1.0, 0.0],
-                    [-5.0, -50.0, 0.0, 50.0, 5.0, 0.0],
-                    [+10.0, 20.0, -60.0, 20.0, 10.0, 0.0],
-                    [-10.0, 20.0, 0.0, -20.0, 10.0, 0.0],
-                    [+5.0, -20.0, 30.0, -20.0, 5.0, 0.0],
-                    [-1.0, 5.0, -10.0, 10.0, -5.0, 1.0],
-                ],
-                device=x.device,
-            )
-        BLIP_TO_POLY = Interpolator._BLIP_TO_POLY.to(x.device)
+        BLIP_TO_POLY = _get_blip_to_poly(x.device)
 
         # Compute blip polynomials (or derivative to order deriv) for each t:
         powers = torch.arange(6, device=x.device, dtype=torch.int)[None, :]
@@ -137,3 +125,18 @@ class Interpolator:
         n_batch = int(np.prod(batch_shape))
         result = self._mat_T @ values.reshape(n_batch, n_x).T.contiguous()
         return result.view((n_coeff_needed,) + batch_shape)
+
+
+@cache
+def _get_blip_to_poly(device: torch.device) -> torch.Tensor:
+    return (1.0 / 66) * torch.tensor(
+        [
+            [+1.0, 26.0, 66.0, 26.0, 1.0, 0.0],
+            [-5.0, -50.0, 0.0, 50.0, 5.0, 0.0],
+            [+10.0, 20.0, -60.0, 20.0, 10.0, 0.0],
+            [-10.0, 20.0, 0.0, -20.0, 10.0, 0.0],
+            [+5.0, -20.0, 30.0, -20.0, 5.0, 0.0],
+            [-1.0, 5.0, -10.0, 10.0, -5.0, 1.0],
+        ],
+        device=device,
+    )
