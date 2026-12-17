@@ -53,59 +53,30 @@ def test_scf_variable_ops() -> None:
     assert torch.allclose(v_ip.n.data, (3.0 * (n1 + n2) - n1).data)
 
 
-def _make_scf_system(
-    upf_file: str,
-    *,
-    functional: str = "gga-pbe",
-    plus_U: dict[str, float] | None = None,
-    mix_density: bool = True,
-    scale_kinetic: float = 0.0,
-    scale_atomic: float = 0.0,
-    spin_polarized: bool = False,
-) -> dft.System:
-    positions = [[0.0, 0.0, -0.2], [0.0, 0.0, 0.2]]
-    coords = (
-        [["Si", *p, {"M": 1.0}] for p in positions]
-        if spin_polarized
-        else [["Si", *p] for p in positions]
-    )
-    fillings_cfg: dict = dict(n_bands=10, smearing="Gauss", sigma=0.02)
-    if spin_polarized:
-        fillings_cfg["M"] = 2.0
-    return dft.System(
-        lattice=dict(system=dict(name="hexagonal", a=8.0, c=10.0)),
-        ions=dict(pseudopotentials=upf_file, coordinates=coords),
-        electrons=dict(
-            k_mesh=dict(size=(1, 1, 1)),
-            basis=dict(ke_cutoff=5.0),
-            spin_polarized=spin_polarized,
-            fillings=fillings_cfg,
-            xc=dict(functional=functional, plus_U=plus_U),
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize("mix_density", [True, False])
+def test_scf_kinetic_mixing(
+    make_dft_system: Callable[..., dft.System], mix_density: bool
+) -> None:
+    """Verify meta-GGA SCF convergence with and without kinetic mixing."""
+    energies = []
+    for scale_kinetic in (0.5, 0.0):
+        system = make_dft_system(
+            "D6h_dimer",
+            a=8.0,
+            c=10.0,
+            ke_cutoff=5.0,
+            k_size=(1, 1, 1),
+            n_bands=10,
+            smearing="Gauss",
+            sigma=0.02,
+            functional="mgga-tpss",
             scf=dict(
                 energy_threshold=1e-8,
                 residual_threshold=1e-7,
                 mix_density=mix_density,
                 scale_kinetic=scale_kinetic,
-                scale_atomic=scale_atomic,
             ),
-        ),
-    )
-
-
-@pytest.mark.mpi_skip
-@pytest.mark.parametrize("mix_density", [True, False])
-def test_scf_kinetic_mixing(
-    get_test_pseudo: Callable[..., str], mix_density: bool
-) -> None:
-    """Verify meta-GGA SCF convergence with and without kinetic mixing."""
-    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=False)
-    energies = []
-    for scale_kinetic in (0.5, 0.0):
-        system = _make_scf_system(
-            upf_file,
-            functional="mgga-tpss",
-            mix_density=mix_density,
-            scale_kinetic=scale_kinetic,
         )
         system.electrons.run(system)
         var = system.electrons.scf.variable
@@ -118,23 +89,36 @@ def test_scf_kinetic_mixing(
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("mix_density", [True, False])
 def test_scf_atomic_mixing(
-    get_test_pseudo: Callable[..., str], mix_density: bool
+    make_dft_system: Callable[..., dft.System], mix_density: bool
 ) -> None:
     """Verify DFT+U SCF convergence with and without atomic matrix mixing."""
-    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=True)
     energies = []
     for scale_atomic in (0.5, 0.0):
-        system = _make_scf_system(
-            upf_file,
-            plus_U={"Si s": 0.1, "Si p": 0.2},
-            mix_density=mix_density,
-            scale_atomic=scale_atomic,
+        system = make_dft_system(
+            "D6h_dimer",
+            a=8.0,
+            c=10.0,
+            ultrasoft=True,
             spin_polarized=True,
+            fillings_M=2.0,
+            ke_cutoff=5.0,
+            k_size=(1, 1, 1),
+            n_bands=10,
+            smearing="Gauss",
+            sigma=0.02,
+            plus_U={"Si s": 0.1, "Si p": 0.2},
+            scf=dict(
+                energy_threshold=1e-8,
+                residual_threshold=1e-7,
+                mix_density=mix_density,
+                scale_atomic=scale_atomic,
+            ),
         )
         system.electrons.run(system)
         var = system.electrons.scf.variable
         assert var.tau is None
         assert (var.rho_atom is not None) == bool(scale_atomic)
+        assert float(system.energy["U"]) > 0.0
         energies.append(float(system.energy))
     assert np.isclose(energies[0], energies[1], rtol=1e-7, atol=1e-7)
 
@@ -142,14 +126,26 @@ def test_scf_atomic_mixing(
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("mix_density", [True, False])
 def test_scf_unconverged_consistent(
-    get_test_pseudo: Callable[..., str], mix_density: bool
+    make_dft_system: Callable[..., dft.System], mix_density: bool
 ) -> None:
     """Verify unconverged SCF does not overwrite variable/energy after final cycle."""
-    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=True)
-    system = _make_scf_system(upf_file, mix_density=mix_density)
-    system.electrons.scf.n_iterations = 2
-    system.electrons.scf.energy_threshold = 1e-16
-    system.electrons.scf.residual_threshold = 1e-16
+    system = make_dft_system(
+        "D6h_dimer",
+        a=8.0,
+        c=10.0,
+        ultrasoft=True,
+        ke_cutoff=5.0,
+        k_size=(1, 1, 1),
+        n_bands=10,
+        smearing="Gauss",
+        sigma=0.02,
+        scf=dict(
+            n_iterations=2,
+            energy_threshold=1e-16,
+            residual_threshold=1e-16,
+            mix_density=mix_density,
+        ),
+    )
     system.electrons.run(system)
 
     E_after_scf = float(system.energy)

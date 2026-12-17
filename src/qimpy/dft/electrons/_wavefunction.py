@@ -259,6 +259,7 @@ class Wavefunction(Gradable["Wavefunction"]):
             ke *= basis.real.Gweight_mine
         result = torch.einsum("skbxg, kg -> skb", abs_squared(self.coeff), ke)
         if basis.group.size() > 1:
+            result = result.contiguous()
             dist.all_reduce(result, group=basis.group)
         return result
 

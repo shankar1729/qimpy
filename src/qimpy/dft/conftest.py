@@ -4,10 +4,12 @@ from importlib import resources
 import lzma
 from pathlib import Path
 import tempfile
+from typing import Any
 
 import pytest
 
 from qimpy import rc
+from qimpy.conftest import CrystalGeometry
 from qimpy.dft import System
 
 
@@ -79,35 +81,107 @@ def get_test_pseudo(test_pseudo_dir: Path) -> Callable[..., str]:
 
 
 @pytest.fixture
-def system_Si(test_pseudo_dir: Path) -> System:
-    return make_system_Si(test_pseudo_dir)
+def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System]:
+    """Return helper building parameterizable DFT `System` objects for tests."""
+
+    def _make(
+        name: str,
+        *,
+        symbol: str = "Si",
+        relativistic: bool = False,
+        ultrasoft: bool = False,
+        spinorial: bool = False,
+        spin_polarized: bool = False,
+        a: float | None = None,
+        c: float | None = None,
+        delta: float = 0.0,
+        compute_stress: bool = False,
+        sym_override: str | None = None,
+        k_size: tuple[int, int, int] = (2, 2, 2),
+        ke_cutoff: float = 5.0,
+        real_wavefunctions: bool = False,
+        n_bands: int | None = None,
+        smearing: str | None = None,
+        sigma: float | None = None,
+        fillings_M: float | list[float] | None = None,
+        lcao_iterations: int | None = None,
+        functional: str | None = None,
+        plus_U: dict[str, float] | None = None,
+        scf: dict[str, Any] | None = None,
+        process_grid_shape: tuple[int, int, int] | None = None,
+    ) -> System:
+        geom = CrystalGeometry.build(name, a=a, c=c, delta=delta)
+        upf_file = get_test_pseudo(
+            symbol, relativistic=relativistic, ultrasoft=ultrasoft
+        )
+        m_init: float | list[float] | None = (
+            [0.0, 0.0, 1.0]
+            if (spinorial and spin_polarized)
+            else (1.0 if spin_polarized else None)
+        )
+        coords = [
+            [symbol, *pos, {} if m_init is None else {"M": m_init}]
+            for pos in geom.positions
+        ]
+        fillings_cfg: dict[str, Any] = {}
+        if n_bands is not None:
+            fillings_cfg["n_bands"] = n_bands
+        if smearing is not None:
+            fillings_cfg["smearing"] = smearing
+        if sigma is not None:
+            fillings_cfg["sigma"] = sigma
+        if spin_polarized:
+            fillings_cfg["M"] = m_init if fillings_M is None else fillings_M
+        electrons_cfg: dict[str, Any] = dict(
+            k_mesh=dict(size=k_size),
+            basis=dict(ke_cutoff=ke_cutoff, real_wavefunctions=real_wavefunctions),
+            spinorial=spinorial,
+            spin_polarized=spin_polarized,
+        )
+        if fillings_cfg:
+            electrons_cfg["fillings"] = fillings_cfg
+        if lcao_iterations is not None:
+            electrons_cfg["lcao"] = dict(n_iterations=lcao_iterations)
+        if functional is not None or plus_U is not None:
+            xc_cfg: dict[str, Any] = {}
+            if functional is not None:
+                xc_cfg["functional"] = functional
+            if plus_U is not None:
+                xc_cfg["plus_U"] = plus_U
+            electrons_cfg["xc"] = xc_cfg
+        if scf is not None:
+            electrons_cfg["scf"] = scf
+        lattice_cfg = dict(geom.lattice_kwargs)
+        if compute_stress:
+            lattice_cfg["compute_stress"] = True
+        return System(
+            lattice=lattice_cfg,
+            ions=dict(pseudopotentials=upf_file, coordinates=coords),
+            symmetries=({} if sym_override is None else dict(override=sym_override)),
+            electrons=electrons_cfg,
+            process_grid_shape=process_grid_shape,
+        )
+
+    return _make
 
 
 @pytest.fixture
-def system_Si_perturbed(test_pseudo_dir: Path) -> System:
-    return make_system_Si(test_pseudo_dir, perturbed=True)
+def system_Si(make_dft_system: Callable[..., System]) -> System:
+    return make_dft_system("Fd3m_diamond", ultrasoft=True, ke_cutoff=10.0)
 
 
 @pytest.fixture
-def system_Si_k_parallel_only(test_pseudo_dir: Path) -> System:
-    return make_system_Si(test_pseudo_dir, k_parallel_only=True)
+def system_Si_perturbed(make_dft_system: Callable[..., System]) -> System:
+    return make_dft_system("Fd3m_diamond", delta=0.01, ultrasoft=True, ke_cutoff=10.0)
 
 
-def make_system_Si(
-    test_pseudo_dir: Path,
-    perturbed: bool = False,
-    k_parallel_only: bool = False,
-) -> System:
-    psp_filename = _resolve_test_pseudo(test_pseudo_dir, "Si", ultrasoft=True)
-    delta = 0.01 if perturbed else 0.0  # lower symmetries by displacing an atom
-    return System(
-        lattice=dict(system=dict(name="Cubic", modification="face-centered", a=10.35)),
-        ions=dict(
-            pseudopotentials=psp_filename,
-            coordinates=[["Si", 0.0, 0.0, 0.0], ["Si", 0.25, 0.25, 0.25 + delta]],
-        ),
-        electrons=dict(basis=dict(ke_cutoff=10.0), k_mesh=dict(size=[2, 2, 2])),
-        process_grid_shape=((1, -1, 1) if k_parallel_only else None),
+@pytest.fixture
+def system_Si_k_parallel_only(make_dft_system: Callable[..., System]) -> System:
+    return make_dft_system(
+        "Fd3m_diamond",
+        ultrasoft=True,
+        ke_cutoff=10.0,
+        process_grid_shape=(1, -1, 1),
     )
 
 

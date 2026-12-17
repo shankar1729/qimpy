@@ -4,10 +4,10 @@ from collections.abc import Callable
 import pytest
 import torch
 
-from qimpy import rc, dft
+from qimpy import dft, rc
+from qimpy.conftest import CrystalGeometry
 from qimpy.dft.ions import Lowdin, PseudoQuantumNumbers
-from qimpy.lattice import Lattice
-from qimpy.symmetries import LabeledPositions, Symmetries
+from qimpy.symmetries import Symmetries
 
 
 @pytest.mark.mpi_skip
@@ -23,39 +23,22 @@ from qimpy.symmetries import LabeledPositions, Symmetries
     ],
 )
 def test_lowdin_symmetries(
-    get_test_pseudo: Callable[..., str],
+    make_dft_system: Callable[..., dft.System],
     spinorial: bool,
     spin_polarized: bool,
     relativistic: bool,
 ) -> None:
     """Verify Lowdin.analyze symmetrizes Q and M cleanly in a real plane-wave basis."""
-    upf_file = get_test_pseudo("Si", relativistic=relativistic)
-    # 3 symmetry-equivalent atoms on a hexagonal ring (D6h without M, C6h/C3 with z-axis M):
-    positions = [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.2, -0.2, 0.0]]
-    m_init = (
-        [0.0, 0.0, 1.0]
-        if (spinorial and spin_polarized)
-        else (1.0 if spin_polarized else None)
-    )
-    coords = [
-        ["Si", *pos, {} if m_init is None else {"M": m_init}] for pos in positions
-    ]
-    n_bands = 16 if spinorial else 10
-    electrons_cfg: dict = dict(
-        k_mesh=dict(size=(2, 2, 2)),
-        basis=dict(ke_cutoff=4.0),
+    system = make_dft_system(
+        "D3h_ring",
+        a=6.0,
+        c=8.0,
+        relativistic=relativistic,
         spinorial=spinorial,
         spin_polarized=spin_polarized,
-        fillings=dict(
-            n_bands=n_bands,
-            **({"M": [0.0, 0.0, 1.0] if spinorial else 1.0} if spin_polarized else {}),
-        ),
-    )
-
-    system = dft.System(
-        lattice=dict(system=dict(name="hexagonal", a=6.0, c=8.0)),
-        ions=dict(pseudopotentials=upf_file, coordinates=coords),
-        electrons=electrons_cfg,
+        ke_cutoff=4.0,
+        k_size=(2, 2, 2),
+        n_bands=16 if spinorial else 10,
     )
     sym = system.symmetries
     assert sym.n_sym >= 6
@@ -102,18 +85,8 @@ def test_lowdin_symmetries(
 @pytest.mark.mpi_skip
 def test_lowdin_rho_symmetrization_equiv() -> None:
     """Verify symmetrizing atomic density matrix Rho agrees with (Q, M) symmetrization."""
-    lattice = Lattice(system=dict(name="hexagonal", a=6.0, c=8.0))
-    positions = torch.tensor(
-        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.2, -0.2, 0.0]],
-        dtype=torch.double,
-        device=rc.device,
-    )
-    sym = Symmetries(
-        lattice=lattice,
-        labeled_positions=LabeledPositions(
-            positions=positions, scalars=torch.ones((1, 3), device=rc.device)
-        ),
-    )
+    geom = CrystalGeometry.build("D3h_ring", a=6.0, c=8.0)
+    sym = Symmetries(lattice=geom.lattice, labeled_positions=geom.labeled_positions)
     rot_cart = sym.rot_cart
     rot_spin = rot_cart * torch.linalg.det(rot_cart).view(-1, 1, 1)
 

@@ -4,8 +4,9 @@ import pytest
 import torch
 
 from qimpy import dft, rc
+from qimpy.conftest import CrystalGeometry
 from qimpy.mpi import get_process_grid
-from qimpy.symmetries import LabeledPositions, Symmetries
+from qimpy.symmetries import Symmetries
 from . import Kmesh, Lattice
 
 
@@ -64,7 +65,7 @@ def test_kmesh_reduction(
 @pytest.mark.mpi_skip
 def test_kmesh_inversion() -> None:
     """Verify explicit k-inversion reduction and disable/offset handling."""
-    lattice = Lattice(system=dict(name="cubic", a=5.0))
+    lattice = CrystalGeometry.build("Oh_cubic").lattice
     # Identity-only and polar non-centrosymmetric groups lack spatial inversion:
     sym_id = Symmetries(lattice=lattice, override="identity")
     pgrid = get_process_grid("kb", (-1, 1))
@@ -106,21 +107,15 @@ def test_kmesh_inversion() -> None:
     _check_kmesh_invariants(k_shift, sym_id)
 
     # Polar symmetry group (C4v, 8 ops, no -I):
+    geom_polar = CrystalGeometry.build("C4v_polar")
     sym_polar = Symmetries(
-        lattice=lattice,
-        labeled_positions=LabeledPositions(
-            positions=torch.zeros((1, 3), dtype=torch.double, device=rc.device),
-            scalars=torch.ones((1, 1), dtype=torch.double, device=rc.device),
-            vectors=torch.tensor(
-                [[[0.0, 0.0, 1.0]]], dtype=torch.double, device=rc.device
-            ),
-        ),
+        lattice=geom_polar.lattice, labeled_positions=geom_polar.labeled_positions
     )
     assert sym_polar.i_inv == []
     k_pol = Kmesh(
         process_grid=pgrid,
         symmetries=sym_polar,
-        lattice=lattice,
+        lattice=geom_polar.lattice,
         size=(4, 4, 4),
         use_inversion=True,
     )

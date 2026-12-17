@@ -6,6 +6,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc
+from qimpy.conftest import CrystalGeometry
 from qimpy.grid import FieldH, Grid
 from qimpy.io import Unit
 from qimpy.lattice import Lattice
@@ -55,13 +56,8 @@ def test_point_group_lattices(
 @pytest.mark.mpi_skip
 def test_skewed_basis_integer_rot() -> None:
     """Verify non-trivial LLL reduction yields exact integer rot and valid group."""
-    # Unimodular transformation U (det = 1) applied to simple cubic basis:
-    U = torch.tensor(
-        [[3.0, 2.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 1.0]], device=rc.device
-    )
-    assert round(float(torch.linalg.det(U).item())) == 1
-    lattice = Lattice(Rbasis=5.0 * U)
-    sym = Symmetries(lattice=lattice)
+    geom = CrystalGeometry.build("Oh_skewed")
+    sym = Symmetries(lattice=geom.lattice)
     assert sym.n_sym == 48
     # Regression check: (T @ sym) @ inv(T) must have zero float-truncation error:
     assert (sym.rot - sym.rot.round()).abs().max() == 0.0
@@ -75,14 +71,8 @@ def test_skewed_basis_integer_rot() -> None:
 def test_space_group_nonsymmorphic_and_override() -> None:
     """Verify non-symmorphic translations, modulo-1 closure, and overrides."""
     # Simple cubic cell with 2-fold screw axis along x: (0,0,0.25) <-> (0.5,0,0.75)
-    lattice = Lattice(system=dict(name="cubic", a=5.0))
-    positions = torch.tensor(
-        [[0.0, 0.0, 0.25], [0.5, 0.0, 0.75]], dtype=torch.double, device=rc.device
-    )
-    labeled = LabeledPositions(
-        positions=positions, scalars=torch.ones((1, 2), device=rc.device)
-    )
-    sym = Symmetries(lattice=lattice, labeled_positions=labeled)
+    geom = CrystalGeometry.build("D4h_nonsymmorphic")
+    sym = Symmetries(lattice=geom.lattice, labeled_positions=geom.labeled_positions)
     assert sym.n_sym == 32  # D4h(y) with centered/non-symmorphic half-translations
     assert bool((sym.trans.abs() > 0.1).any())
 
@@ -92,21 +82,19 @@ def test_space_group_nonsymmorphic_and_override() -> None:
         [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0.0, 0.0, 0.0]],
         [[1, 0, 0], [0, -1, 0], [0, 0, -1], [1.5, 0.0, 0.0]],
     ]
+    geom_sub = CrystalGeometry.build("D4h_nonsymmorphic")
     sym_sub = Symmetries(
-        lattice=Lattice(system=dict(name="cubic", a=5.0)),
-        labeled_positions=LabeledPositions(
-            positions=positions.clone(), scalars=labeled.scalars
-        ),
+        lattice=geom_sub.lattice,
+        labeled_positions=geom_sub.labeled_positions,
         override=screw_ops,
     )
     assert sym_sub.n_sym == 2
 
     # Override with "identity":
+    geom_id = CrystalGeometry.build("D4h_nonsymmorphic")
     sym_id = Symmetries(
-        lattice=Lattice(system=dict(name="cubic", a=5.0)),
-        labeled_positions=LabeledPositions(
-            positions=positions.clone(), scalars=labeled.scalars
-        ),
+        lattice=geom_id.lattice,
+        labeled_positions=geom_id.labeled_positions,
         override="identity",
     )
     assert sym_id.n_sym == 1
@@ -116,22 +104,14 @@ def test_space_group_nonsymmorphic_and_override() -> None:
 @pytest.mark.mpi_skip
 def test_labels_and_reduce_axes() -> None:
     """Verify scalar/vector/pseudovector labels, empty positions, and polar/axial axes."""
-    pos1 = torch.zeros((1, 3), dtype=torch.double, device=rc.device)
-    scalars1 = torch.ones((1, 1), dtype=torch.double, device=rc.device)
-    z_vec = torch.tensor([[[0.0, 0.0, 1.0]]], dtype=torch.double, device=rc.device)
-
     # Polar vector breaks inversion -> C4v (8 ops); pseudovector keeps inversion -> C4h (8 ops)
+    geom_polar = CrystalGeometry.build("C4v_polar")
+    geom_axial = CrystalGeometry.build("C4h_axial")
     sym_polar = Symmetries(
-        lattice=Lattice(system=dict(name="cubic", a=5.0)),
-        labeled_positions=LabeledPositions(
-            positions=pos1.clone(), scalars=scalars1, vectors=z_vec
-        ),
+        lattice=geom_polar.lattice, labeled_positions=geom_polar.labeled_positions
     )
     sym_axial = Symmetries(
-        lattice=Lattice(system=dict(name="cubic", a=5.0)),
-        labeled_positions=LabeledPositions(
-            positions=pos1.clone(), scalars=scalars1, pseudovectors=z_vec
-        ),
+        lattice=geom_axial.lattice, labeled_positions=geom_axial.labeled_positions
     )
     assert sym_polar.n_sym == 8
     assert sym_polar.i_inv == []
@@ -140,15 +120,15 @@ def test_labels_and_reduce_axes() -> None:
 
     # Symmetries.reduce_axes must match the exact same axial vs polar distinction:
     sym_B = Symmetries(
-        lattice=Lattice(system=dict(name="cubic", a=5.0)),
+        lattice=CrystalGeometry.build("Oh_cubic").lattice,
         axes={"magnetic field": (np.array([0.0, 0.0, 0.5]), True)},
     )
     sym_E = Symmetries(
-        lattice=Lattice(system=dict(name="cubic", a=5.0)),
+        lattice=CrystalGeometry.build("Oh_cubic").lattice,
         axes={"electric field": (np.array([0.0, 0.0, 0.5]), False)},
     )
     sym_zero = Symmetries(
-        lattice=Lattice(system=dict(name="cubic", a=5.0)),
+        lattice=CrystalGeometry.build("Oh_cubic").lattice,
         axes={"magnetic field": (np.array([0.0, 0.0, 0.0]), True)},
     )
     assert sym_B.n_sym == 8 and len(sym_B.i_inv) == 1
@@ -161,7 +141,7 @@ def test_labels_and_reduce_axes() -> None:
         scalars=torch.zeros((1, 0), dtype=torch.double, device=rc.device),
     )
     sym_empty = Symmetries(
-        lattice=Lattice(system=dict(name="cubic", a=5.0)), labeled_positions=empty
+        lattice=CrystalGeometry.build("Oh_cubic").lattice, labeled_positions=empty
     )
     assert sym_empty.n_sym == 48
 
@@ -274,39 +254,15 @@ def test_grid_shape() -> None:
 @pytest.mark.parametrize("spin_vector", [False, True])
 def test_field_symmetrizer(case: str, spin_vector: bool) -> None:
     """Verify FieldSymmetrizer invariance, idempotence, and self-adjointness."""
-    if case == "skewed":
-        U = torch.tensor(
-            [[3.0, 2.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 1.0]], device=rc.device
-        )
-        lattice = Lattice(Rbasis=5.0 * U)
-        labeled = None
-        shape = (12, 12, 12)
-    elif case == "diamond":
-        lattice = Lattice(
-            system=dict(name="cubic", a=6.0, modification="face-centered")
-        )
-        labeled = LabeledPositions(
-            positions=torch.tensor(
-                [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
-                dtype=torch.double,
-                device=rc.device,
-            ),
-            scalars=torch.ones((1, 2), device=rc.device),
-        )
-        shape = (12, 12, 12)
-    else:
-        lattice = Lattice(system=dict(name="cubic", a=6.0))
-        labeled = LabeledPositions(
-            positions=torch.tensor(
-                [[0.0, 0.0, 0.25], [0.5, 0.0, 0.75]],
-                dtype=torch.double,
-                device=rc.device,
-            ),
-            scalars=torch.ones((1, 2), device=rc.device),
-        )
-        shape = (12, 16, 12)
-
-    sym = Symmetries(lattice=lattice, labeled_positions=labeled)
+    case_specs: dict[str, tuple[str, dict[str, float], tuple[int, int, int]]] = {
+        "nonsymmorphic": ("D4h_nonsymmorphic", dict(a=6.0), (12, 16, 12)),
+        "skewed": ("Oh_skewed", {}, (12, 12, 12)),
+        "diamond": ("Fd3m_diamond", dict(a=6.0), (12, 12, 12)),
+    }
+    name, kwargs, shape = case_specs[case]
+    geom = CrystalGeometry.build(name, **kwargs)
+    lattice = geom.lattice
+    sym = Symmetries(lattice=lattice, labeled_positions=geom.labeled_positions)
     grid = Grid(lattice=lattice, symmetries=sym, shape=shape, group=None)
 
     shape_batch = (2, 4) if spin_vector else (2, 3)
@@ -356,16 +312,9 @@ def test_field_symmetrizer(case: str, spin_vector: bool) -> None:
 @pytest.mark.parametrize("spin_vector", [False, True])
 def test_field_symmetrizer_mpi(spin_vector: bool) -> None:
     """Verify MPI-distributed FieldSymmetrizer matches sequential symmetrization."""
-    lattice = Lattice(system=dict(name="cubic", a=6.0, modification="face-centered"))
-    labeled = LabeledPositions(
-        positions=torch.tensor(
-            [[0.0, 0.0, 0.0], [0.25, 0.25, 0.25]],
-            dtype=torch.double,
-            device=rc.device,
-        ),
-        scalars=torch.ones((1, 2), device=rc.device),
-    )
-    sym = Symmetries(lattice=lattice, labeled_positions=labeled)
+    geom = CrystalGeometry.build("Fd3m_diamond", a=6.0)
+    lattice = geom.lattice
+    sym = Symmetries(lattice=lattice, labeled_positions=geom.labeled_positions)
     shape = (12, 12, 12)
     shape_batch = (4,) if spin_vector else (2,)
 
@@ -466,19 +415,12 @@ def test_spherical_and_spinor_matrices(system: dict) -> None:
 @pytest.mark.mpi_skip
 def test_symmetrize_spherical() -> None:
     """Verify spherical density matrix symmetrization across orbitals and spinors."""
-    # Hexagonal cell with 3 atoms forming a C3 ring around z (plus D6h mirrors/inversion):
-    lattice = Lattice(system=dict(name="hexagonal", a=6.0, c=8.0))
-    positions = torch.tensor(
-        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.2, -0.2, 0.0]],
-        dtype=torch.double,
-        device=rc.device,
-    )
-    sym = Symmetries(
-        lattice=lattice,
-        labeled_positions=LabeledPositions(
-            positions=positions, scalars=torch.ones((1, 3), device=rc.device)
-        ),
-    )
+    # Hexagonal cell with 3 atoms forming a D3h ring around z:
+    geom = CrystalGeometry.build("D3h_ring", a=6.0, c=8.0)
+    lattice = geom.lattice
+    assert geom.labeled_positions is not None
+    positions = geom.labeled_positions.positions.clone()
+    sym = Symmetries(lattice=lattice, labeled_positions=geom.labeled_positions)
     assert sym.n_sym >= 6
 
     sym_id = Symmetries(lattice=lattice, override="identity")
@@ -557,13 +499,9 @@ def test_symmetrize_spherical() -> None:
     M_rad = torch.nn.functional.normalize(positions @ lattice.Rbasis.T, dim=-1)
     assert (M_rad[sym.position_map] @ rot_spin).mean(dim=0).abs().max() < 1e-13
     # Under C3/D3 subgroup (preserving radial pseudovectors), C3 moments remain intact:
+    geom_d3 = CrystalGeometry.build("D3h_ring", a=6.0, c=8.0, pseudovectors=M_rad[None])
     sym_d3 = Symmetries(
-        lattice=lattice,
-        labeled_positions=LabeledPositions(
-            positions=positions.clone(),
-            scalars=torch.ones((1, 3), device=rc.device),
-            pseudovectors=M_rad[None],
-        ),
+        lattice=geom_d3.lattice, labeled_positions=geom_d3.labeled_positions
     )
     assert sym_d3.n_sym == 6  # D3: includes 3-fold rotations without sigma_z
     rot_spin_d3 = sym_d3.rot_cart * torch.linalg.det(sym_d3.rot_cart).view(-1, 1, 1)

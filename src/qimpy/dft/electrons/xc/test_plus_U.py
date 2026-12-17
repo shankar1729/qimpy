@@ -9,50 +9,6 @@ from qimpy import dft, rc
 from qimpy.mpi import globalreduce
 
 
-def _make_system(
-    upf_file: str,
-    *,
-    real_wfn: bool = False,
-    spinorial: bool = False,
-    spin_polarized: bool = False,
-    override: str | None = None,
-    k_size: tuple[int, int, int] = (2, 2, 2),
-    plus_U: dict | None = None,
-    polar_z: bool = False,
-) -> dft.System:
-    positions = [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.2, -0.2, 0.0]]
-    if polar_z:
-        # Add an inequivalent apical atom (1 type? Keep z shift to break z->-z & -I):
-        positions = [[0.2, 0.0, 0.1], [0.0, 0.2, 0.1], [-0.2, -0.2, 0.1]]
-    m_init = (
-        [0.0, 0.0, 1.0]
-        if (spinorial and spin_polarized)
-        else (1.0 if spin_polarized else None)
-    )
-    coords = [
-        ["Si", *pos, {} if m_init is None else {"M": m_init}] for pos in positions
-    ]
-    n_bands = 30 if spinorial else 15
-    fillings_cfg: dict = dict(n_bands=n_bands, smearing="Gauss", sigma=0.02)
-    if spin_polarized:
-        fillings_cfg["M"] = [0.0, 0.0, 1.0] if spinorial else 1.0
-    return dft.System(
-        lattice=dict(system=dict(name="hexagonal", a=9.6, c=11.0)),
-        ions=dict(pseudopotentials=upf_file, coordinates=coords),
-        symmetries=({} if override is None else dict(override=override)),
-        electrons=dict(
-            k_mesh=dict(size=(1, 1, 1) if real_wfn else k_size),
-            basis=dict(ke_cutoff=3.0, real_wavefunctions=real_wfn),
-            lcao=dict(n_iterations=0),
-            spinorial=spinorial,
-            spin_polarized=spin_polarized,
-            fillings=fillings_cfg,
-            xc=dict(plus_U={"Si s": 0.1, "Si p": 0.15} if plus_U is None else plus_U),
-        ),
-    )
-
-
-@pytest.mark.mpi_skip
 @pytest.mark.parametrize(
     "real_wfn, spinorial, spin_polarized, relativistic, ultrasoft",
     [
@@ -69,7 +25,7 @@ def _make_system(
     ],
 )
 def test_plus_U_variational_grad(
-    get_test_pseudo: Callable[..., str],
+    make_dft_system: Callable[..., dft.System],
     real_wfn: bool,
     spinorial: bool,
     spin_polarized: bool,
@@ -77,12 +33,22 @@ def test_plus_U_variational_grad(
     ultrasoft: bool,
 ) -> None:
     """Verify DFT+U energy matches 4th-order finite difference against rhoAtom_grad."""
-    upf_file = get_test_pseudo("Si", relativistic=relativistic, ultrasoft=ultrasoft)
-    system = _make_system(
-        upf_file,
-        real_wfn=real_wfn,
+    system = make_dft_system(
+        "D3h_ring",
+        a=9.6,
+        c=11.0,
+        relativistic=relativistic,
+        ultrasoft=ultrasoft,
         spinorial=spinorial,
         spin_polarized=spin_polarized,
+        k_size=(1, 1, 1) if real_wfn else (2, 2, 2),
+        ke_cutoff=3.0,
+        real_wavefunctions=real_wfn,
+        n_bands=30 if spinorial else 15,
+        smearing="Gauss",
+        sigma=0.02,
+        lcao_iterations=0,
+        plus_U={"Si s": 0.1, "Si p": 0.15},
     )
     assert system.ions.has_ultrasoft == ultrasoft
     el = system.electrons
@@ -125,6 +91,13 @@ def test_plus_U_variational_grad(
         E_t = plus_U.rhoAtom_computeU(C0 + (step * h) * dC, el.fillings)
         dE_fd += weight * float(E_t) / h
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-9, atol=1e-11)
+    if rc.n_procs > 1:
+        import torch.distributed as dist
+
+        E_val = float(E0.detach())
+        ref = torch.tensor([E_val], device=rc.device)
+        dist.broadcast(ref, src=0)
+        assert np.isclose(E_val, float(ref.item()), rtol=1e-13, atol=1e-14)
 
     # Check Hermiticity of H_U at fixed potential (evaluated at C0):
     plus_U.rhoAtom_computeU(C0, el.fillings)
@@ -148,6 +121,37 @@ def test_plus_U_variational_grad(
             mapped = D[s].adjoint() @ rho[:, system.symmetries.position_map[s]] @ D[s]
             assert torch.allclose(mapped, rho, atol=1e-12)
 
+    # Check DFT+U forces against 4th-order FD at fixed wavefunctions:
+    C_occ = C0[:, :, :n_bands]
+    ions = system.ions
+    ions.positions.requires_grad_(True)
+    ions.positions.grad = torch.zeros_like(ions.positions)
+    plus_U.rhoAtom_computeU(C0, el.fillings)
+    plus_U.accumulate_geometry_grad(C_occ, wf)
+    assert ions.positions.grad is not None
+    if rc.n_procs > 1:
+        import torch.distributed as dist
+
+        pos_grad_0 = ions.positions.grad.clone()
+        dist.broadcast(pos_grad_0, src=0)
+        assert torch.allclose(ions.positions.grad, pos_grad_0, atol=1e-12)
+
+    torch.manual_seed(7)
+    dx = torch.randn_like(ions.positions)
+    dE_f_analytic = float((ions.positions.grad.detach() * dx).sum())
+    h_pos = 1e-4
+    dE_f_fd = 0.0
+    pos0 = ions.positions.clone()
+    for step, weight in ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12)):
+        ions.positions.data.copy_(pos0 + (step * h_pos) * dx)
+        plus_U._beta_version = -1  # invalidate cached O_psi_U for updated positions
+        E_t = plus_U.rhoAtom_computeU(C0, el.fillings)
+        dE_f_fd += weight * float(E_t.detach()) / h_pos
+    ions.positions.data.copy_(pos0)
+    ions.positions.requires_grad_(False)
+    ions.positions.grad = None
+    assert np.isclose(dE_f_analytic, dE_f_fd, rtol=1e-7, atol=1e-9)
+
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize(
@@ -159,29 +163,29 @@ def test_plus_U_variational_grad(
     ],
 )
 def test_plus_U_ibz_vs_full_bz(
-    get_test_pseudo: Callable[..., str],
+    make_dft_system: Callable[..., dft.System],
     spinorial: bool,
     spin_polarized: bool,
     relativistic: bool,
 ) -> None:
     """Verify IBZ +U (with spatial and k-inversion symmetries) matches full BZ."""
-    upf_file = get_test_pseudo("Si", relativistic=relativistic)
-    # Polar z-shifted triangle breaks spatial inversion so Kmesh uses T-reversal for SpinNone/SpinOrbit:
-    sys_ibz = _make_system(
-        upf_file,
+    # D3h ring lacks spatial inversion so Kmesh uses T-reversal for SpinNone/SpinOrbit:
+    common = dict(
+        a=9.6,
+        c=11.0,
+        relativistic=relativistic,
         spinorial=spinorial,
         spin_polarized=spin_polarized,
         k_size=(2, 2, 2),
-        polar_z=True,
+        ke_cutoff=3.0,
+        n_bands=30 if spinorial else 15,
+        smearing="Gauss",
+        sigma=0.02,
+        lcao_iterations=0,
+        plus_U={"Si s": 0.1, "Si p": 0.15},
     )
-    sys_full = _make_system(
-        upf_file,
-        spinorial=spinorial,
-        spin_polarized=spin_polarized,
-        override="identity",
-        k_size=(2, 2, 2),
-        polar_z=True,
-    )
+    sys_ibz = make_dft_system("D3h_ring", **common)
+    sys_full = make_dft_system("D3h_ring", sym_override="identity", **common)
     # Converge fixed-potential eigenstates from LCAO initialization on a shared
     # atomic potential (symmetrized so coarse-grid XC aliasing matches identically):
     for sys in (sys_ibz, sys_full):
@@ -214,19 +218,18 @@ def test_plus_U_ibz_vs_full_bz(
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("relativistic", [False, True])
 def test_atomic_orbitals_with_overlap(
-    get_test_pseudo: Callable[..., str], relativistic: bool
+    make_dft_system: Callable[..., dft.System], relativistic: bool
 ) -> None:
     """Verify radial Opsi atomic orbitals match plane-wave overlap in large cell."""
-    upf_file = get_test_pseudo("Si", relativistic=relativistic, ultrasoft=True)
-    system = dft.System(
-        lattice=dict(system=dict(name="cubic", a=16.0)),
-        ions=dict(pseudopotentials=upf_file, coordinates=[["Si", 0.0, 0.0, 0.0]]),
-        electrons=dict(
-            k_mesh=dict(size=(1, 1, 1)),
-            basis=dict(ke_cutoff=10.0),
-            lcao=dict(n_iterations=0),
-            spinorial=relativistic,
-        ),
+    system = make_dft_system(
+        "Oh_atom",
+        a=16.0,
+        relativistic=relativistic,
+        ultrasoft=True,
+        spinorial=relativistic,
+        k_size=(1, 1, 1),
+        ke_cutoff=10.0,
+        lcao_iterations=0,
     )
     basis = system.electrons.basis
     psi = system.ions.get_atomic_orbitals(basis)
@@ -236,98 +239,6 @@ def test_atomic_orbitals_with_overlap(
     assert torch.allclose(Opsi_rad.coeff, Opsi_pw.coeff, atol=1e-6)
 
 
-@pytest.mark.mpi_skip
-@pytest.mark.parametrize("ultrasoft", [False, True])
-def test_plus_U_scf(get_test_pseudo: Callable[..., str], ultrasoft: bool) -> None:
-    """Verify end-to-end SCF convergence with DFT+U enabled."""
-    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=ultrasoft)
-    system = _make_system(
-        upf_file,
-        spinorial=False,
-        spin_polarized=True,
-        plus_U={"Si s": 0.1, "Si p": 0.2},
-    )
-    assert system.ions.has_ultrasoft == ultrasoft
-    system.electrons.run(system)
-    assert "U" in system.energy
-    assert float(system.energy["U"]) > 0.0
-
-
-@pytest.mark.mpi
-@pytest.mark.parametrize("ultrasoft", [False, True])
-def test_plus_U_mpi(get_test_pseudo: Callable[..., str], ultrasoft: bool) -> None:
-    """Verify MPI-parallel DFT+U energy and gradient match 4th-order FD."""
-    import torch.distributed as dist
-
-    upf_file = get_test_pseudo("Si", relativistic=False, ultrasoft=ultrasoft)
-    sys_mpi = _make_system(
-        upf_file, spinorial=True, spin_polarized=True, k_size=(2, 2, 2)
-    )
-    el = sys_mpi.electrons
-    plus_U = el.xc.plus_U
-    assert plus_U is not None
-
-    C0 = el.C.clone()
-    C0.randomize(seed=5)
-    dC = el.C.clone()
-    dC.randomize(seed=13)
-    el.fillings.f.fill_(0.5)
-
-    E0 = plus_U.rhoAtom_computeU(C0, el.fillings)
-    HC0 = plus_U.rhoAtom_grad(C0)
-    wf = el.fillings.f * el.basis.w_sk
-    dE_analytic = 2.0 * float(
-        globalreduce.sum(
-            ((dC ^ HC0).wait().diagonal(dim1=-2, dim2=-1) * wf).real,
-            el.kpoints.group,
-        )
-    )
-
-    h = 1e-3
-    dE_fd = 0.0
-    for step, weight in ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12)):
-        E_t = plus_U.rhoAtom_computeU(C0 + (step * h) * dC, el.fillings)
-        dE_fd += weight * float(E_t) / h
-    assert np.isclose(dE_analytic, dE_fd, rtol=1e-9, atol=1e-11)
-
-    E_val = float(E0.item())
-    ref = torch.tensor([E_val], device=rc.device)
-    dist.broadcast(ref, src=0)
-    assert np.isclose(E_val, float(ref.item()), rtol=1e-13, atol=1e-14)
-    for term in plus_U.terms:
-        assert term.rho_atom is not None
-        assert torch.allclose(term.rho_atom, term.rho_atom.adjoint(), atol=1e-13)
-
-    # Check MPI-parallel DFT+U forces against 4th-order FD at fixed wavefunctions:
-    C_occ = C0[:, :, : el.fillings.n_bands]
-    wf = el.fillings.f * el.basis.w_sk
-    ions = sys_mpi.ions
-    ions.positions.requires_grad_(True)
-    ions.positions.grad = torch.zeros_like(ions.positions)
-    plus_U.rhoAtom_computeU(C0, el.fillings)
-    plus_U.accumulate_geometry_grad(C_occ, wf)
-    assert ions.positions.grad is not None
-    pos_grad_0 = ions.positions.grad.clone()
-    dist.broadcast(pos_grad_0, src=0)
-    assert torch.allclose(ions.positions.grad, pos_grad_0, atol=1e-12)
-
-    torch.manual_seed(7)
-    dx = torch.randn_like(ions.positions)
-    dE_f_analytic = float((ions.positions.grad.detach() * dx).sum())
-    dE_f_fd = 0.0
-    pos0 = ions.positions.clone()
-    for step, weight in ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12)):
-        ions.positions.data.copy_(pos0 + (step * h) * dx)
-        plus_U._beta_version = -1  # invalidate cached O_psi_U for updated positions
-        E_t = plus_U.rhoAtom_computeU(C0, el.fillings)
-        dE_f_fd += weight * float(E_t) / h
-    ions.positions.data.copy_(pos0)
-    ions.positions.requires_grad_(False)
-    ions.positions.grad = None
-    assert np.isclose(dE_f_analytic, dE_f_fd, rtol=1e-7, atol=1e-9)
-
-
-@pytest.mark.mpi_skip
 @pytest.mark.parametrize(
     "real_wfn, spinorial, spin_polarized, relativistic, ultrasoft",
     [
@@ -338,7 +249,7 @@ def test_plus_U_mpi(get_test_pseudo: Callable[..., str], ultrasoft: bool) -> Non
     ],
 )
 def test_plus_U_forces_stress(
-    get_test_pseudo: Callable[..., str],
+    make_dft_system: Callable[..., dft.System],
     real_wfn: bool,
     spinorial: bool,
     spin_polarized: bool,
@@ -346,43 +257,24 @@ def test_plus_U_forces_stress(
     ultrasoft: bool,
 ) -> None:
     """Verify DFT+U forces and stresses match central finite differences."""
-    upf_file = get_test_pseudo("Si", relativistic=relativistic, ultrasoft=ultrasoft)
-    positions = [[0.15, 0.05, 0.02], [-0.08, 0.22, -0.04], [-0.21, -0.17, 0.09]]
-    m_init = (
-        [0.0, 0.0, 1.0]
-        if (spinorial and spin_polarized)
-        else (1.0 if spin_polarized else None)
-    )
-    coords = [["Si", *p, {} if m_init is None else {"M": m_init}] for p in positions]
-    n_bands = 30 if spinorial else 15
-    fillings_cfg: dict = dict(n_bands=n_bands, smearing="Gauss", sigma=0.02)
-    if spin_polarized:
-        fillings_cfg["M"] = [0.0, 0.0, 1.0] if spinorial else 1.0
-    system = dft.System(
-        lattice=dict(
-            system=dict(
-                name="triclinic",
-                a=7.5,
-                b=8.0,
-                c=8.5,
-                alpha=1.45,
-                beta=1.60,
-                gamma=1.70,
-            ),
-            compute_stress=True,
-        ),
-        ions=dict(pseudopotentials=upf_file, coordinates=coords),
-        electrons=dict(
-            k_mesh=dict(size=(1, 1, 1) if real_wfn else (2, 2, 2)),
-            basis=dict(ke_cutoff=8.0, real_wavefunctions=real_wfn),
-            spinorial=spinorial,
-            spin_polarized=spin_polarized,
-            fillings=fillings_cfg,
-            xc=dict(plus_U={"Si s": 0.25, "Si p": 0.40}),
-            scf=dict(energy_threshold=1e-10, residual_threshold=1e-9),
-        ),
+    system = make_dft_system(
+        "C1_triclinic",
+        relativistic=relativistic,
+        ultrasoft=ultrasoft,
+        spinorial=spinorial,
+        spin_polarized=spin_polarized,
+        compute_stress=True,
+        k_size=(1, 1, 1) if real_wfn else (2, 2, 2),
+        ke_cutoff=8.0,
+        real_wavefunctions=real_wfn,
+        n_bands=30 if spinorial else 15,
+        smearing="Gauss",
+        sigma=0.02,
+        plus_U={"Si s": 0.25, "Si p": 0.40},
+        scf=dict(energy_threshold=1e-10, residual_threshold=1e-9),
     )
     system.run()
+    assert float(system.energy["U"]) > 0.0
     ions = system.ions
     lattice = system.lattice
     forces0 = ions.forces.clone()
