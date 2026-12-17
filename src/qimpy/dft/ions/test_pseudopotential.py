@@ -1,32 +1,29 @@
-import os
+from collections.abc import Callable
+import sys
 
-import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 
-from qimpy import rc
+from qimpy import rc, log
 from qimpy.io import log_config
 from qimpy.math import RadialFunction
 from . import Pseudopotential
 
-# Get list of filenames to test load:
-ps_path = os.getenv("QIMPY_PSEUDOPOTENTIAL_TEST_PATH", "")
-ps_names = os.getenv("QIMPY_PSEUDOPOTENTIAL_TEST_NAMES", "H").split() if ps_path else []
-ps_filenames = [os.path.join(ps_path, ps_name) for ps_name in ps_names]
-
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("filename", ps_filenames)
-def test_pseudopotential(filename: str) -> None:
-    plot_pseudopotential(filename)
-
-
-@pytest.mark.mpi_skip
-@pytest.mark.parametrize("filename", ps_filenames)
-def test_augmentation_data(filename: str) -> None:
-    """Check selection rules and sum rules in ultrasoft data."""
+@pytest.mark.parametrize("element", ["H", "O", "Si", "Ag"])
+@pytest.mark.parametrize("relativistic", [False, True])
+@pytest.mark.parametrize("ultrasoft", [False, True])
+def test_augmentation_data(
+    get_test_pseudo: Callable[..., str],
+    element: str,
+    relativistic: bool,
+    ultrasoft: bool,
+) -> None:
+    """Check selection rules and sum rules in bundled pseudopotential data."""
+    filename = get_test_pseudo(element, relativistic=relativistic, ultrasoft=ultrasoft)
     ps = Pseudopotential(filename)
     if not ps.is_ultrasoft:
         assert (ps.Q is None) and (ps.q is None) and (ps.Q_pair is None)
@@ -52,6 +49,8 @@ def test_augmentation_data(filename: str) -> None:
 
 
 def plot_pseudopotential(filename: str) -> None:
+    import matplotlib.pyplot as plt
+
     ps = Pseudopotential(filename)
     for plot_func in (plot_local, plot_projectors, plot_orbitals):
         plt.figure()
@@ -60,10 +59,12 @@ def plot_pseudopotential(filename: str) -> None:
 
 def plot_local(ps: Pseudopotential) -> None:
     """Plot local potential and densities."""
+    import matplotlib.pyplot as plt
+
     r = ps.r.to(rc.cpu)
     plt.title(f"{ps.element} density/potential")
     plt.plot(r, ps.rho_atom.f.to(rc.cpu)[0], label=r"$\rho_{\mathrm{atom}}(r)$")
-    if hasattr(ps, "nCore"):
+    if hasattr(ps, "n_core"):
         plt.plot(r, ps.n_core.f.to(rc.cpu)[0], label=r"$n_{\mathrm{core}}(r)$")
     plt.plot(r, r * ps.Vloc.f.to(rc.cpu)[0], label=r"$r V_{\mathrm{loc}}(r)$")
     plt.xlabel(r"$r$")
@@ -73,6 +74,8 @@ def plot_local(ps: Pseudopotential) -> None:
 
 def plot_projectors(ps: Pseudopotential) -> None:
     """Plot projectors."""
+    import matplotlib.pyplot as plt
+
     r = ps.r.to(rc.cpu)
     plt.title(f"{ps.element} projectors")
     for i, beta_i in enumerate(ps.beta.f.to(rc.cpu)):
@@ -85,6 +88,8 @@ def plot_projectors(ps: Pseudopotential) -> None:
 
 def plot_orbitals(ps: Pseudopotential) -> None:
     """Plot projectors."""
+    import matplotlib.pyplot as plt
+
     r = ps.r.to(rc.cpu)
     plt.title(f"{ps.element} orbitals")
     for i, psi_i in enumerate(ps.psi.f.to(rc.cpu)):
@@ -96,13 +101,14 @@ def plot_orbitals(ps: Pseudopotential) -> None:
 
 
 def main():
+    import matplotlib.pyplot as plt
+
     log_config()
     rc.init()
+    ps_filenames = sys.argv[1:]
     if not ps_filenames:
-        print("""
-            Specify environment variables QIMPY_PSEUDOPOTENTIAL_TEST_PATH
-            and QIMPY_PSEUDOPOTENTIAL_TEST_NAMES to select pseudos to plot.
-            """)
+        log.info("Specify one or more pseudopotential filenames on the command line.")
+        return
     if rc.is_head:
         for ps_filename in ps_filenames:
             plot_pseudopotential(ps_filename)
