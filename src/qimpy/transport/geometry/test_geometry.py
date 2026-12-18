@@ -5,7 +5,7 @@ import torch.distributed as dist
 
 from qimpy import rc, log
 from qimpy.io import log_config
-from qimpy.mpi import globalreduce, get_process_grid
+from qimpy.mpi import globalreduce, ProcessGrid
 from .. import Transport
 from ..material import FermiCircle
 from . import Geometry, Mesh
@@ -13,7 +13,7 @@ from . import Geometry, Mesh
 
 def make_geometry(geometry_kwargs: dict, fermi_circle_kwargs: dict) -> Geometry:
     """Create Geometry and FermiSurface (without Transport), for single step tests."""
-    process_grid = get_process_grid("rk", (-1, 1))
+    process_grid = ProcessGrid("rk", (-1, 1))
     material = FermiCircle(**fermi_circle_kwargs, process_grid=process_grid)
     return Geometry(**geometry_kwargs, material=material, process_grid=process_grid)
 

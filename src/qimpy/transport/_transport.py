@@ -1,6 +1,6 @@
 from qimpy import log, TreeNode
 from qimpy.io import CheckpointPath, Checkpoint, CheckpointContext
-from qimpy.mpi import ProcessGrid, get_process_grid
+from qimpy.mpi import ProcessGrid
 from qimpy.profiler import stopwatch
 from .geometry import Geometry
 from .material import Material, FermiCircle
@@ -61,7 +61,7 @@ class Transport(TreeNode):
             auto-determined based on number of tasks available to split along them.
             Default: all process grid dimensions are auto-determined."""
         super().__init__()
-        self.process_grid = get_process_grid("rk", process_grid_shape)
+        self.process_grid = ProcessGrid("rk", process_grid_shape)
         self.process_grid.provide_n_tasks("k", 1)  # prefer r-split if unspecified
         # Set in and out checkpoints:
         checkpoint_in = CheckpointPath()

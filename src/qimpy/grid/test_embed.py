@@ -4,7 +4,7 @@ import torch
 
 from qimpy import rc
 from qimpy.io import log_config
-from qimpy.mpi import get_process_grid
+from qimpy.mpi import ProcessGrid
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from . import Grid, FieldR, Embedder
@@ -53,7 +53,7 @@ def main():
     log_config()
     rc.init()
 
-    process_grid = get_process_grid("r", None)
+    process_grid = ProcessGrid("r", None)
     shape = (24, 24, 126)
     lattice = Lattice(
         system=dict(name="tetragonal", a=3.3, c=15.1),

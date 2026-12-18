@@ -6,7 +6,7 @@ import pytest
 
 from qimpy import log, rc
 from qimpy.io import log_config
-from qimpy.mpi import get_process_grid
+from qimpy.mpi import ProcessGrid
 from qimpy.transport.material import FermiCircle
 
 pytestmark = pytest.mark.mpi_skip  # All tests in this module are serial
@@ -19,7 +19,7 @@ def get_fermi_circle(**kwargs) -> FermiCircle:
     kwargs.setdefault("vF", 0.8)
     kwargs.setdefault("dk_r", 0.1)
     kwargs.setdefault("T", kwargs["vF"] * kwargs["dk_r"])
-    return FermiCircle(**kwargs, process_grid=get_process_grid("rk", (1, 1)))
+    return FermiCircle(**kwargs, process_grid=ProcessGrid("rk", (1, 1)))
 
 
 def test_contact_n_r_equivalence() -> None:

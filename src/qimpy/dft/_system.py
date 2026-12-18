@@ -5,7 +5,7 @@ import torch
 
 from qimpy import rc, log, TreeNode, Energy
 from qimpy.io import Checkpoint, CheckpointPath
-from qimpy.mpi import ProcessGrid, get_process_grid
+from qimpy.mpi import ProcessGrid
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid
@@ -86,7 +86,7 @@ class System(TreeNode):
             auto-determined based on number of tasks available to split along them.
             Default: all process grid dimensions are auto-determined."""
         super().__init__()
-        self.process_grid = get_process_grid("rkb", process_grid_shape)
+        self.process_grid = ProcessGrid("rkb", process_grid_shape)
         # Set in and out checkpoints:
         checkpoint_in = CheckpointPath()
         if checkpoint is not None:

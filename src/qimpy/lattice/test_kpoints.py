@@ -5,7 +5,7 @@ import torch
 
 from qimpy import dft, rc
 from qimpy.conftest import CrystalGeometry
-from qimpy.mpi import get_process_grid
+from qimpy.mpi import ProcessGrid
 from qimpy.symmetries import Symmetries
 from . import Kmesh, Lattice
 
@@ -54,7 +54,7 @@ def test_kmesh_reduction(
     """Verify standard k-mesh IBZ reduction, weights, and symmetry maps."""
     lattice = Lattice(system=system)
     sym = Symmetries(lattice=lattice)
-    pgrid = get_process_grid("kb", (-1, 1))
+    pgrid = ProcessGrid("kb", (-1, 1))
     kmesh = Kmesh(
         process_grid=pgrid, symmetries=sym, lattice=lattice, size=size, offset=offset
     )
@@ -68,10 +68,10 @@ def test_kmesh_inversion() -> None:
     lattice = CrystalGeometry.build("Oh_cubic").lattice
     # Identity-only and polar non-centrosymmetric groups lack spatial inversion:
     sym_id = Symmetries(lattice=lattice, override="identity")
-    pgrid = get_process_grid("kb", (-1, 1))
+    process_grid = ProcessGrid("kb", (-1, 1))
 
     k_inv = Kmesh(
-        process_grid=pgrid,
+        process_grid=process_grid,
         symmetries=sym_id,
         lattice=lattice,
         size=(4, 4, 4),
@@ -83,7 +83,7 @@ def test_kmesh_inversion() -> None:
     _check_kmesh_invariants(k_inv, sym_id)
 
     k_no_inv = Kmesh(
-        process_grid=pgrid,
+        process_grid=process_grid,
         symmetries=sym_id,
         lattice=lattice,
         size=(4, 4, 4),
@@ -95,7 +95,7 @@ def test_kmesh_inversion() -> None:
 
     # Shifted offset breaking -k inversion must fall back to full 64 points:
     k_shift = Kmesh(
-        process_grid=pgrid,
+        process_grid=process_grid,
         symmetries=sym_id,
         lattice=lattice,
         size=(4, 4, 4),
@@ -113,7 +113,7 @@ def test_kmesh_inversion() -> None:
     )
     assert sym_polar.i_inv == []
     k_pol = Kmesh(
-        process_grid=pgrid,
+        process_grid=process_grid,
         symmetries=sym_polar,
         lattice=geom_polar.lattice,
         size=(4, 4, 4),
@@ -134,12 +134,12 @@ def test_kmesh_subgroup_incommensurate() -> None:
         lattice=Lattice(system=dict(name="tetragonal", a=5.0, c=6.0))
     )
     # Swap axes to align unique axis along x by comparing against tetragonal on (6, 6, 4):
-    pgrid = get_process_grid("kb", (-1, 1))
+    process_grid = ProcessGrid("kb", (-1, 1))
     k_sub = Kmesh(
-        process_grid=pgrid, symmetries=sym_cubic, lattice=lattice, size=(6, 6, 4)
+        process_grid=process_grid, symmetries=sym_cubic, lattice=lattice, size=(6, 6, 4)
     )
     k_ref = Kmesh(
-        process_grid=pgrid,
+        process_grid=process_grid,
         symmetries=sym_tetra_x,
         lattice=Lattice(system=dict(name="tetragonal", a=5.0, c=6.0)),
         size=(6, 6, 4),
@@ -155,9 +155,9 @@ def test_kmesh_scalar_size_and_offset_types() -> None:
     """Verify scalar supercell size respects periodicity and integer offset works."""
     lattice = Lattice(system=dict(name="cubic", a=5.0), periodic=(True, True, False))
     sym = Symmetries(lattice=lattice)
-    pgrid = get_process_grid("kb", (-1, 1))
+    process_grid = ProcessGrid("kb", (-1, 1))
     kmesh = Kmesh(
-        process_grid=pgrid,
+        process_grid=process_grid,
         symmetries=sym,
         lattice=lattice,
         size=12.0,
@@ -196,11 +196,11 @@ def test_electrons_spinorial_inversion() -> None:
     assert len(sys_sv.electrons.kpoints.k) == 64
 
     # Direct Kmesh with use_inversion=True must be rejected in SpinVector mode:
-    pgrid = get_process_grid("kb", (-1, 1))
+    process_grid = ProcessGrid("kb", (-1, 1))
     lat_obj = Lattice(system=dict(name="cubic", a=6.0))
     sym_id = Symmetries(lattice=lat_obj, override="identity")
     k_bad = Kmesh(
-        process_grid=pgrid,
+        process_grid=process_grid,
         symmetries=sym_id,
         lattice=lat_obj,
         size=(4, 4, 4),
@@ -208,7 +208,7 @@ def test_electrons_spinorial_inversion() -> None:
     )
     with pytest.raises(ValueError):
         dft.electrons.Electrons(
-            process_grid=pgrid,
+            process_grid=process_grid,
             lattice=lat_obj,
             ions=dft.ions.Ions(lattice=lat_obj),
             symmetries=sym_id,

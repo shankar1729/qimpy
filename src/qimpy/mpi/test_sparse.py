@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from qimpy import rc
-from . import TaskDivision, get_process_grid, DistributedSparseMatrix
+from . import TaskDivision, ProcessGrid, DistributedSparseMatrix
 
 
 @pytest.mark.parametrize(
@@ -14,7 +14,7 @@ def test_sparse(
 ) -> None:
     # Construct copied and distributed version of same random sparse matrix:
     torch.manual_seed(0)
-    process_grid = get_process_grid("r", (-1,))
+    process_grid = ProcessGrid("r", (-1,))
     rows = torch.randint(n_rows, size=(n_non_zero,), device=rc.device)
     cols = torch.randint(n_cols, size=(n_non_zero,), device=rc.device)
     values = torch.randn(n_non_zero, device=rc.device)

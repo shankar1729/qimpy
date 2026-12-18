@@ -141,7 +141,11 @@ class Basis(TreeNode):
         if self.real_wavefunctions:
             if n_spinor == 2:
                 raise ValueError(
-                    "real-wavefunctions not compatible" " with spinorial calculations"
+                    "real-wavefunctions not compatible with spinorial calculations"
+                )
+            if kpoints.division.n_procs > 1:
+                raise ValueError(
+                    "real-wavefunctions not compatible with k-point parallelization"
                 )
             if kpoints.k.norm().item():  # i.e. not all k = 0 (Gamma)
                 raise ValueError(

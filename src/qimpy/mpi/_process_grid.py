@@ -67,22 +67,18 @@ class ProcessGrid:
         self.shape[dim] = n_procs_dim[-1]
         self._check_report()
 
-    @functools.cache
     def get_submesh(self, dim_names: str) -> dist.DeviceMesh:
         """Get device mesh with a subset of dimensions."""
-        return self.device_mesh[tuple(dim_names)]
+        assert self.is_resolved
+        return _get_submesh(self.dim_names, tuple(self.shape.tolist()), dim_names)
 
-    @functools.cache
     def get_group(self, dim_names: str) -> dist.ProcessGroup:
         """Get communicator for a hyper-plane spanning `dim_names`.
         The resulting communicator will connect processes whose index in
         the process grid only varies along dimensions within `dim_names`.
         All dimensions should be fully resolved before getting any groups."""
         assert self.is_resolved
-        if len(dim_names) == 1:
-            return self.device_mesh.get_group(dim_names[0])
-        else:
-            return self.get_submesh(dim_names)._flatten().get_group(0)
+        return _get_group(self.dim_names, tuple(self.shape.tolist()), dim_names)
 
     def _check_report(self) -> None:
         """Check known dimensions and report current state.
@@ -97,10 +93,8 @@ class ProcessGrid:
         # Initialize the device mesh if all dimensions are resolved:
         self.is_resolved = n_unknown == 0
         if self.is_resolved:
-            self.device_mesh = dist.init_device_mesh(
-                rc.device.type,
-                self.shape.tolist(),
-                mesh_dim_names=tuple(self.dim_names),
+            self.device_mesh = _get_device_mesh(
+                self.dim_names, tuple(self.shape.tolist())
             )
 
     def _fill_unkwown(self, shape: np.ndarray) -> tuple[np.ndarray, int]:
@@ -130,6 +124,24 @@ class ProcessGrid:
 
 
 @functools.cache
-def get_process_grid(dim_names: str, shape: tuple[int, ...] | None) -> ProcessGrid:
-    """Cached process grid creation, especially useful for test routines."""
-    return ProcessGrid(dim_names, shape)
+def _get_device_mesh(dim_names: str, shape: tuple[int, ...]) -> dist.DeviceMesh:
+    """Cache `DeviceMesh` by resolved `(dim_names, shape)`."""
+    return dist.init_device_mesh(
+        rc.device.type, list(shape), mesh_dim_names=tuple(dim_names)
+    )
+
+
+@functools.cache
+def _get_submesh(
+    dim_names: str, shape: tuple[int, ...], sub_dim_names: str
+) -> dist.DeviceMesh:
+    return _get_device_mesh(dim_names, shape)[tuple(sub_dim_names)]
+
+
+@functools.cache
+def _get_group(
+    dim_names: str, shape: tuple[int, ...], sub_dim_names: str
+) -> dist.ProcessGroup:
+    if len(sub_dim_names) == 1:
+        return _get_device_mesh(dim_names, shape).get_group(sub_dim_names[0])
+    return _get_submesh(dim_names, shape, sub_dim_names)._flatten().get_group(0)
