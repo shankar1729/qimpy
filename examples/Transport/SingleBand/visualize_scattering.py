@@ -1,15 +1,13 @@
 import torch
 import numpy as np
-import pytest
 
 from qimpy import rc, log
 from qimpy.io import log_config
 from qimpy.mpi import ProcessGrid
-from . import SingleBand
+from qimpy.transport.material.single_band import SingleBand
 
 
-@pytest.mark.skip
-def test_scatter():
+def visualize_scatter():
     process_grid = ProcessGrid("rk", (-1, 1))
     vF = 0.375  # Graphene Fermi velocity
     material = SingleBand(
@@ -31,7 +29,7 @@ def test_scatter():
     f += torch.diag(df)
 
     # Compute rate of change of occupations and various moments
-    f_dot = material.rho_dot(f, 0.0, 0)
+    f_dot = material.rho_dot(f, 0.0)
     tau_inv_ee = -torch.diag(f_dot) / df
     N_dot = f_dot.sum(dim=1).abs().sum().item()
     E_dot = (f_dot @ material.E.flatten()).abs().sum().item()
@@ -82,4 +80,4 @@ def test_scatter():
 if __name__ == "__main__":
     log_config()
     rc.init()
-    test_scatter()
+    visualize_scatter()

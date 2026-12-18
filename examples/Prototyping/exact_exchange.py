@@ -1,3 +1,5 @@
+import sys
+
 import torch
 import torch.distributed as dist
 import numpy as np
@@ -140,17 +142,9 @@ def ExchangeSpherical_calc(Rc: float, k: torch.Tensor, Gbasis: torch.Tensor):
 
 def main():
     log_config()
-    input_dict = dict(
-        checkpoint="/home/mkelley/RPI/Software/QimPy/tests/exchange/timing/Si.h5"
-    )
-    # input_dict = dict(checkpoint="/home/mkelley/RPI/Software/QimPy/tests/exchange/water.h5")
-    sys = System(process_grid_shape=[-1, -1, -1], **input_dict)
-    # sys = System(process_grid_shape=[1, 2, 3], **input_dict)
-    # pg = sys.process_grid
-    # print(pg.n_procs, pg.dim_names, pg.shape)
-    # exit()
-
-    ExactExchangeEval(sys)
+    input_dict = dict(checkpoint=sys.argv[1])
+    system = System(process_grid_shape=[-1, -1, -1], **input_dict)
+    ExactExchangeEval(system)
     StopWatch.print_stats()
 
 

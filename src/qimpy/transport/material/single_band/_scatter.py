@@ -66,7 +66,7 @@ class Scatter(TreeNode):
 
         # Initialize scattering operator
         log.info("\n--- Initializing Scatter operator ---")
-        assert single_band.comm.size == 1  # MPI over k not yet supported
+        assert single_band.group.size() == 1  # MPI over k not yet supported
         kmesh = torch.tensor(single_band.kmesh, device=rc.device)
         k = single_band.k  # may need to pass in k_all later for MPI support
         E = single_band.E  # may need E_all for MPI

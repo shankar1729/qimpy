@@ -7,7 +7,7 @@ import numpy as np
 from qimpy import rc
 from qimpy.io import log_config
 from . import Grid, FieldType, Field, FieldR, FieldH, FieldC, FieldG
-from .test_common import get_sequential_grid, get_parallel_grid, get_reference_field
+from .conftest import get_sequential_grid, get_parallel_grid, get_reference_field
 
 
 def get_test_field(cls: Type[FieldType], grid: Grid) -> Field[Any]:

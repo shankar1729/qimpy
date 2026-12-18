@@ -7,7 +7,7 @@ from qimpy.io import log_config
 from qimpy.mpi import ProcessGrid
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
-from . import Grid, FieldR, Embedder
+from qimpy.grid import Grid, FieldR, Embedder
 
 
 def check_embed(grid: Grid) -> None:
