@@ -5,14 +5,15 @@ import torch
 
 from . import FieldType
 from .conftest import get_parallel_grid, get_reference_field
-from .test_fft import get_shape_batch_field_combinations
+from .test_fft import get_shape_batch_field_combinations, get_shape_batch_field_ids
+
+_FIELD_COMBINATIONS = get_shape_batch_field_combinations(include_tilde=False)
+_FIELD_IDS = get_shape_batch_field_ids(_FIELD_COMBINATIONS)
 
 
-@pytest.mark.parametrize(
-    "shape, n_batch, cls", get_shape_batch_field_combinations(include_tilde=False)
-)
+@pytest.mark.parametrize("shape, n_batch, cls", _FIELD_COMBINATIONS, ids=_FIELD_IDS)
 def test_parseval(
-    shape: Sequence[int], n_batch: Sequence[int], cls: Type[FieldType], n_repeat=0
+    shape: Sequence[int], n_batch: Sequence[int], cls: Type[FieldType]
 ) -> None:
     grid = get_parallel_grid(shape)
     field = get_reference_field(cls, grid, n_batch)
@@ -22,11 +23,9 @@ def test_parseval(
     assert (result - result_tilde).norm() < 1e-8 * result.norm()
 
 
-@pytest.mark.parametrize(
-    "shape, n_batch, cls", get_shape_batch_field_combinations(include_tilde=False)
-)
+@pytest.mark.parametrize("shape, n_batch, cls", _FIELD_COMBINATIONS, ids=_FIELD_IDS)
 def test_integral(
-    shape: Sequence[int], n_batch: Sequence[int], cls: Type[FieldType], n_repeat=0
+    shape: Sequence[int], n_batch: Sequence[int], cls: Type[FieldType]
 ) -> None:
     grid = get_parallel_grid(shape)
     field = get_reference_field(cls, grid, n_batch)

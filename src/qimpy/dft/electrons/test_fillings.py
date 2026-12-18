@@ -18,7 +18,9 @@ def get_smear_test_inputs() -> tuple[torch.Tensor, float, float, float]:
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("smearing_func", _smearing_funcs.values())
+@pytest.mark.parametrize(
+    "smearing_func", _smearing_funcs.values(), ids=_smearing_funcs.keys()
+)
 def test_f_eig(smearing_func: SmearingFunc) -> None:
     """Check df/deig consistency with f."""
     eig, mu, sigma, deig = get_smear_test_inputs()
@@ -29,7 +31,9 @@ def test_f_eig(smearing_func: SmearingFunc) -> None:
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("smearing_func", _smearing_funcs.values())
+@pytest.mark.parametrize(
+    "smearing_func", _smearing_funcs.values(), ids=_smearing_funcs.keys()
+)
 def test_S(smearing_func: SmearingFunc) -> None:
     """Check S consistency with f: dS/df = 2(eig - mu)/sigma."""
     eig, mu, sigma, deig = get_smear_test_inputs()

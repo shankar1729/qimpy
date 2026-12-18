@@ -8,6 +8,7 @@ from . import TaskDivision, ProcessGrid, DistributedSparseMatrix
 @pytest.mark.parametrize(
     "n_rows, n_cols, n_non_zero, n_batch",
     [(40, 32, 53, ()), (28, 19, 11, (5,)), (15, 37, 67, (3, 4))],
+    ids=["40x32", "28x19-(5)", "15x37-(3,4)"],
 )
 def test_sparse(
     n_rows: int, n_cols: int, n_non_zero: int, n_batch: tuple[int, ...]

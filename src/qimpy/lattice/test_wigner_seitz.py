@@ -20,7 +20,11 @@ def get_test_lattices() -> Sequence[tuple[torch.Tensor, int, int, int]]:
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("v_basis, n_faces, n_edges, n_vertices", get_test_lattices())
+@pytest.mark.parametrize(
+    "v_basis, n_faces, n_edges, n_vertices",
+    get_test_lattices(),
+    ids=["sc", "fcc", "bcc", "triclinic"],
+)
 def test_wigner_seitz(
     v_basis: torch.Tensor, n_faces: int, n_edges: int, n_vertices: int
 ) -> None:

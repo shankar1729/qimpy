@@ -32,8 +32,15 @@ def get_shape_field_combinations() -> Sequence[tuple[Sequence[int], Type]]:
     return [(shape, field_type) for shape in shapes for field_type in field_types]
 
 
+_SHAPE_FIELD_COMBINATIONS = get_shape_field_combinations()
+_SHAPE_FIELD_IDS = [
+    f"{'x'.join(map(str, shape))}-{cls.__name__}"
+    for shape, cls in _SHAPE_FIELD_COMBINATIONS
+]
+
+
 @pytest.mark.mpi
-@pytest.mark.parametrize("shape, cls", get_shape_field_combinations())
+@pytest.mark.parametrize("shape, cls", _SHAPE_FIELD_COMBINATIONS, ids=_SHAPE_FIELD_IDS)
 def test_scatter_gather(shape: Sequence[int], cls: Type[FieldType]) -> None:
     """Check scatter and gather for grids of same shape."""
     # Create sequential and parallel grids of same shape:

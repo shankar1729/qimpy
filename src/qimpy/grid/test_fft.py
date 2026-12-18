@@ -24,9 +24,23 @@ def get_shape_batch_field_combinations(
     ]
 
 
+def get_shape_batch_field_ids(
+    combinations: Sequence[tuple[Sequence[int], Sequence[int], Type]],
+) -> list[str]:
+    return [
+        f"{'x'.join(map(str, shape))}-{'x'.join(map(str, n_batch)) or 'scalar'}-{cls.__name__}"
+        for shape, n_batch, cls in combinations
+    ]
+
+
+_FFT_COMBINATIONS = get_shape_batch_field_combinations(include_tilde=True)
+
+
 @pytest.mark.mpi
 @pytest.mark.parametrize(
-    "shape, n_batch, cls", get_shape_batch_field_combinations(include_tilde=True)
+    "shape, n_batch, cls",
+    _FFT_COMBINATIONS,
+    ids=get_shape_batch_field_ids(_FFT_COMBINATIONS),
 )
 def test_fft(
     shape: Sequence[int], n_batch: Sequence[int], cls: Type[FieldType], n_repeat=0

@@ -1,82 +1,95 @@
+from __future__ import annotations
+from collections.abc import Callable
+
 import pytest
 import torch
 
 from qimpy.dft import System
 
 
-@pytest.mark.parametrize(
-    "system_name",
-    [
-        "system_Si",
-        "system_Si_perturbed",
-        "system_Si_k_parallel_only",
-        "system_Si_mgga_U",
-    ],
-)
-def test_stress(system_name: str, request) -> None:
-    system: System = request.getfixturevalue(system_name)
-    lattice = system.lattice
-    lattice.compute_stress = True
-    system.run()
-    assert lattice.grad is not None
-
-    # Generate a commensurate perturbation:
-    torch.manual_seed(0)
-    strain = system.symmetries.symmetrize_matrix(torch.rand_like(lattice.grad))
-    dRbasis = strain @ lattice.Rbasis
-    print(lattice.grad)
-
-    def step(scale: float) -> float:
-        lattice.update(lattice.Rbasis + scale * dRbasis, report_change=False)
-        system.coulomb.update_lattice_dependent()
-        system.energy.clear()
-        system.ions.update(system)
-        system.electrons.C = system.electrons.C.orthonormalize()
-        system.electrons.update(system)
-        return float(system.energy)
-
-    dE_analytic = float((lattice.grad.detach() * strain).sum())
-    DELTA = 5.0e-4
-    E_plus = step(DELTA)
-    E_minus = step(-2 * DELTA)
-    dE_numerical = (E_plus - E_minus) / (2 * DELTA)
+def _check_central_diff(
+    step_fn: Callable[[float], float],
+    delta: float,
+    dE_analytic: float,
+    label: str,
+) -> None:
+    """Compare analytic directional derivative against 2nd-order central difference."""
+    dE_numerical = (step_fn(delta) - step_fn(-delta)) / (2 * delta)
     dE_ratio = dE_analytic / dE_numerical
-    print(f"{system_name}: dE_ratio: {dE_ratio:.8f}")
+    print(f"{label}: dE_ratio: {dE_ratio:.8f}")
     assert abs(dE_ratio - 1.0) < 1e-3
 
 
 @pytest.mark.parametrize(
-    "system_name", ["system_Si_perturbed", "system_Si_mgga_U", "system_H2O"]
+    "system_name, check_stress, check_forces",
+    [
+        ("system_Si", True, False),
+        ("system_Si_perturbed", True, True),
+        ("system_Si_k_parallel_only", True, False),
+        ("system_Si_mgga_U", True, True),
+        ("system_H2O", False, True),
+    ],
+    ids=[
+        "Si",
+        "Si_perturbed",
+        "Si_k_parallel_only",
+        "Si_mgga_U",
+        "H2O",
+    ],
 )
-def test_forces(system_name: str, request) -> None:
+def test_derivatives_grad_geom(
+    system_name: str, check_stress: bool, check_forces: bool, request
+) -> None:
+    """Check SCF forces and stresses against 2nd-order finite differences."""
     system: System = request.getfixturevalue(system_name)
     lattice = system.lattice
     ions = system.ions
+    if check_stress:
+        lattice.compute_stress = True
     system.run()
 
-    # Generate a commensurate perturbation:
-    torch.manual_seed(0)
-    dr = (
-        system.symmetries.symmetrize_forces(
-            torch.randn_like(ions.positions) @ lattice.Rbasis
-        )
-        @ lattice.invRbasis
-    )  # Cartesian displacements
-    dx = dr @ lattice.invRbasis.T  # Fractional displacements
+    C0 = system.electrons.C.clone()
+    pos0 = ions.positions.clone()
+    Rbasis0 = lattice.Rbasis.clone()
+    DELTA = 5.0e-4
 
-    def step(scale: float) -> float:
-        ions.positions += scale * dx
+    def eval_energy() -> float:
         system.energy.clear()
         system.ions.update(system)
-        system.electrons.C = system.electrons.C.orthonormalize()
+        system.electrons.C = C0.orthonormalize()
         system.electrons.update(system)
         return float(system.energy)
 
-    dE_analytic = -float((ions.forces * dr).sum())
-    DELTA = 5.0e-4
-    E_plus = step(DELTA)
-    E_minus = step(-2 * DELTA)
-    dE_numerical = (E_plus - E_minus) / (2 * DELTA)
-    dE_ratio = dE_analytic / dE_numerical
-    print(f"{system_name}: dE_ratio: {dE_ratio:.8f}")
-    assert abs(dE_ratio - 1.0) < 1e-3
+    if check_forces:
+        torch.manual_seed(0)
+        dr = (
+            system.symmetries.symmetrize_forces(
+                torch.randn_like(ions.positions) @ lattice.Rbasis
+            )
+            @ lattice.invRbasis
+        )  # Cartesian displacements
+        dx = dr @ lattice.invRbasis.T  # Fractional displacements
+
+        def step_pos(scale: float) -> float:
+            ions.positions.copy_(pos0 + scale * dx)
+            return eval_energy()
+
+        dE_analytic = -float((ions.forces * dr).sum())
+        _check_central_diff(step_pos, DELTA, dE_analytic, f"{system_name} forces")
+        if check_stress:
+            ions.positions.copy_(pos0)
+
+    if check_stress:
+        assert lattice.grad is not None
+        torch.manual_seed(0)
+        strain = system.symmetries.symmetrize_matrix(torch.rand_like(lattice.grad))
+        dRbasis = strain @ Rbasis0
+        print(lattice.grad)
+
+        def step_lat(scale: float) -> float:
+            lattice.update(Rbasis0 + scale * dRbasis, report_change=False)
+            system.coulomb.update_lattice_dependent()
+            return eval_energy()
+
+        dE_analytic = float((lattice.grad.detach() * strain).sum())
+        _check_central_diff(step_lat, DELTA, dE_analytic, f"{system_name} stress")

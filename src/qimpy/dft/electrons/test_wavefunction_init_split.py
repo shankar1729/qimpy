@@ -63,13 +63,16 @@ parameter_combinations = [
     (dict(real=False, spinorial=False, polarized=False), 128, 16, 96),
     (dict(real=False, spinorial=True, polarized=False), 64, 0, 64),
 ]
+parameter_ids = ["real-polarized", "complex", "spinorial"]
 
 # Combinations with system, n_bands alone:
 system_band_combinations = [combination[:2] for combination in parameter_combinations]
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("sys_args, n_bands, b_start, b_stop", parameter_combinations)
+@pytest.mark.parametrize(
+    "sys_args, n_bands, b_start, b_stop", parameter_combinations, ids=parameter_ids
+)
 def test_split_bands_inverse(
     sys_args: dict, n_bands: int, b_start: int, b_stop: int
 ) -> None:
@@ -82,7 +85,9 @@ def test_split_bands_inverse(
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("sys_args, n_bands, b_start, b_stop", parameter_combinations)
+@pytest.mark.parametrize(
+    "sys_args, n_bands, b_start, b_stop", parameter_combinations, ids=parameter_ids
+)
 def test_split_basis_inverse(
     sys_args: dict, n_bands: int, b_start: int, b_stop: int
 ) -> None:
@@ -95,7 +100,9 @@ def test_split_basis_inverse(
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("sys_args, n_bands, b_start, b_stop", parameter_combinations)
+@pytest.mark.parametrize(
+    "sys_args, n_bands, b_start, b_stop", parameter_combinations, ids=parameter_ids
+)
 def test_random_equiv(sys_args: dict, n_bands: int, b_start: int, b_stop: int) -> None:
     """Check that randomization is consistent between different splits."""
     system = make_system(**sys_args)
@@ -105,7 +112,9 @@ def test_random_equiv(sys_args: dict, n_bands: int, b_start: int, b_stop: int) -
     assert (Cg - Cb.split_basis().wait()).norm() < 1e-8
 
 
-@pytest.mark.parametrize("sys_args, n_bands", system_band_combinations)
+@pytest.mark.parametrize(
+    "sys_args, n_bands", system_band_combinations, ids=parameter_ids
+)
 def test_orthonormalize(sys_args: dict, n_bands: int) -> None:
     system = make_system(**sys_args)
     C = get_Cg(system, n_bands).orthonormalize()
