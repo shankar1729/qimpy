@@ -7,6 +7,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import dft, rc
+from qimpy.conftest import check_derivative
 from qimpy.mpi import globalreduce
 
 _VARIANTS = [
@@ -58,12 +59,14 @@ def test_plus_U_grad_elec(
     )
 
     # 4th-order finite difference along C0 + t * dC:
-    h = 1e-3
-    dE_fd = 0.0
-    for step, weight in ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12)):
-        E_t = plus_U.rhoAtom_computeU(C0 + (step * h) * dC, el.fillings)
-        dE_fd += weight * float(E_t) / h
-    assert np.isclose(dE_analytic, dE_fd, rtol=1e-9, atol=1e-11)
+    check_derivative(
+        lambda delta: plus_U.rhoAtom_computeU(C0 + delta, el.fillings),
+        dC,
+        1e-3,
+        dE_analytic,
+        rtol=1e-9,
+        atol=1e-11,
+    )
     if rc.n_procs > 1:
         E_val = float(E0.detach())
         ref = torch.tensor([E_val], device=rc.device)
@@ -119,30 +122,25 @@ def test_plus_U_grad_geom(
     )
 
     if rc.n_procs > 1:
-        import torch.distributed as dist
-
         for grad in (ions.positions.grad, lattice.grad):
             grad0 = grad.clone()
             dist.broadcast(grad0, src=0)
             assert torch.allclose(grad, grad0, atol=1e-12)
-
-    h = 1e-4
-    fd4 = ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12))
 
     # Forces vs 4th-order FD:
     torch.manual_seed(7)
     dx = torch.randn_like(ions.positions)
     dE_f_analytic = float((ions.positions.grad.detach() * dx).sum())
     pos0 = ions.positions.clone()
-    dE_f_fd = 0.0
-    for step, weight in fd4:
-        ions.positions.data.copy_(pos0 + (step * h) * dx)
+
+    def eval_pos(delta: torch.Tensor) -> torch.Tensor:
+        ions.positions.data.copy_(pos0 + delta)
         plus_U._beta_version = -1
-        E_t = plus_U.rhoAtom_computeU(C0, el.fillings)
-        dE_f_fd += weight * float(E_t.detach()) / h
+        return plus_U.rhoAtom_computeU(C0, el.fillings)
+
+    check_derivative(eval_pos, dx, 1e-4, dE_f_analytic, rtol=1e-7, atol=1e-9)
     ions.positions.data.copy_(pos0)
     plus_U._beta_version = -1
-    assert np.isclose(dE_f_analytic, dE_f_fd, rtol=1e-7, atol=1e-9)
 
     # Stress vs 4th-order FD (include 1/sqrt(volume) term handled by eig*I in SCF):
     torch.manual_seed(11)
@@ -153,17 +151,17 @@ def test_plus_U_grad_geom(
         strain.trace()
     )
     R0 = lattice.Rbasis.clone()
-    dE_s_fd = 0.0
-    for step, weight in fd4:
-        lattice.update(R0 + (step * h) * dRbasis, report_change=False)
+
+    def eval_lat(delta: torch.Tensor) -> torch.Tensor:
+        lattice.update(R0 + delta, report_change=False)
         plus_U._beta_version = -1
-        E_t = plus_U.rhoAtom_computeU(C0, el.fillings)
-        dE_s_fd += weight * float(E_t.detach()) / h
+        return plus_U.rhoAtom_computeU(C0, el.fillings)
+
+    check_derivative(eval_lat, dRbasis, 1e-4, dE_s_analytic, rtol=1e-7, atol=1e-9)
     lattice.update(R0, report_change=False)
     ions.positions.requires_grad_(False)
     ions.positions.grad = None
     lattice.requires_grad_(False, clear=True)
-    assert np.isclose(dE_s_analytic, dE_s_fd, rtol=1e-7, atol=1e-9)
 
 
 @pytest.mark.mpi_skip

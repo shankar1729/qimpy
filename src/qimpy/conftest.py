@@ -1,8 +1,10 @@
 from __future__ import annotations
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 import warnings
 
+import numpy as np
 import pytest
 import torch
 
@@ -46,6 +48,26 @@ def pytest_collection_modifyitems(config, items):
 
 def pytest_configure(config):
     warnings.filterwarnings("ignore", message=".*Sparse.*")
+
+
+def check_derivative(
+    calc_energy: Callable[[Any], float | torch.Tensor],
+    direction: Any,
+    step: float,
+    dE_analytic: float,
+    *,
+    rtol: float = 1e-8,
+    atol: float = 1e-10,
+) -> None:
+    """Assert 4th-order finite-difference derivative matches `dE_analytic`.
+    Evaluates `calc_energy((scale * step) * direction)` across the 4-point stencil.
+    """
+    dE_fd = 0.0
+    for scale, weight in ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12)):
+        E_t = calc_energy((scale * step) * direction)
+        dE_fd += weight * float(E_t.detach() if isinstance(E_t, torch.Tensor) else E_t)
+    dE_fd /= step
+    assert np.isclose(dE_analytic, dE_fd, rtol=rtol, atol=atol)
 
 
 @dataclass

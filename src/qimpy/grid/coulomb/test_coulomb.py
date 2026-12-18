@@ -5,6 +5,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc
+from qimpy.conftest import check_derivative
 from qimpy.io import log_config
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
@@ -104,12 +105,11 @@ def test_embed_kernel_stress(periodic: tuple[bool, bool, bool]) -> None:
             if periodic[i] != periodic[j]:
                 strain[i, j] = 0.0
 
-    eps = 1e-5
-    dE_a = float((stress * (eps * strain)).sum())
-    dR = eps * (strain @ lattice.Rbasis)
-    dE_fd = 0.0
-    for scale, weight in ((-2, 1 / 12), (-1, -2 / 3), (+1, +2 / 3), (+2, -1 / 12)):
-        lat_s = Lattice(Rbasis=lattice.Rbasis + (scale * dR), periodic=periodic)
+    dE_a = float((stress * strain).sum())
+    dR = strain @ lattice.Rbasis
+
+    def eval_stress(delta: torch.Tensor) -> float:
+        lat_s = Lattice(Rbasis=lattice.Rbasis + delta, periodic=periodic)
         g_s = Grid(
             lattice=lat_s,
             symmetries=Symmetries(lattice=lat_s),
@@ -117,13 +117,13 @@ def test_embed_kernel_stress(periodic: tuple[bool, bool, bool]) -> None:
             group=None,
         )
         c_s = Coulomb(grid=g_s, embed=True)
-        E_s = (
+        return (
             float(FieldH(g_s, data=rho1.data) ^ c_s.kernel(FieldH(g_s, data=rho2.data)))
             / lat_s.volume
             * lattice.volume
         )
-        dE_fd += weight * E_s
-    assert abs(dE_a - dE_fd) < 1e-8 * abs(dE_fd)
+
+    check_derivative(eval_stress, dR, 1e-5, dE_a, rtol=1e-8, atol=0.0)
 
 
 @pytest.mark.mpi

@@ -4,6 +4,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc
+from qimpy.conftest import check_derivative
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid, FieldR, FieldH
@@ -57,26 +58,33 @@ def test_periodic_ewald(net_charge: float) -> None:
     E = float(coul.ewald(pos, Z))
 
     rng = torch.Generator(device=rc.device).manual_seed(42)
-    dx = 1e-4 * torch.empty_like(pos).normal_(generator=rng)
+    dx = torch.empty_like(pos).normal_(generator=rng)
     dE_force_a = float((pos.grad.detach() * dx).sum())
     strain = _periodic_test_strain(rng)
-    eps = 1e-5
-    dE_stress_a = float((lattice.grad.detach() * (eps * strain)).sum())
+    dE_stress_a = float((lattice.grad.detach() * strain).sum())
 
     pos_d = pos.detach()
     lattice.requires_grad_(False, clear=True)
-    fd4 = ((-2, 1 / 12), (-1, -2 / 3), (+1, +2 / 3), (+2, -1 / 12))
-    dE_force_fd = sum(
-        weight * float(coul.ewald(pos_d + scale * dx, Z)) for scale, weight in fd4
+    check_derivative(
+        lambda delta: coul.ewald(pos_d + delta, Z),
+        dx,
+        1e-4,
+        dE_force_a,
+        rtol=1e-10,
+        atol=1e-10,
     )
-    assert abs(dE_force_a - dE_force_fd) < 1e-10 * max(abs(dE_force_fd), 1.0)
 
-    dR = eps * (strain @ lattice.Rbasis)
-    dE_stress_fd = 0.0
-    for scale, weight in fd4:
-        lat_s = Lattice(Rbasis=lattice.Rbasis + (scale * dR), periodic=lattice.periodic)
-        dE_stress_fd += weight * float(EwaldPeriodic(lat_s, 3)(pos_d, Z))
-    assert abs(dE_stress_a - dE_stress_fd) < 1e-10 * max(abs(dE_stress_fd), 1.0)
+    dR = strain @ lattice.Rbasis
+    check_derivative(
+        lambda delta: EwaldPeriodic(
+            Lattice(Rbasis=lattice.Rbasis + delta, periodic=lattice.periodic), 3
+        )(pos_d, Z),
+        dR,
+        1e-5,
+        dE_stress_a,
+        rtol=1e-10,
+        atol=1e-10,
+    )
 
     # Energy must be independent of Ewald width (controlled by n_ions):
     assert abs(E - float(EwaldPeriodic(lattice, 20)(pos_d, Z))) < 1e-12
@@ -125,12 +133,11 @@ def test_periodic_kernel_stress() -> None:
 
     rng = torch.Generator(device=rc.device).manual_seed(123)
     strain = _periodic_test_strain(rng)
-    eps = 1e-5
-    dE_a = float((stress * (eps * strain)).sum())
-    dR = eps * (strain @ lattice.Rbasis)
-    dE_fd = 0.0
-    for scale, weight in ((-2, 1 / 12), (-1, -2 / 3), (+1, +2 / 3), (+2, -1 / 12)):
-        lat_s = Lattice(Rbasis=lattice.Rbasis + (scale * dR), periodic=lattice.periodic)
+    dE_a = float((stress * strain).sum())
+    dR = strain @ lattice.Rbasis
+
+    def eval_stress(delta: torch.Tensor) -> float:
+        lat_s = Lattice(Rbasis=lattice.Rbasis + delta, periodic=lattice.periodic)
         g_s = Grid(
             lattice=lat_s,
             symmetries=Symmetries(lattice=lat_s),
@@ -138,13 +145,13 @@ def test_periodic_kernel_stress() -> None:
             group=None,
         )
         c_s = Coulomb(grid=g_s)
-        E_s = (
+        return (
             float(FieldH(g_s, data=rho1.data) ^ c_s.kernel(FieldH(g_s, data=rho2.data)))
             / lat_s.volume
             * lattice.volume
         )
-        dE_fd += weight * E_s
-    assert abs(dE_a - dE_fd) < 1e-8 * abs(dE_fd)
+
+    check_derivative(eval_stress, dR, 1e-5, dE_a, rtol=1e-8, atol=0.0)
 
 
 @pytest.mark.mpi_skip
