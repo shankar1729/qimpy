@@ -186,6 +186,20 @@ def system_Si_k_parallel_only(make_dft_system: Callable[..., System]) -> System:
 
 
 @pytest.fixture
+def system_Si_mgga_U(make_dft_system: Callable[..., System]) -> System:
+    return make_dft_system(
+        "Fd3m_diamond",
+        delta=0.01,
+        ultrasoft=False,
+        spin_polarized=True,
+        ke_cutoff=10.0,
+        functional="mgga-tpss",
+        plus_U={"Si s": 0.25, "Si p": 0.40},
+        scf=dict(energy_threshold=1e-10, residual_threshold=1e-9),
+    )
+
+
+@pytest.fixture
 def system_H2O(test_pseudo_dir: Path) -> System:
     psp_filenames = [
         _resolve_test_pseudo(test_pseudo_dir, symbol, ultrasoft=True) for symbol in "OH"

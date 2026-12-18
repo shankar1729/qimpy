@@ -5,7 +5,13 @@ from qimpy.dft import System
 
 
 @pytest.mark.parametrize(
-    "system_name", ["system_Si", "system_Si_perturbed", "system_Si_k_parallel_only"]
+    "system_name",
+    [
+        "system_Si",
+        "system_Si_perturbed",
+        "system_Si_k_parallel_only",
+        "system_Si_mgga_U",
+    ],
 )
 def test_stress(system_name: str, request) -> None:
     system: System = request.getfixturevalue(system_name)
@@ -39,7 +45,9 @@ def test_stress(system_name: str, request) -> None:
     assert abs(dE_ratio - 1.0) < 1e-3
 
 
-@pytest.mark.parametrize("system_name", ["system_Si_perturbed", "system_H2O"])
+@pytest.mark.parametrize(
+    "system_name", ["system_Si_perturbed", "system_Si_mgga_U", "system_H2O"]
+)
 def test_forces(system_name: str, request) -> None:
     system: System = request.getfixturevalue(system_name)
     lattice = system.lattice

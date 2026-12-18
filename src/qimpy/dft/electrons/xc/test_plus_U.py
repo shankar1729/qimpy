@@ -4,69 +4,42 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
 
 from qimpy import dft, rc
 from qimpy.mpi import globalreduce
 
+_VARIANTS = [
+    "real",
+    "complex",
+    "polarized",
+    "spinorial",
+    "spinorial-rel",
+    "spinorial-polarized",
+    "spinorial-polarized-rel",
+    "uspp",
+    "spinorial-rel-uspp",
+    "spinorial-polarized-rel-uspp",
+]
 
-@pytest.mark.parametrize(
-    "variant",
-    [
-        "real",
-        "complex",
-        "polarized",
-        "spinorial",
-        "spinorial-polarized",
-        "spinorial-rel",
-        "spinorial-polarized-rel",
-        "uspp",
-        "spinorial-rel-uspp",
-        "spinorial-polarized-rel-uspp",
-    ],
-)
-def test_plus_U_variational_grad(
+
+@pytest.mark.parametrize("variant", _VARIANTS)
+def test_plus_U_grad_elec(
     make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
     """Verify DFT+U energy matches 4th-order finite difference against rhoAtom_grad."""
     tags = variant.split("-")
-    real_wfn = "real" in tags
     spinorial = "spinorial" in tags
-    spin_polarized = "polarized" in tags
     relativistic = "rel" in tags
-    ultrasoft = "uspp" in tags
-    system = make_dft_system(
-        "D3h_ring",
-        a=9.6,
-        c=11.0,
-        relativistic=relativistic,
-        ultrasoft=ultrasoft,
-        spinorial=spinorial,
-        spin_polarized=spin_polarized,
-        k_size=(1, 1, 1) if real_wfn else (2, 2, 2),
-        ke_cutoff=3.0,
-        real_wavefunctions=real_wfn,
-        n_bands=30 if spinorial else 15,
-        smearing="Gauss",
-        sigma=0.02,
-        lcao_iterations=0,
-        plus_U={"Si s": 0.1, "Si p": 0.15},
-    )
-    assert system.ions.has_ultrasoft == ultrasoft
+    system, C0, wf = _make_plus_U_state(make_dft_system, variant)
     el = system.electrons
     plus_U = el.xc.plus_U
     assert plus_U is not None
 
-    C0 = el.C.clone()
-    C0.randomize()
     n_bands = el.fillings.n_bands
     assert C0.n_bands() == n_bands
     dC = el.C.clone()
     dC.randomize(seed=99)
-
-    rng = torch.Generator().manual_seed(42)
-    el.fillings.f = torch.rand(
-        el.fillings.f.shape, dtype=torch.double, generator=rng
-    ).to(rc.device)
 
     E0 = plus_U.rhoAtom_computeU(C0, el.fillings)
     HC0 = plus_U.rhoAtom_grad(C0)
@@ -77,7 +50,6 @@ def test_plus_U_variational_grad(
     assert C_extra.n_bands() == n_bands + 2
 
     # Analytic directional derivative: dE = 2 Re sum_{s, k, b} w_{sk} f_{skb} <dC | HC>
-    wf = el.fillings.f * el.basis.w_sk
     dE_analytic = 2.0 * float(
         globalreduce.sum(
             ((dC ^ HC0).wait().diagonal(dim1=-2, dim2=-1) * wf).real,
@@ -93,8 +65,6 @@ def test_plus_U_variational_grad(
         dE_fd += weight * float(E_t) / h
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-9, atol=1e-11)
     if rc.n_procs > 1:
-        import torch.distributed as dist
-
         E_val = float(E0.detach())
         ref = torch.tensor([E_val], device=rc.device)
         dist.broadcast(ref, src=0)
@@ -122,36 +92,78 @@ def test_plus_U_variational_grad(
             mapped = D[s].adjoint() @ rho[:, system.symmetries.position_map[s]] @ D[s]
             assert torch.allclose(mapped, rho, atol=1e-12)
 
-    # Check DFT+U forces against 4th-order FD at fixed wavefunctions:
-    C_occ = C0[:, :, :n_bands]
+
+@pytest.mark.parametrize("variant", _VARIANTS)
+def test_plus_U_grad_geom(
+    make_dft_system: Callable[..., dft.System], variant: str
+) -> None:
+    """Verify fixed-wavefunction DFT+U forces and stresses match 4th-order FD."""
+    system, C0, wf = _make_plus_U_state(make_dft_system, variant, compute_stress=True)
+    el = system.electrons
+    plus_U = el.xc.plus_U
+    assert plus_U is not None
+
     ions = system.ions
+    lattice = system.lattice
     ions.positions.requires_grad_(True)
     ions.positions.grad = torch.zeros_like(ions.positions)
+    lattice.requires_grad_(True, clear=True)
+
     plus_U.rhoAtom_computeU(C0, el.fillings)
-    plus_U.accumulate_geometry_grad(C_occ, wf)
+    plus_U.accumulate_geometry_grad(C0[:, :, : el.fillings.n_bands], wf)
     assert ions.positions.grad is not None
+    assert lattice.grad is not None
+    tr_U_rho = sum(
+        plus_U._w_spin * float(torch.einsum("samM, saMm ->", U_r, r).real.detach())
+        for r, U_r in zip(plus_U.rho_atom, plus_U.U_rho)
+    )
+
     if rc.n_procs > 1:
         import torch.distributed as dist
 
-        pos_grad_0 = ions.positions.grad.clone()
-        dist.broadcast(pos_grad_0, src=0)
-        assert torch.allclose(ions.positions.grad, pos_grad_0, atol=1e-12)
+        for grad in (ions.positions.grad, lattice.grad):
+            grad0 = grad.clone()
+            dist.broadcast(grad0, src=0)
+            assert torch.allclose(grad, grad0, atol=1e-12)
 
+    h = 1e-4
+    fd4 = ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12))
+
+    # Forces vs 4th-order FD:
     torch.manual_seed(7)
     dx = torch.randn_like(ions.positions)
     dE_f_analytic = float((ions.positions.grad.detach() * dx).sum())
-    h_pos = 1e-4
-    dE_f_fd = 0.0
     pos0 = ions.positions.clone()
-    for step, weight in ((-2, 1 / 12), (-1, -2 / 3), (1, 2 / 3), (2, -1 / 12)):
-        ions.positions.data.copy_(pos0 + (step * h_pos) * dx)
-        plus_U._beta_version = -1  # invalidate cached O_psi_U for updated positions
+    dE_f_fd = 0.0
+    for step, weight in fd4:
+        ions.positions.data.copy_(pos0 + (step * h) * dx)
+        plus_U._beta_version = -1
         E_t = plus_U.rhoAtom_computeU(C0, el.fillings)
-        dE_f_fd += weight * float(E_t.detach()) / h_pos
+        dE_f_fd += weight * float(E_t.detach()) / h
     ions.positions.data.copy_(pos0)
+    plus_U._beta_version = -1
+    assert np.isclose(dE_f_analytic, dE_f_fd, rtol=1e-7, atol=1e-9)
+
+    # Stress vs 4th-order FD (include 1/sqrt(volume) term handled by eig*I in SCF):
+    torch.manual_seed(11)
+    strain = torch.randn_like(lattice.grad)
+    strain = system.symmetries.symmetrize_matrix(0.5 * (strain + strain.T))
+    dRbasis = strain @ lattice.Rbasis
+    dE_s_analytic = float((lattice.grad.detach() * strain).sum()) - tr_U_rho * float(
+        strain.trace()
+    )
+    R0 = lattice.Rbasis.clone()
+    dE_s_fd = 0.0
+    for step, weight in fd4:
+        lattice.update(R0 + (step * h) * dRbasis, report_change=False)
+        plus_U._beta_version = -1
+        E_t = plus_U.rhoAtom_computeU(C0, el.fillings)
+        dE_s_fd += weight * float(E_t.detach()) / h
+    lattice.update(R0, report_change=False)
     ions.positions.requires_grad_(False)
     ions.positions.grad = None
-    assert np.isclose(dE_f_analytic, dE_f_fd, rtol=1e-7, atol=1e-9)
+    lattice.requires_grad_(False, clear=True)
+    assert np.isclose(dE_s_analytic, dE_s_fd, rtol=1e-7, atol=1e-9)
 
 
 @pytest.mark.mpi_skip
@@ -237,19 +249,12 @@ def test_atomic_orbitals_with_overlap(
     assert torch.allclose(Opsi_rad.coeff, Opsi_pw.coeff, atol=1e-6)
 
 
-@pytest.mark.parametrize(
-    "variant",
-    [
-        "real",
-        "polarized-uspp",
-        "spinorial-uspp",
-        "spinorial-polarized-rel-uspp",
-    ],
-)
-def test_plus_U_forces_stress(
-    make_dft_system: Callable[..., dft.System], variant: str
-) -> None:
-    """Verify DFT+U forces and stresses match central finite differences."""
+def _make_plus_U_state(
+    make_dft_system: Callable[..., dft.System],
+    variant: str,
+    *,
+    compute_stress: bool = False,
+) -> tuple[dft.System, dft.electrons.Wavefunction, torch.Tensor]:
     tags = variant.split("-")
     real_wfn = "real" in tags
     spinorial = "spinorial" in tags
@@ -257,64 +262,30 @@ def test_plus_U_forces_stress(
     relativistic = "rel" in tags
     ultrasoft = "uspp" in tags
     system = make_dft_system(
-        "C1_triclinic",
+        "D3h_ring",
+        a=9.6,
+        c=11.0,
         relativistic=relativistic,
         ultrasoft=ultrasoft,
         spinorial=spinorial,
         spin_polarized=spin_polarized,
-        compute_stress=True,
+        compute_stress=compute_stress,
         k_size=(1, 1, 1) if real_wfn else (2, 2, 2),
-        ke_cutoff=8.0,
+        ke_cutoff=3.0,
         real_wavefunctions=real_wfn,
         n_bands=30 if spinorial else 15,
         smearing="Gauss",
         sigma=0.02,
-        plus_U={"Si s": 0.25, "Si p": 0.40},
-        scf=dict(energy_threshold=1e-10, residual_threshold=1e-9),
+        lcao_iterations=0,
+        plus_U={"Si s": 0.1, "Si p": 0.15},
     )
-    system.run()
-    assert float(system.energy["U"]) > 0.0
-    ions = system.ions
-    lattice = system.lattice
-    forces0 = ions.forces.clone()
-    assert lattice.grad is not None
-    stress0 = lattice.grad.clone()
-
-    torch.manual_seed(0)
-    dr = (
-        system.symmetries.symmetrize_forces(
-            torch.randn_like(ions.positions) @ lattice.Rbasis
-        )
-        @ lattice.invRbasis
-    )
-    dx = dr @ lattice.invRbasis.T
-
-    def step_pos(scale: float) -> float:
-        ions.positions += scale * dx
-        system.energy.clear()
-        ions.update(system)
-        system.electrons.C = system.electrons.C.orthonormalize()
-        system.electrons.update(system)
-        return float(system.energy)
-
-    dE_force_a = -float((forces0 * dr).sum())
-    delta = 5.0e-4
-    dE_force_n = (step_pos(delta) - step_pos(-2 * delta)) / (2 * delta)
-    step_pos(delta)  # restore positions
-    assert abs(dE_force_a / dE_force_n - 1.0) < 1e-3
-
-    strain = system.symmetries.symmetrize_matrix(torch.rand_like(stress0))
-    dRbasis = strain @ lattice.Rbasis
-
-    def step_lat(scale: float) -> float:
-        lattice.update(lattice.Rbasis + scale * dRbasis, report_change=False)
-        system.coulomb.update_lattice_dependent()
-        system.energy.clear()
-        ions.update(system)
-        system.electrons.C = system.electrons.C.orthonormalize()
-        system.electrons.update(system)
-        return float(system.energy)
-
-    dE_stress_a = float((stress0.detach() * strain).sum())
-    dE_stress_n = (step_lat(delta) - step_lat(-2 * delta)) / (2 * delta)
-    assert abs(dE_stress_a / dE_stress_n - 1.0) < 1e-3
+    assert system.ions.has_ultrasoft == ultrasoft
+    el = system.electrons
+    C0 = el.C.clone()
+    C0.randomize()
+    rng = torch.Generator().manual_seed(42)
+    el.fillings.f = torch.rand(
+        el.fillings.f.shape, dtype=torch.double, generator=rng
+    ).to(rc.device)
+    wf = el.fillings.f * el.basis.w_sk
+    return system, C0, wf
