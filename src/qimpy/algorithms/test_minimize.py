@@ -32,10 +32,11 @@ class RandomFunction(Minimize[FieldR]):  # type: ignore
             group=dist.group.WORLD,
             checkpoint_in=checkpoint_in,
             name="TestMinimize",
-            n_iterations=100,
+            n_iterations=200,
             energy_threshold=1e-9,
             extra_thresholds={"|grad|": 1e-8},
             n_consecutive=1,
+            converge_on="all",
             method=method,
         )
         lattice = Lattice(system=dict(name="Orthorhombic", a=10.0, b=1.0, c=1.0))
@@ -105,8 +106,6 @@ class RandomFunction(Minimize[FieldR]):  # type: ignore
 
 @pytest.mark.parametrize("n_dim, method", [(10, "cg"), (100, "cg"), (100, "l-bfgs")])
 def test_minimize(n_dim: int, method: str):
-    n_dim = 100
-    method = "cg"
     rf = RandomFunction(n_dim=n_dim, method=method)
     E = float(rf.minimize())
     assert abs(E - rf.E0) < (n_dim * rf.energy_threshold)
