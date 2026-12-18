@@ -41,7 +41,7 @@ def _wire_test_strain(i_dir: int, rng: torch.Generator) -> torch.Tensor:
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("i_dir", [0, 1, 2])
-@pytest.mark.parametrize("analytic", [False, True])
+@pytest.mark.parametrize("analytic", [False, True], ids=["numeric", "analytic"])
 def test_wire_ewald(i_dir: int, analytic: bool) -> None:
     """Verify 1D Ewald energy, forces, and stress."""
     lattice = _wire_test_lattice(i_dir)
@@ -129,7 +129,7 @@ def test_wire_ewald_exact() -> None:
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("i_dir", [0, 1, 2])
-@pytest.mark.parametrize("analytic", [False, True])
+@pytest.mark.parametrize("analytic", [False, True], ids=["numeric", "analytic"])
 def test_wire_kernel_stress(i_dir: int, analytic: bool) -> None:
     """Verify KernelWire and KernelCylindrical stress against finite differences."""
     lattice = _wire_test_lattice(i_dir)
@@ -226,7 +226,7 @@ def test_wire_kernel_ewald_consistency() -> None:
 
 @pytest.mark.mpi
 @pytest.mark.parametrize("i_dir", [0, 1, 2])
-@pytest.mark.parametrize("analytic", [False, True])
+@pytest.mark.parametrize("analytic", [False, True], ids=["numeric", "analytic"])
 def test_wire_mpi(i_dir: int, analytic: bool) -> None:
     """Verify MPI-distributed wire kernels match sequential versions."""
     lattice = _wire_test_lattice(i_dir)

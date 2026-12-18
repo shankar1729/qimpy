@@ -51,6 +51,7 @@ def _embed_gaussian(grid: Grid, pos: torch.Tensor, w: float = 0.35) -> torch.Ten
 @pytest.mark.parametrize(
     "periodic",
     [(True, True, False), (False, False, True), (False, False, False)],
+    ids=["slab", "wire", "isolated"],
 )
 def test_embed_kernel_ewald_consistency(periodic: tuple[bool, bool, bool]) -> None:
     """Verify KernelEmbed energy matches Ewald for localized Gaussians."""
@@ -79,6 +80,7 @@ def test_embed_kernel_ewald_consistency(periodic: tuple[bool, bool, bool]) -> No
 @pytest.mark.parametrize(
     "periodic",
     [(True, True, False), (False, False, True), (False, False, False)],
+    ids=["slab", "wire", "isolated"],
 )
 def test_embed_kernel_stress(periodic: tuple[bool, bool, bool]) -> None:
     """Verify KernelEmbed stress against finite differences for localized fields."""
@@ -128,6 +130,7 @@ def test_embed_kernel_stress(periodic: tuple[bool, bool, bool]) -> None:
 @pytest.mark.parametrize(
     "periodic",
     [(True, True, False), (False, False, True), (False, False, False)],
+    ids=["slab", "wire", "isolated"],
 )
 def test_embed_mpi(periodic: tuple[bool, bool, bool]) -> None:
     """Verify MPI-distributed KernelEmbed matches sequential version."""

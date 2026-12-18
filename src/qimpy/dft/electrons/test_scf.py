@@ -54,7 +54,9 @@ def test_scf_variable_ops() -> None:
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("mix_density", [True, False])
+@pytest.mark.parametrize(
+    "mix_density", [True, False], ids=["mix_density", "mix_potential"]
+)
 def test_scf_kinetic_mixing(
     make_dft_system: Callable[..., dft.System], mix_density: bool
 ) -> None:
@@ -87,7 +89,9 @@ def test_scf_kinetic_mixing(
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("mix_density", [True, False])
+@pytest.mark.parametrize(
+    "mix_density", [True, False], ids=["mix_density", "mix_potential"]
+)
 def test_scf_atomic_mixing(
     make_dft_system: Callable[..., dft.System], mix_density: bool
 ) -> None:
@@ -124,7 +128,9 @@ def test_scf_atomic_mixing(
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("mix_density", [True, False])
+@pytest.mark.parametrize(
+    "mix_density", [True, False], ids=["mix_density", "mix_potential"]
+)
 def test_scf_unconverged_consistent(
     make_dft_system: Callable[..., dft.System], mix_density: bool
 ) -> None:

@@ -94,7 +94,7 @@ def test_isolated_ewald() -> None:
 
 
 @pytest.mark.mpi_skip
-@pytest.mark.parametrize("analytic", [False, True])
+@pytest.mark.parametrize("analytic", [False, True], ids=["numeric", "analytic"])
 def test_isolated_kernel_stress(analytic: bool) -> None:
     """Verify KernelIsolated and KernelSpherical stress against finite differences."""
     lattice = _isolated_test_lattice()
@@ -193,7 +193,7 @@ def test_isolated_kernel_ewald_consistency() -> None:
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("analytic", [False, True])
+@pytest.mark.parametrize("analytic", [False, True], ids=["numeric", "analytic"])
 def test_isolated_mpi(analytic: bool) -> None:
     """Verify MPI-distributed isolated kernels match sequential versions."""
     lattice = _isolated_test_lattice()

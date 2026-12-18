@@ -88,7 +88,7 @@ def test_linear_field(N: int) -> None:
 
 @pytest.mark.parametrize("n_r", [1, 4])
 @pytest.mark.parametrize("specularity", [0.0, 0.5, 1.0])
-@pytest.mark.parametrize("contacted", [False, True])
+@pytest.mark.parametrize("contacted", [False, True], ids=["uncontacted", "contacted"])
 def test_charge_conservation(n_r: int, specularity: float, contacted: bool) -> None:
     vertices, segments = random_polygon(5)
     poly_kwargs = dict(vertices=vertices, segments=segments, contacts={}, max_area=0.01)

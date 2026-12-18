@@ -14,15 +14,14 @@ from . import Pseudopotential
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("element", ["H", "O", "Si", "Ag"])
-@pytest.mark.parametrize("relativistic", [False, True])
-@pytest.mark.parametrize("ultrasoft", [False, True])
+@pytest.mark.parametrize("variant", ["nc", "rel-nc", "uspp", "rel-uspp"])
 def test_augmentation_data(
-    get_test_pseudo: Callable[..., str],
-    element: str,
-    relativistic: bool,
-    ultrasoft: bool,
+    get_test_pseudo: Callable[..., str], element: str, variant: str
 ) -> None:
     """Check selection rules and sum rules in bundled pseudopotential data."""
+    tags = variant.split("-")
+    relativistic = "rel" in tags
+    ultrasoft = "uspp" in tags
     filename = get_test_pseudo(element, relativistic=relativistic, ultrasoft=ultrasoft)
     ps = Pseudopotential(filename)
     if not ps.is_ultrasoft:

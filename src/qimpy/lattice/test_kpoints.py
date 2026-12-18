@@ -44,6 +44,7 @@ def _check_kmesh_invariants(kmesh: Kmesh, sym: Symmetries) -> None:
         (dict(name="cubic", a=5.0), (4, 4, 4), (0.5, 0.5, 0.5), 4),
         (dict(name="hexagonal", a=4.0, c=6.0), (6, 6, 4), (0.0, 0.0, 0.0), 21),
     ],
+    ids=["cubic-gamma", "cubic-shifted", "hexagonal"],
 )
 def test_kmesh_reduction(
     system: dict,
@@ -54,9 +55,13 @@ def test_kmesh_reduction(
     """Verify standard k-mesh IBZ reduction, weights, and symmetry maps."""
     lattice = Lattice(system=system)
     sym = Symmetries(lattice=lattice)
-    pgrid = ProcessGrid("kb", (-1, 1))
+    process_grid = ProcessGrid("kb", (-1, 1))
     kmesh = Kmesh(
-        process_grid=pgrid, symmetries=sym, lattice=lattice, size=size, offset=offset
+        process_grid=process_grid,
+        symmetries=sym,
+        lattice=lattice,
+        size=size,
+        offset=offset,
     )
     assert len(kmesh.k) == expected_nk
     _check_kmesh_invariants(kmesh, sym)

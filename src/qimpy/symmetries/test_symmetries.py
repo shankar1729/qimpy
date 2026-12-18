@@ -41,6 +41,17 @@ from ._positions import _wrap
             2,
         ),
     ],
+    ids=[
+        "cubic-3d",
+        "cubic-slab",
+        "cubic-wire",
+        "cubic-0d",
+        "tetragonal",
+        "orthorhombic",
+        "hexagonal-3d",
+        "hexagonal-slab",
+        "triclinic",
+    ],
 )
 def test_point_group_lattices(
     system: dict, periodic: tuple[bool, bool, bool], expected_n_sym: int
@@ -251,7 +262,7 @@ def test_grid_shape() -> None:
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize("case", ["nonsymmorphic", "skewed", "diamond"])
-@pytest.mark.parametrize("spin_vector", [False, True])
+@pytest.mark.parametrize("spin_vector", [False, True], ids=["scalar", "spin_vector"])
 def test_field_symmetrizer(case: str, spin_vector: bool) -> None:
     """Verify FieldSymmetrizer invariance, idempotence, and self-adjointness."""
     case_specs: dict[str, tuple[str, dict[str, float], tuple[int, int, int]]] = {
@@ -309,7 +320,7 @@ def test_field_symmetrizer(case: str, spin_vector: bool) -> None:
 
 
 @pytest.mark.mpi
-@pytest.mark.parametrize("spin_vector", [False, True])
+@pytest.mark.parametrize("spin_vector", [False, True], ids=["scalar", "spin_vector"])
 def test_field_symmetrizer_mpi(spin_vector: bool) -> None:
     """Verify MPI-distributed FieldSymmetrizer matches sequential symmetrization."""
     geom = CrystalGeometry.build("Fd3m_diamond", a=6.0)
@@ -342,6 +353,7 @@ def test_field_symmetrizer_mpi(spin_vector: bool) -> None:
         dict(name="cubic", a=5.0),
         dict(name="hexagonal", a=4.0, c=6.0),
     ],
+    ids=["cubic", "hexagonal"],
 )
 def test_spherical_and_spinor_matrices(system: dict) -> None:
     """Verify spherical harmonic, spinor, and spin-angle symmetry matrices."""

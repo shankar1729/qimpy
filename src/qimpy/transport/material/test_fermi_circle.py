@@ -47,6 +47,7 @@ def test_contact_n_r_equivalence() -> None:
         (2.0, 0.1, np.inf, False, False),
         (np.inf, np.inf, 0.5, False, True),
     ],
+    ids=["ballistic", "hydrodynamic", "diffusive", "magnetic"],
 )
 def test_scattering_conservation(
     n_r: int,
