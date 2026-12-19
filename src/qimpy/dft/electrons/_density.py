@@ -75,23 +75,16 @@ class Density:
         C_occ = el.C[:, :, : el.fillings.n_bands]
         f = el.fillings.f
         need_Mvec = el.need_Mvec
-        self.n_tilde = (~(el.basis.collect_density(C_occ, f, need_Mvec))).to(
-            system.grid
-        )
+        collected = (
+            ~(el.basis.collect_density(C_occ, f, need_Mvec, need_tau=self.need_tau))
+        ).to(system.grid)
         if (augmentation := system.ions.augmentation) is not None:
-            self.n_tilde += augmentation.density(C_occ, f, need_Mvec)
-        self.n_tilde.symmetrize(spin_vector=need_Mvec)
-        if self.need_tau:
-            self.tau_tilde = self.n_tilde.zeros_like()
-            for i_dir in range(3):
-                C_grad = el.basis.apply_gradient(C_occ, i_dir)
-                self.tau_tilde.add_(
-                    ~(el.basis.collect_density(C_grad, f, need_Mvec)).to(system.grid),
-                    alpha=0.5,
-                )
-            self.tau_tilde.symmetrize(spin_vector=need_Mvec)
-        else:
-            self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
+            collected[0] += augmentation.density(C_occ, f, need_Mvec)
+        collected.symmetrize(spin_vector=need_Mvec)
+        self.n_tilde = collected[0]
+        self.tau_tilde = (
+            collected[1] if self.need_tau else FieldH(system.grid, shape_batch=(0,))
+        )
 
     def initialize_atomic(self, system: dft.System) -> None:
         """Initialize `n_tilde` (and Thomas-Fermi `tau_tilde`) from atomic densities."""
@@ -110,9 +103,16 @@ class Density:
     def _propagate_potential_grad(self, system: dft.System) -> None:
         """Symmetrize potentials and propagate `n_tilde.grad` to augmentation."""
         need_Mvec = self.electrons.need_Mvec
-        self.n_tilde.grad.symmetrize(spin_vector=need_Mvec)
         if self.need_tau:
-            self.tau_tilde.grad.symmetrize(spin_vector=need_Mvec)
+            V = FieldH(
+                self.n_tilde.grid,
+                data=torch.stack((self.n_tilde.grad.data, self.tau_tilde.grad.data)),
+            )
+            V.symmetrize(spin_vector=need_Mvec)
+            self.n_tilde.grad.data.copy_(V.data[0])
+            self.tau_tilde.grad.data.copy_(V.data[1])
+        else:
+            self.n_tilde.grad.symmetrize(spin_vector=need_Mvec)
         if (augmentation := system.ions.augmentation) is not None:
             augmentation.density_grad(self.n_tilde.grad)
 
@@ -151,16 +151,15 @@ class Density:
 
     def add_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
         """Apply local and optional kinetic potentials to `C`, accumulating into `HC`."""
-        basis = C.basis
-        HC += basis.apply_potential(self.n_tilde.grad, C)
-        if self.need_tau:
-            for i_dir in range(3):
-                HC -= basis.apply_gradient(
-                    basis.apply_potential(
-                        0.5 * self.tau_tilde.grad, basis.apply_gradient(C, i_dir)
-                    ),
-                    i_dir,
-                )
+        V = (
+            FieldH(
+                self.n_tilde.grid,
+                data=torch.stack((self.n_tilde.grad.data, self.tau_tilde.grad.data)),
+            )
+            if self.need_tau
+            else self.n_tilde.grad
+        )
+        HC += C.basis.apply_potential(V, C)
 
     def accumulate_geometry_grad(
         self, system: dft.System, C_occ: Wavefunction, wf: torch.Tensor
