@@ -208,7 +208,7 @@ class SCF(Pulay["Variable"]):
 
     @property
     def _mix_tau(self) -> bool:
-        return bool(self.scale_kinetic) and self.system.electrons.xc.need_tau
+        return bool(self.scale_kinetic) and self.system.electrons.density.need_tau
 
     @property
     def _mix_rho_atom(self) -> bool:
@@ -247,11 +247,7 @@ class SCF(Pulay["Variable"]):
                 electrons.xc.plus_U.rho_atom = v.rho_atom
             electrons.update_potential(self.system)
         else:
-            electrons.n_tilde.grad = v.n
-            if (augmentation := self.system.ions.augmentation) is not None:
-                augmentation.density_grad(v.n)
-            if v.tau is not None:
-                electrons.tau_tilde.grad = v.tau
+            electrons.density.set_potential(self.system, v.n, v.tau)
             if v.rho_atom is not None:
                 assert electrons.xc.plus_U is not None
                 electrons.xc.plus_U.U_rho = v.rho_atom

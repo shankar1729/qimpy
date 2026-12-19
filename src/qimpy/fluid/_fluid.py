@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import Protocol
 
+import qimpy
 from qimpy import TreeNode, Energy
 from qimpy.io import CheckpointPath
 from qimpy.grid import Grid, FieldH
@@ -71,3 +72,58 @@ class Null(TreeNode):
 
     def calculate(self, n_tilde: FieldH, rho_tilde: FieldH) -> float:
         return 0.0
+
+
+class FluidTerm:
+    """DensityTerm adapter coupling `Fluid` solvation to electron density."""
+
+    need_tau: bool = False
+    fluid: Fluid
+
+    def __init__(self, fluid: Fluid) -> None:
+        self.fluid = fluid
+
+    def _evaluate(
+        self,
+        system: qimpy.dft.System,
+        n_tilde: FieldH,
+        n_xc_tilde: FieldH,
+        *,
+        requires_grad: bool,
+    ) -> FieldH:
+        rho_tilde = n_tilde[0] + system.ions.rho_tilde  # total solute charge
+        rho_tilde.requires_grad_(requires_grad, clear=True)
+        self.fluid.model.update(n_xc_tilde, rho_tilde, system.ions.phi_o_offset)
+        return rho_tilde
+
+    def update(
+        self,
+        system: qimpy.dft.System,
+        n_tilde: FieldH,
+        tau_tilde: FieldH,
+        n_xc_tilde: FieldH,
+        *,
+        requires_grad: bool,
+    ) -> None:
+        assert self.fluid.enabled
+        rho_tilde = self._evaluate(
+            system, n_tilde, n_xc_tilde, requires_grad=requires_grad
+        )
+        system.energy["Afluid"] = self.fluid.model.energy.total
+        if requires_grad:
+            n_tilde.grad[0] += rho_tilde.grad
+
+    def accumulate_geometry_grad(
+        self,
+        system: qimpy.dft.System,
+        n_tilde: FieldH,
+        tau_tilde: FieldH,
+        n_xc_tilde: FieldH,
+    ) -> None:
+        assert self.fluid.enabled
+        ions = system.ions
+        if not (ions.rho_tilde.requires_grad or ions.n_core_tilde.requires_grad):
+            return
+        rho_tilde = self._evaluate(system, n_tilde, n_xc_tilde, requires_grad=True)
+        if ions.rho_tilde.requires_grad:
+            ions.rho_tilde.grad += rho_tilde.grad

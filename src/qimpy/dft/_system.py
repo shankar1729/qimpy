@@ -10,7 +10,7 @@ from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid
 from qimpy.grid.coulomb import Coulomb
-from qimpy.fluid import Fluid
+from qimpy.fluid import Fluid, FluidTerm
 from .ions import Ions
 from .electrons import Electrons
 from .geometry import Geometry
@@ -162,6 +162,8 @@ class System(TreeNode):
             grid=self.grid,
             coulomb=self.coulomb,
         )
+        if self.fluid.enabled:
+            self.electrons.density.register(FluidTerm(self.fluid))
 
         self.add_child("export", Export, export, checkpoint_in, system=self)
 

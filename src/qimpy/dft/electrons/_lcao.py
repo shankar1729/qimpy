@@ -8,7 +8,6 @@ from qimpy import rc, dft
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.math import eighg, dagger
 from qimpy.algorithms import Minimize, MinimizeState, MatrixArray
-from qimpy.grid import FieldH, FieldR, Grid
 
 
 class LCAO(Minimize[MatrixArray]):
@@ -64,13 +63,7 @@ class LCAO(Minimize[MatrixArray]):
         el = system.electrons
         # Initialize based on reference atomic density (or fixed-H density):
         if not el.fixed_H:
-            el.n_tilde = system.ions.get_atomic_density(
-                system.grid, el.fillings.n_electrons, el.fillings.M
-            )
-            if el.xc.need_tau:
-                el.tau_tilde = self.tau_tf(n_tilde=el.n_tilde, grid=system.grid)
-            else:
-                el.tau_tilde = FieldH(system.grid, shape_batch=(0,))
+            el.density.initialize_atomic(system)
             if el.xc.plus_U:
                 el.xc.plus_U.update_rho_atom(el.C, el.fillings)
             el.update_potential(system)
@@ -88,12 +81,6 @@ class LCAO(Minimize[MatrixArray]):
             None, None
         ]
         self.minimize()
-
-    def tau_tf(self, n_tilde: FieldH, grid: Grid) -> FieldH:
-        """Thomas-Fermi kinetic energy density"""
-        prefactor = 0.3 * ((3 * (np.pi**2)) ** (2.0 / 3.0))
-        tau_tilde = ~FieldR(grid, data=(prefactor * ((~n_tilde).data ** (5 / 3))))
-        return tau_tilde
 
     def step(self, direction: MatrixArray, step_size: float) -> None:
         el = self.system.electrons

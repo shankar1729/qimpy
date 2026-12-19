@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+import qimpy
 from qimpy import rc, dft
 from qimpy.profiler import stopwatch
 from qimpy.grid import FieldH
@@ -267,3 +268,33 @@ def _update_pulay(ions: ions.Ions, basis: dft.electrons.Basis) -> torch.Tensor:
         / basis.lattice.volume,
         device=rc.device,
     )
+
+
+class LocalPS:
+    """Local pseudopotential energy term of total electron density."""
+
+    need_tau: bool = False
+
+    def update(
+        self,
+        system: qimpy.dft.System,
+        n_tilde: FieldH,
+        tau_tilde: FieldH,
+        n_xc_tilde: FieldH,
+        *,
+        requires_grad: bool,
+    ) -> None:
+        rho_tilde = n_tilde[0]
+        system.energy["Eloc"] = (rho_tilde ^ system.ions.Vloc_tilde).detach()
+        if requires_grad:
+            n_tilde.grad[0] += system.ions.Vloc_tilde
+
+    def accumulate_geometry_grad(
+        self,
+        system: qimpy.dft.System,
+        n_tilde: FieldH,
+        tau_tilde: FieldH,
+        n_xc_tilde: FieldH,
+    ) -> None:
+        if system.ions.Vloc_tilde.requires_grad:
+            system.ions.Vloc_tilde.grad += n_tilde[0]

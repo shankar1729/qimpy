@@ -4,7 +4,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from qimpy import log, TreeNode
+from qimpy import log, rc, TreeNode, dft
 from qimpy.profiler import StopWatch
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.grid import FieldH, FieldR
@@ -281,6 +281,30 @@ class XC(TreeNode):
         if grid.group is not None:
             dist.all_reduce(E, group=grid.group)
         return E
+
+    def update(
+        self,
+        system: dft.System,
+        n_tilde: FieldH,
+        tau_tilde: FieldH,
+        n_xc_tilde: FieldH,
+        *,
+        requires_grad: bool,
+    ) -> None:
+        """Evaluate XC energy and accumulate gradients into `n_xc_tilde` and `tau_tilde`."""
+        system.energy["Exc"] = self(n_xc_tilde, tau_tilde)
+
+    def accumulate_geometry_grad(
+        self,
+        system: dft.System,
+        n_tilde: FieldH,
+        tau_tilde: FieldH,
+        n_xc_tilde: FieldH,
+    ) -> None:
+        """Accumulate XC GGA/meta-GGA lattice stress and core-density gradients."""
+        self(n_xc_tilde, tau_tilde)
+        if system.lattice.requires_grad:
+            system.lattice.grad += torch.eye(3, device=rc.device) * system.energy["Exc"]
 
 
 INTERNAL_FUNCTIONAL_NAMES = {

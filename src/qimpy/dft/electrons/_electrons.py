@@ -10,9 +10,10 @@ from qimpy.mpi import ProcessGrid, globalreduce
 from qimpy.math import abs_squared
 from qimpy.lattice import Lattice, Kpoints, Kmesh, Kpath
 from qimpy.symmetries import Symmetries
-from qimpy.grid import FieldH, FieldR
-from qimpy.dft.ions import Ions
-from . import Fillings, Basis, Davidson, CheFSI, SCF, LCAO, Wavefunction
+from qimpy.grid import FieldH
+from qimpy.dft.ions import Ions, LocalPS
+from . import Fillings, Basis, Density, Davidson, CheFSI, SCF, LCAO, Wavefunction
+from ._density_terms import Hartree
 from .xc import XC
 from ._hamiltonian import _hamiltonian
 
@@ -30,6 +31,7 @@ class Electrons(TreeNode):
     fillings: Fillings  #: Occupation factor / smearing scheme
     basis: Basis  #: Plane-wave basis for wavefunctions
     xc: XC  #: Exchange-correlation functional
+    density: Density  #: Electron density and registered grid-density terms
     diagonalize: Davidson  #: Hamiltonian diagonalization method
     scf: SCF  #: Self-consistent field method
     C: Wavefunction  #: Electronic wavefunctions
@@ -39,8 +41,6 @@ class Electrons(TreeNode):
     lcao: LCAO | None  #: If present, use LCAO initialization
     eig: torch.Tensor  #: Electronic orbital eigenvalues
     deig_max: float  #: Estimate of accuracy of current `eig`
-    n_tilde: FieldH  #: Electron density (and magnetization, if `spin_polarized`)
-    tau_tilde: FieldH  #: KE density (only for meta-GGAs)
 
     hamiltonian = _hamiltonian
 
@@ -197,7 +197,7 @@ class Electrons(TreeNode):
             n_spinor=self.n_spinor,
         )
 
-        # Initialize exchange-correlation functional:
+        # Initialize exchange-correlation functional and electron density:
         self.add_child(
             "xc",
             XC,
@@ -208,6 +208,10 @@ class Electrons(TreeNode):
             symmetries=symmetries,
             n_spinor=self.n_spinor,
         )
+        self.density = Density(self)
+        self.density.register(self.xc)
+        self.density.register(Hartree())
+        self.density.register(LocalPS())
 
         # Initial wavefunctions and eigenvalues:
         self._n_bands_done = 0
@@ -262,7 +266,7 @@ class Electrons(TreeNode):
         self.add_child("scf", SCF, scf, checkpoint_in, group=self.group)
 
         # Check for unsupported feature combinations:
-        if ions.has_ultrasoft and self.xc.need_tau:
+        if ions.has_ultrasoft and self.density.need_tau:
             raise NotImplementedError(
                 "Ultrasoft pseudopotentials with meta-GGA functionals"
             )
@@ -316,32 +320,29 @@ class Electrons(TreeNode):
             self.basis.division.n_procs > 1
         )
 
+    @property
+    def n_tilde(self) -> FieldH:
+        """Electron density (and magnetization, if `spin_polarized`)."""
+        return self.density.n_tilde
+
+    @n_tilde.setter
+    def n_tilde(self, value: FieldH) -> None:
+        self.density.n_tilde = value
+
+    @property
+    def tau_tilde(self) -> FieldH:
+        """KE density (only for meta-GGAs)."""
+        return self.density.tau_tilde
+
+    @tau_tilde.setter
+    def tau_tilde(self, value: FieldH) -> None:
+        self.density.tau_tilde = value
+
     def initialize_fixed_hamiltonian(self, system: dft.System) -> None:
         """Load density/potential from checkpoint for fixed-H calculation"""
         assert self.fixed_H
         cp_H = CheckpointPath(checkpoint=Checkpoint(self.fixed_H), path="/electrons")
-        # Read n and V_ks (n.grad) from checkpoint:
-        n_densities = self.n_densities
-        n = FieldR(system.grid, shape_batch=(n_densities,))
-        V_ks = FieldR(system.grid, shape_batch=(n_densities,))
-        n.read(cp_H.relative("n"))
-        V_ks.read(cp_H.relative("V_ks"))
-        self.n_tilde = ~n
-        self.n_tilde.grad = ~V_ks
-        if (augmentation := system.ions.augmentation) is not None:
-            augmentation.density_grad(self.n_tilde.grad)
-        log.info("  Read n and V_ks.")
-        # Optional kinetic density and gradient:
-        if self.xc.need_tau:
-            tau = FieldR(system.grid, shape_batch=(n_densities,))
-            V_tau = FieldR(system.grid, shape_batch=(n_densities,))
-            tau.read(cp_H.relative("tau"))
-            V_tau.read(cp_H.relative("V_tau"))
-            self.tau_tilde = ~tau
-            self.tau_tilde.grad = ~V_tau
-            log.info("  Read tau and V_tau.")
-        else:
-            self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
+        self.density.load_fixed_hamiltonian(system, cp_H)
         # Use mu from checkpoint for fillings:
         self.fillings.mu = cp_H.relative("fillings").attrs["mu"]
         self.fillings.mu_constrain = True  # make sure it's not updated
@@ -351,65 +352,19 @@ class Electrons(TreeNode):
         """Update electron density from wavefunctions and fillings.
         Result is in system grid in reciprocal space."""
         f = self.fillings.f
-        C = self.C[:, :, : self.fillings.n_bands]  # ignore extra bands in n
-        need_Mvec = self.need_Mvec
-        self.n_tilde = (~(self.basis.collect_density(C, f, need_Mvec))).to(system.grid)
-        if (augmentation := system.ions.augmentation) is not None:
-            self.n_tilde += augmentation.density(C, f, need_Mvec)
-        self.n_tilde.symmetrize(spin_vector=need_Mvec)
-        if self.xc.need_tau:
-            self.tau_tilde = self.n_tilde.zeros_like()
-            for i_dir in range(3):
-                C_grad = self.basis.apply_gradient(C, i_dir)
-                self.tau_tilde.add_(
-                    ~(self.basis.collect_density(C_grad, f, need_Mvec)).to(system.grid),
-                    alpha=0.5,
-                )
-            self.tau_tilde.symmetrize(spin_vector=need_Mvec)
-        else:
-            self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
+        C_occ = self.C[:, :, : self.fillings.n_bands]  # ignore extra bands in n
+        self.density.update_density(C_occ, f, system)
         if self.xc.plus_U:
             self.xc.plus_U.update_rho_atom(self.C, self.fillings)
 
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
         """Update density-dependent energy terms and electron potential.
         If `requires_grad` is False, only compute the energy (skip the potentials)."""
-        self.n_tilde.requires_grad_(requires_grad, clear=True)
-        self.tau_tilde.requires_grad_(requires_grad, clear=True)
-
-        # Exchange-correlation contributions:
-        n_xc_tilde = self.n_tilde + system.ions.n_core_tilde
-        n_xc_tilde.requires_grad_(requires_grad, clear=True)
-        system.energy["Exc"] = self.xc(n_xc_tilde, self.tau_tilde)
-
-        # Hartree and local contributions:
-        rho_tilde = self.n_tilde[0]  # total charge density
-        VH_tilde = system.coulomb.kernel(rho_tilde)  # Hartree potential
-        system.energy["Ehartree"] = 0.5 * (rho_tilde ^ VH_tilde).detach()
-        system.energy["Eloc"] = (rho_tilde ^ system.ions.Vloc_tilde).detach()
-        if requires_grad:
-            self.n_tilde.grad[0] += system.ions.Vloc_tilde + VH_tilde
+        self.density.update_potential(system, requires_grad=requires_grad)
 
         # +U contributions:
         if self.xc.plus_U:
             system.energy["U"] = self.xc.plus_U.update_potential()
-
-        # Fluid contributions
-        if system.fluid.enabled:
-            rho_tilde = self.n_tilde[0] + system.ions.rho_tilde  # total solute charge
-            rho_tilde.requires_grad_(requires_grad, clear=True)
-            system.fluid.model.update(n_xc_tilde, rho_tilde, system.ions.phi_o_offset)
-            system.energy["Afluid"] = system.fluid.model.energy.total
-            if requires_grad:
-                self.n_tilde.grad[0] += rho_tilde.grad
-
-        if requires_grad:
-            self.n_tilde.grad += n_xc_tilde.grad
-            self.n_tilde.grad.symmetrize(spin_vector=self.need_Mvec)
-            if self.xc.need_tau:
-                self.tau_tilde.grad.symmetrize(spin_vector=self.need_Mvec)
-            if (augmentation := system.ions.augmentation) is not None:
-                augmentation.density_grad(self.n_tilde.grad)
 
     def update(self, system: dft.System, requires_grad: bool = True) -> None:
         """Update electronic system to current wavefunctions and eigenvalues.
@@ -444,35 +399,13 @@ class Electrons(TreeNode):
         `system.ions.Vloc_tilde.grad`, `system.ions.n_core_tilde.grad`
         and `system.ions.rho_tilde.grad`.
         """
-        # Exchange-correlation:
-        n_xc_tilde = self.n_tilde + system.ions.n_core_tilde
-        n_xc_tilde.requires_grad_(True, clear=True)
-        self.tau_tilde.requires_grad_(True, clear=True)
-        self.xc(n_xc_tilde, self.tau_tilde)
-
-        # Coulomb / Local pseudootential:
-        rho_tilde = self.n_tilde[0]  # total charge density
-        if system.lattice.requires_grad:
-            system.lattice.grad += 0.5 * system.coulomb.kernel.stress(
-                rho_tilde, rho_tilde
-            )
-        if system.ions.Vloc_tilde.requires_grad:
-            system.ions.Vloc_tilde.grad += rho_tilde
-
-        # Fluid contributions
-        if system.fluid.enabled:
-            rho_tilde = self.n_tilde[0] + system.ions.rho_tilde  # total solute charge
-            rho_tilde.requires_grad_(True, clear=True)
-            system.fluid.model.update(n_xc_tilde, rho_tilde, system.ions.phi_o_offset)
-            if system.ions.rho_tilde.requires_grad:
-                system.ions.rho_tilde.grad += rho_tilde.grad
-
-        if system.ions.n_core_tilde.requires_grad:
-            system.ions.n_core_tilde.grad += n_xc_tilde.grad  # XC and fluid terms
-
-        # Kinetic, orthonormality constraint and volume contributions to stress:
         C = self.C[:, :, : self.fillings.n_bands]
         wf = self.fillings.f * self.basis.w_sk
+
+        # Grid density terms (and tau stress):
+        self.density.accumulate_geometry_grad(system, C, wf)
+
+        # Kinetic, orthonormality constraint and volume contributions to stress:
         if system.lattice.requires_grad:
             # Wavefunction squared, with fillings and weights:
             wf_coeff_sq = abs_squared(C.coeff).sum(dim=3)  # sum over spinors
@@ -491,31 +424,9 @@ class Electrons(TreeNode):
             eye3 = torch.eye(3, device=rc.device)
             lattice_grad_mine -= (wf_coeff_sq.sum(dim=-1) * eig).sum() * eye3
 
-            # KE-density contribution for meta-GGAs
-            if self.xc.need_tau:
-                for i_dir in range(3):
-                    HC = C.basis.apply_potential(
-                        self.tau_tilde.grad, C.basis.apply_gradient(C, i_dir)
-                    )
-                    for j_dir in range(i_dir, 3):
-                        C_grad = C.basis.apply_gradient(C, j_dir)
-                        HC_coeff = HC.coeff
-                        C_grad_coeff = C_grad.coeff
-                        result = -torch.einsum(
-                            "ijk,ijklm->", wf, (HC_coeff * C_grad_coeff.conj()).real
-                        )
-                        lattice_grad_mine[i_dir, j_dir] += result
-                        if i_dir != j_dir:
-                            lattice_grad_mine[j_dir, i_dir] += result
-
             # Collect above local contributions over processes:
             dist.all_reduce(lattice_grad_mine, group=self.group)
-            system.lattice.grad += lattice_grad_mine
-
-            # Volume contributions:
-            system.lattice.grad += eye3 * (
-                system.energy["KE"] + system.energy["Ehartree"] + system.energy["Exc"]
-            )
+            system.lattice.grad += lattice_grad_mine + eye3 * system.energy["KE"]
 
         # Nonlocal:
         ions = system.ions
@@ -584,18 +495,13 @@ class Electrons(TreeNode):
         attrs["spinorial"] = self.spinorial
         attrs["fixed_H"] = self.fixed_H
         attrs["save_wavefunction"] = self.save_wavefunction
-        (~self.n_tilde).write(cp_path.relative("n"))
-        (~self.n_tilde.grad).write(cp_path.relative("V_ks"))
+        saved_list = list(attrs.keys()) + self.density.save_checkpoint(cp_path)
         self.fillings.write_band_scalars(cp_path.relative("eig"), self.eig)
-        saved_list = list(attrs.keys()) + ["n", "V_ks", "eig"]
+        saved_list.append("eig")
         if self.save_wavefunction and (context.stage == "end"):
             n_bands = self.fillings.n_bands
             self.C[:, :, :n_bands].write(cp_path.relative("C"))
             saved_list.append("C")
-        if self.xc.need_tau:
-            (~self.tau_tilde).write(cp_path.relative("tau"))
-            (~self.tau_tilde.grad).write(cp_path.relative("V_tau"))
-            saved_list.extend(["tau", "V_tau"])
         if self.lcao is None:
             attrs["lcao"] = False
         return saved_list

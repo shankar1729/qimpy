@@ -1,9 +1,12 @@
 """Electronic sub-system"""
+
 # List exported symbols for doc generation
 __all__ = (
     "Fillings",
     "Basis",
     "Wavefunction",
+    "Density",
+    "DensityTerm",
     "Davidson",
     "CheFSI",
     "SCF",
@@ -15,6 +18,7 @@ __all__ = (
 from ._fillings import Fillings
 from ._basis import Basis
 from ._wavefunction import Wavefunction
+from ._density import Density, DensityTerm
 from ._davidson import Davidson
 from ._chefsi import CheFSI
 from ._scf import SCF

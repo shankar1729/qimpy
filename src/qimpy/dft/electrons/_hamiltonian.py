@@ -9,15 +9,7 @@ def _hamiltonian(self: dft.electrons.Electrons, C: Wavefunction) -> Wavefunction
     basis = C.basis
     ions = basis.ions
     HC = basis.apply_ke(C)
-    HC += basis.apply_potential(self.n_tilde.grad, C)
-    if self.xc.need_tau:
-        for i_dir in range(3):
-            HC -= basis.apply_gradient(
-                basis.apply_potential(
-                    0.5 * self.tau_tilde.grad, basis.apply_gradient(C, i_dir)
-                ),
-                i_dir,
-            )
+    self.density.add_hamiltonian(C, HC)
     # Nonlocal ps:
     HC += C.beta @ (ions.D_eff @ C.proj)
 

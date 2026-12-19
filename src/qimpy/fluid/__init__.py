@@ -1,4 +1,5 @@
 """Fluid models"""
+
 # List exported symbols for doc generation
 __all__ = (
     "DielectricProperty",
@@ -6,6 +7,7 @@ __all__ = (
     "set_solvent_properties",
     "Linear",
     "Fluid",
+    "FluidTerm",
 )
 
 from ._solvent_properties import (
@@ -14,4 +16,4 @@ from ._solvent_properties import (
     set_solvent_properties,
 )
 from ._linear import Linear
-from ._fluid import Fluid
+from ._fluid import Fluid, FluidTerm
