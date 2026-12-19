@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
-from qimpy import TreeNode, log, rc
+from qimpy import TreeNode, dft, log, rc
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.lattice import Kmesh
 from qimpy.symmetries import Symmetries
@@ -138,8 +138,11 @@ class PlusU(TreeNode):
         for term, U_rho_term in zip(self.terms, values):
             self._U_rho_view(self._U_rho[:, 0], term).copy_(U_rho_term.movedim(1, -1))
 
-    def update_rho_atom(self, C: Wavefunction, fillings: Fillings) -> None:
-        """Update atomic density matrices from wavefunctions `C` and `fillings`."""
+    def update_density(self, system: dft.System) -> None:
+        """Update atomic density matrices from `system.electrons` `(C, fillings)`."""
+        el = system.electrons
+        C = el.C
+        fillings = el.fillings
         basis = C.basis
         assert isinstance(basis.kpoints, Kmesh)
         O_psi_U = self._get_O_psi_U(basis, full_basis=bool(C.band_division))
@@ -152,44 +155,55 @@ class PlusU(TreeNode):
         for term in self.terms:
             term.update_rho(P_all, basis, fillings)
 
-    def update_potential(self) -> torch.Tensor:
-        """Compute DFT+U energy and potential `_U_rho` from current `rho_atom`."""
+    def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
+        """Compute DFT+U energy and (if `requires_grad`) potential `_U_rho`."""
         n_orb_tot = len(self._orb_sel)
         if not n_orb_tot:
             self._U_rho = torch.zeros(
                 (self._n_spins, 1, 0, 0), dtype=torch.cdouble, device=rc.device
             )
-            return torch.tensor(0.0, device=rc.device)
+            system.energy["U"] = torch.tensor(0.0, device=rc.device)
+            return
 
         Utot = torch.tensor(0.0, device=rc.device)
-        U_rho = torch.zeros(
-            (self._n_spins, n_orb_tot, n_orb_tot), dtype=torch.cdouble, device=rc.device
+        U_rho = (
+            torch.zeros(
+                (self._n_spins, n_orb_tot, n_orb_tot),
+                dtype=torch.cdouble,
+                device=rc.device,
+            )
+            if requires_grad
+            else None
         )
         for term in self.terms:
             E_term, U_rho_term = term.compute_U()
             Utot = Utot + self._w_spin * E_term
-            self._U_rho_view(U_rho, term).copy_(U_rho_term.movedim(1, -1))
+            if U_rho is not None:
+                self._U_rho_view(U_rho, term).copy_(U_rho_term.movedim(1, -1))
 
-        self._U_rho = U_rho.unsqueeze(1)  # broadcast along k-points in rhoAtom_grad
-        return Utot
+        if U_rho is not None:
+            self._U_rho = U_rho.unsqueeze(
+                1
+            )  # broadcast along k-points in add_hamiltonian
+        system.energy["U"] = Utot
 
-    def rhoAtom_computeU(self, C: Wavefunction, fillings: Fillings) -> torch.Tensor:
-        """Compute symmetrized atomic density matrices, DFT+U energy, and potential."""
-        self.update_rho_atom(C, fillings)
-        return self.update_potential()
+    def update_energy(self, system: dft.System) -> None:
+        pass
 
-    def rhoAtom_grad(self, C: Wavefunction) -> Wavefunction:
-        """Apply DFT+U Hamiltonian contribution to wavefunction `C`."""
+    def add_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
+        """Apply DFT+U Hamiltonian contribution to `C`, accumulating into `HC`."""
         assert self._U_rho is not None
         if not self._U_rho.shape[-1]:
-            return C.zeros_like()
+            return
         O_psi_U = self._get_O_psi_U(C.basis, full_basis=bool(C.band_division))
         psi_C = (O_psi_U ^ C).wait()
         result = O_psi_U @ (self._U_rho @ psi_C)
         result.band_division = C.band_division
-        return result
+        HC += result
 
-    def accumulate_geometry_grad(self, C_occ: Wavefunction, wf: torch.Tensor) -> None:
+    def accumulate_geometry_grad(
+        self, system: dft.System, C_occ: Wavefunction, wf: torch.Tensor
+    ) -> None:
         """Accumulate DFT+U forces and stresses to `ions.positions.grad` and
         `lattice.grad`."""
         assert self._U_rho is not None

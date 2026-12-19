@@ -16,7 +16,7 @@ class Hartree:
         system: dft.System,
         n_tilde: FieldH,
         tau_tilde: FieldH,
-        n_xc_tilde: FieldH,
+        n_with_core_tilde: FieldH,
         *,
         requires_grad: bool,
     ) -> None:
@@ -31,7 +31,7 @@ class Hartree:
         system: dft.System,
         n_tilde: FieldH,
         tau_tilde: FieldH,
-        n_xc_tilde: FieldH,
+        n_with_core_tilde: FieldH,
     ) -> None:
         if system.lattice.requires_grad:
             rho_tilde = n_tilde[0]

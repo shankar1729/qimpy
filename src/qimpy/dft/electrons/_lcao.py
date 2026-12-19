@@ -64,8 +64,9 @@ class LCAO(Minimize[MatrixArray]):
         # Initialize based on reference atomic density (or fixed-H density):
         if not el.fixed_H:
             el.density.initialize_atomic(system)
-            if el.xc.plus_U:
-                el.xc.plus_U.update_rho_atom(el.C, el.fillings)
+            for functional in el.functionals:
+                if functional is not el.density:
+                    functional.update_density(system)
             el.update_potential(system)
         C_OC = el.C.dot_O(el.C).wait()
         C_HC = el.C ^ el.hamiltonian(el.C)

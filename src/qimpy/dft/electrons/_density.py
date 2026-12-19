@@ -21,7 +21,7 @@ class DensityTerm(Protocol):
         system: dft.System,
         n_tilde: FieldH,
         tau_tilde: FieldH,
-        n_xc_tilde: FieldH,
+        n_with_core_tilde: FieldH,
         *,
         requires_grad: bool,
     ) -> None:
@@ -33,14 +33,22 @@ class DensityTerm(Protocol):
         system: dft.System,
         n_tilde: FieldH,
         tau_tilde: FieldH,
-        n_xc_tilde: FieldH,
+        n_with_core_tilde: FieldH,
     ) -> None:
         """Accumulate term contributions to lattice and ionic-field gradients."""
         ...
 
 
 class Density:
-    """Electron density (`n_tilde`, optional `tau_tilde`) and registered `DensityTerm`s."""
+    """Electron density (`n_tilde`, optional `tau_tilde`) and registered `DensityTerm`s.
+
+    Coupled with :class:`Nonlocal` for ultrasoft pseudopotentials:
+    `update_density` includes `augmentation.density(...)` in `n_tilde`, and
+    `update_potential` / `set_potential` propagate `n_tilde.grad` (`V_ks`) to
+    `augmentation.density_grad(...)` (updating `ions.D_eff`).
+    `accumulate_geometry_grad` preserves `n_tilde.grad` so `Nonlocal` can use
+    it in `augmentation.geometry_grad(el.density.n_tilde.grad)`.
+    """
 
     electrons: dft.electrons.Electrons
     terms: list[DensityTerm]
@@ -50,7 +58,6 @@ class Density:
     def __init__(self, electrons: dft.electrons.Electrons) -> None:
         self.electrons = electrons
         self.terms = []
-        self._system_terms_registered = False
 
     def register(self, term: DensityTerm) -> None:
         """Register a grid-density energy term."""
@@ -62,11 +69,11 @@ class Density:
         """Whether any registered density term requires kinetic energy density `tau`."""
         return any(term.need_tau for term in self.terms)
 
-    def update_density(
-        self, C_occ: Wavefunction, f: torch.Tensor, system: dft.System
-    ) -> None:
-        """Collect `n_tilde` (and `tau_tilde` if needed) from wavefunctions `C_occ` and `f`."""
+    def update_density(self, system: dft.System) -> None:
+        """Collect `n_tilde` (and `tau_tilde` if needed) from `system.electrons`."""
         el = self.electrons
+        C_occ = el.C[:, :, : el.fillings.n_bands]
+        f = el.fillings.f
         need_Mvec = el.need_Mvec
         self.n_tilde = (~(el.basis.collect_density(C_occ, f, need_Mvec))).to(
             system.grid
@@ -113,21 +120,24 @@ class Density:
         """Update density-dependent energy terms and electron potentials."""
         self.n_tilde.requires_grad_(requires_grad, clear=True)
         self.tau_tilde.requires_grad_(requires_grad, clear=True)
-        n_xc_tilde = self.n_tilde + system.ions.n_core_tilde
-        n_xc_tilde.requires_grad_(requires_grad, clear=True)
+        n_with_core_tilde = self.n_tilde + system.ions.n_core_tilde
+        n_with_core_tilde.requires_grad_(requires_grad, clear=True)
 
         for term in self.terms:
             term.update(
                 system,
                 self.n_tilde,
                 self.tau_tilde,
-                n_xc_tilde,
+                n_with_core_tilde,
                 requires_grad=requires_grad,
             )
 
         if requires_grad:
-            self.n_tilde.grad += n_xc_tilde.grad
+            self.n_tilde.grad += n_with_core_tilde.grad
             self._propagate_potential_grad(system)
+
+    def update_energy(self, system: dft.System) -> None:
+        pass
 
     def set_potential(
         self, system: dft.System, V_n: FieldH, V_tau: FieldH | None = None
@@ -156,16 +166,18 @@ class Density:
         self, system: dft.System, C_occ: Wavefunction, wf: torch.Tensor
     ) -> None:
         """Accumulate geometry gradients from density terms and `tau_tilde`."""
-        n_xc_tilde = self.n_tilde + system.ions.n_core_tilde
-        n_xc_tilde.requires_grad_(True, clear=True)
+        n_with_core_tilde = self.n_tilde + system.ions.n_core_tilde
+        n_with_core_tilde.requires_grad_(True, clear=True)
         tau_xc = self.tau_tilde.clone()
         tau_xc.requires_grad_(True, clear=True)
 
         for term in self.terms:
-            term.accumulate_geometry_grad(system, self.n_tilde, tau_xc, n_xc_tilde)
+            term.accumulate_geometry_grad(
+                system, self.n_tilde, tau_xc, n_with_core_tilde
+            )
 
         if system.ions.n_core_tilde.requires_grad:
-            system.ions.n_core_tilde.grad += n_xc_tilde.grad
+            system.ions.n_core_tilde.grad += n_with_core_tilde.grad
 
         if system.lattice.requires_grad and self.need_tau:
             lattice_grad_mine = torch.zeros((3, 3), device=rc.device)

@@ -280,7 +280,7 @@ class LocalPS:
         system: qimpy.dft.System,
         n_tilde: FieldH,
         tau_tilde: FieldH,
-        n_xc_tilde: FieldH,
+        n_with_core_tilde: FieldH,
         *,
         requires_grad: bool,
     ) -> None:
@@ -294,7 +294,7 @@ class LocalPS:
         system: qimpy.dft.System,
         n_tilde: FieldH,
         tau_tilde: FieldH,
-        n_xc_tilde: FieldH,
+        n_with_core_tilde: FieldH,
     ) -> None:
         if system.ions.Vloc_tilde.requires_grad:
             system.ions.Vloc_tilde.grad += n_tilde[0]

@@ -115,16 +115,24 @@ class XC(TreeNode):
         attrs["functional"] = self._functional_name
         return list(attrs.keys())
 
-    def __call__(self, n_tilde: FieldH, tau_tilde: FieldH) -> torch.Tensor:
-        """Compute exchange-correlation energy and potential.
-        Here, `n_tilde` and `tau_tilde` are the electron density and KE density
-        (used if `need_tau` is True) in reciprocal space.
-        Potentials i.e. gradients with respect to `n_tilde` and `tau_tilde` are set
-        within the corresponding `grad` attributes if `required_grad` is True.
-        Presently, either both gradients or no gradients should be requested."""
-        grid = n_tilde.grid
+    def update(
+        self,
+        system: dft.System,
+        n_tilde: FieldH,
+        tau_tilde: FieldH,
+        n_with_core_tilde: FieldH,
+        *,
+        requires_grad: bool,
+    ) -> None:
+        """Compute exchange-correlation energy and potentials.
+        Evaluates XC on `n_with_core_tilde` (electron + core density) and `tau_tilde`
+        (if `need_tau` is True), updating `system.energy["Exc"]` and accumulating
+        gradients into `n_with_core_tilde.grad` and `tau_tilde.grad` when
+        `requires_grad` is True.
+        """
+        grid = n_with_core_tilde.grid
         watch = StopWatch("xc.prepare")
-        n_in = ~n_tilde
+        n_in = ~n_with_core_tilde
         n_densities = n_in.data.shape[0]
 
         # Initialize local spin basis for vector-spin mode:
@@ -158,7 +166,7 @@ class XC(TreeNode):
         n_spins = n.shape[0]  # always 1 or 2 (local basis in vector case)
         # --- density gradient:
         if self.need_sigma:
-            Dn_in = ~(n_tilde.gradient(dim=1))
+            Dn_in = ~(n_with_core_tilde.gradient(dim=1))
             Dn = from_magnetization(Dn_in)
             sigma = torch.empty(
                 (2 * n_spins - 1,) + n.shape[1:], dtype=n.dtype, device=n.device
@@ -170,7 +178,7 @@ class XC(TreeNode):
             sigma = torch.tensor(0.0, device=n.device)
         # --- laplacian:
         if self.need_lap:
-            lap_in = ~(n_tilde.laplacian())
+            lap_in = ~(n_with_core_tilde.laplacian())
             lap = from_magnetization(lap_in)
         else:
             lap = torch.tensor(0.0, device=n.device)
@@ -188,8 +196,9 @@ class XC(TreeNode):
 
         # Evaluate functionals:
         watch = StopWatch("xc.functional")
-        requires_grad = n_tilde.requires_grad
-        assert requires_grad == tau_tilde.requires_grad  # compute all or no gradients
+        assert (
+            requires_grad == n_with_core_tilde.requires_grad == tau_tilde.requires_grad
+        )
         if grid.lattice.requires_grad:
             assert requires_grad  # Must request density gradients during stress calc.
         if requires_grad:
@@ -254,7 +263,7 @@ class XC(TreeNode):
                         Dn.grad[s1] += sigma.grad[s1 + s2] * Dn[s2]
                         Dn.grad[s2] += sigma.grad[s1 + s2] * Dn[s1]
                 from_magnetization_grad(Dn, Dn_in)
-                n_tilde.grad -= (~(Dn_in.grad)).divergence(dim=1)
+                n_with_core_tilde.grad -= (~(Dn_in.grad)).divergence(dim=1)
                 if grid.lattice.requires_grad:
                     grid.lattice.grad -= (
                         Dn_in.grad[:, None, :] ^ Dn_in[:, :, None]
@@ -263,10 +272,10 @@ class XC(TreeNode):
             if self.need_lap:
                 from_magnetization_grad(lap, lap_in)
                 lap_in_grad_tilde = ~lap_in.grad
-                n_tilde.grad += lap_in_grad_tilde.laplacian()
+                n_with_core_tilde.grad += lap_in_grad_tilde.laplacian()
                 if grid.lattice.requires_grad:
                     grid.lattice.grad += 2.0 * (
-                        n_tilde.gradient()[:, None]
+                        n_with_core_tilde.gradient()[:, None]
                         ^ lap_in_grad_tilde.gradient()[None, :]
                     ).sum(dim=2)
             # --- contributions from KE density:
@@ -274,35 +283,29 @@ class XC(TreeNode):
                 from_magnetization_grad(tau, tau_in)
                 tau_tilde.grad += ~tau_in.grad
             # --- direct n contributions
-            n_tilde.grad += ~n_in.grad
+            n_with_core_tilde.grad += ~n_in.grad
             watch.stop()
 
         # Collect energy
         if grid.group is not None:
             dist.all_reduce(E, group=grid.group)
-        return E
-
-    def update(
-        self,
-        system: dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_xc_tilde: FieldH,
-        *,
-        requires_grad: bool,
-    ) -> None:
-        """Evaluate XC energy and accumulate gradients into `n_xc_tilde` and `tau_tilde`."""
-        system.energy["Exc"] = self(n_xc_tilde, tau_tilde)
+        system.energy["Exc"] = E
 
     def accumulate_geometry_grad(
         self,
         system: dft.System,
         n_tilde: FieldH,
         tau_tilde: FieldH,
-        n_xc_tilde: FieldH,
+        n_with_core_tilde: FieldH,
     ) -> None:
         """Accumulate XC GGA/meta-GGA lattice stress and core-density gradients."""
-        self(n_xc_tilde, tau_tilde)
+        self.update(
+            system,
+            n_tilde,
+            tau_tilde,
+            n_with_core_tilde,
+            requires_grad=True,
+        )
         if system.lattice.requires_grad:
             system.lattice.grad += torch.eye(3, device=rc.device) * system.energy["Exc"]
 

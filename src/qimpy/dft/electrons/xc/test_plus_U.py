@@ -28,7 +28,7 @@ _VARIANTS = [
 def test_plus_U_grad_elec(
     make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
-    """Verify DFT+U energy matches 4th-order finite difference against rhoAtom_grad."""
+    """Verify DFT+U energy matches 4th-order finite difference against add_hamiltonian."""
     tags = variant.split("-")
     spinorial = "spinorial" in tags
     relativistic = "rel" in tags
@@ -42,11 +42,20 @@ def test_plus_U_grad_elec(
     dC = el.C.clone()
     dC.randomize(seed=99)
 
-    E0 = plus_U.rhoAtom_computeU(C0, el.fillings)
-    HC0 = plus_U.rhoAtom_grad(C0)
+    def eval_U(
+        C: dft.electrons.Wavefunction, *, requires_grad: bool = False
+    ) -> torch.Tensor:
+        el.C = C
+        plus_U.update_density(system)
+        plus_U.update_potential(system, requires_grad=requires_grad)
+        return system.energy["U"]
+
+    E0 = eval_U(C0, requires_grad=True)
+    HC0 = C0.zeros_like()
+    plus_U.add_hamiltonian(C0, HC0)
     # Also verify extra unoccupied bands do not alter E0 and C0 is not mutated:
     C_extra = C0.cat(dC[:, :, :2])
-    E_extra = plus_U.rhoAtom_computeU(C_extra, el.fillings)
+    E_extra = eval_U(C_extra)
     assert torch.allclose(E_extra, E0, atol=1e-13)
     assert C_extra.n_bands() == n_bands + 2
 
@@ -60,7 +69,7 @@ def test_plus_U_grad_elec(
 
     # 4th-order finite difference along C0 + t * dC:
     check_derivative(
-        lambda delta: plus_U.rhoAtom_computeU(C0 + delta, el.fillings),
+        lambda delta: eval_U(C0 + delta),
         dC,
         1e-3,
         dE_analytic,
@@ -74,9 +83,13 @@ def test_plus_U_grad_elec(
         assert np.isclose(E_val, float(ref.item()), rtol=1e-13, atol=1e-14)
 
     # Check Hermiticity of H_U at fixed potential (evaluated at C0):
-    plus_U.rhoAtom_computeU(C0, el.fillings)
-    M12 = (dC ^ plus_U.rhoAtom_grad(C0)).wait()
-    M21 = (C0 ^ plus_U.rhoAtom_grad(dC)).wait()
+    eval_U(C0, requires_grad=True)
+    HC0 = C0.zeros_like()
+    HdC = dC.zeros_like()
+    plus_U.add_hamiltonian(C0, HC0)
+    plus_U.add_hamiltonian(dC, HdC)
+    M12 = (dC ^ HC0).wait()
+    M21 = (C0 ^ HdC).wait()
     assert torch.allclose(M12, M21.adjoint(), atol=1e-12)
 
     # Check rho_atom is Hermitian and equivalent atoms satisfy symmetry invariants:
@@ -112,8 +125,10 @@ def test_plus_U_grad_geom(
     ions.positions.grad = torch.zeros_like(ions.positions)
     lattice.requires_grad_(True, clear=True)
 
-    plus_U.rhoAtom_computeU(C0, el.fillings)
-    plus_U.accumulate_geometry_grad(C0[:, :, : el.fillings.n_bands], wf)
+    el.C = C0
+    plus_U.update_density(system)
+    plus_U.update_potential(system)
+    plus_U.accumulate_geometry_grad(system, C0[:, :, : el.fillings.n_bands], wf)
     assert ions.positions.grad is not None
     assert lattice.grad is not None
     tr_U_rho = sum(
@@ -136,7 +151,9 @@ def test_plus_U_grad_geom(
     def eval_pos(delta: torch.Tensor) -> torch.Tensor:
         ions.positions.data.copy_(pos0 + delta)
         plus_U._beta_version = -1
-        return plus_U.rhoAtom_computeU(C0, el.fillings)
+        plus_U.update_density(system)
+        plus_U.update_potential(system, requires_grad=False)
+        return system.energy["U"]
 
     check_derivative(eval_pos, dx, 1e-4, dE_f_analytic, rtol=1e-7, atol=1e-9)
     ions.positions.data.copy_(pos0)
@@ -155,7 +172,9 @@ def test_plus_U_grad_geom(
     def eval_lat(delta: torch.Tensor) -> torch.Tensor:
         lattice.update(R0 + delta, report_change=False)
         plus_U._beta_version = -1
-        return plus_U.rhoAtom_computeU(C0, el.fillings)
+        plus_U.update_density(system)
+        plus_U.update_potential(system, requires_grad=False)
+        return system.energy["U"]
 
     check_derivative(eval_lat, dRbasis, 1e-4, dE_s_analytic, rtol=1e-7, atol=1e-9)
     lattice.update(R0, report_change=False)

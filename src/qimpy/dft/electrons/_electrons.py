@@ -6,16 +6,26 @@ import torch.distributed as dist
 
 from qimpy import log, rc, TreeNode, dft
 from qimpy.io import CheckpointPath, CheckpointContext, Checkpoint
-from qimpy.mpi import ProcessGrid, globalreduce
-from qimpy.math import abs_squared
+from qimpy.mpi import ProcessGrid
 from qimpy.lattice import Lattice, Kpoints, Kmesh, Kpath
 from qimpy.symmetries import Symmetries
 from qimpy.grid import FieldH
 from qimpy.dft.ions import Ions, LocalPS
-from . import Fillings, Basis, Density, Davidson, CheFSI, SCF, LCAO, Wavefunction
+from . import (
+    Fillings,
+    Basis,
+    Density,
+    Functional,
+    Kinetic,
+    Nonlocal,
+    Davidson,
+    CheFSI,
+    SCF,
+    LCAO,
+    Wavefunction,
+)
 from ._density_terms import Hartree
 from .xc import XC
-from ._hamiltonian import _hamiltonian
 
 
 class Electrons(TreeNode):
@@ -32,6 +42,7 @@ class Electrons(TreeNode):
     basis: Basis  #: Plane-wave basis for wavefunctions
     xc: XC  #: Exchange-correlation functional
     density: Density  #: Electron density and registered grid-density terms
+    functionals: list[Functional]  #: Registered electronic functionals
     diagonalize: Davidson  #: Hamiltonian diagonalization method
     scf: SCF  #: Self-consistent field method
     C: Wavefunction  #: Electronic wavefunctions
@@ -41,8 +52,6 @@ class Electrons(TreeNode):
     lcao: LCAO | None  #: If present, use LCAO initialization
     eig: torch.Tensor  #: Electronic orbital eigenvalues
     deig_max: float  #: Estimate of accuracy of current `eig`
-
-    hamiltonian = _hamiltonian
 
     def __init__(
         self,
@@ -208,10 +217,19 @@ class Electrons(TreeNode):
             symmetries=symmetries,
             n_spinor=self.n_spinor,
         )
+        # Register electronic functionals.
+        # Note: Nonlocal and Density are coupled for ultrasoft pseudopotentials via
+        # augmentation charge/potential (`ions.D_eff` and `density.n_tilde.grad`).
+        self.functionals = []
+        self.register(Kinetic())
+        self.register(Nonlocal())
         self.density = Density(self)
         self.density.register(self.xc)
         self.density.register(Hartree())
         self.density.register(LocalPS())
+        self.register(self.density)
+        if self.xc.plus_U:
+            self.register(self.xc.plus_U)
 
         # Initial wavefunctions and eigenvalues:
         self._n_bands_done = 0
@@ -348,23 +366,21 @@ class Electrons(TreeNode):
         self.fillings.mu_constrain = True  # make sure it's not updated
         log.info(f"  Set mu: {self.fillings.mu}  constrained: True")
 
+    def register(self, functional: Functional) -> None:
+        """Register an electronic energy functional."""
+        if functional not in self.functionals:
+            self.functionals.append(functional)
+
     def update_density(self, system: dft.System) -> None:
-        """Update electron density from wavefunctions and fillings.
-        Result is in system grid in reciprocal space."""
-        f = self.fillings.f
-        C_occ = self.C[:, :, : self.fillings.n_bands]  # ignore extra bands in n
-        self.density.update_density(C_occ, f, system)
-        if self.xc.plus_U:
-            self.xc.plus_U.update_rho_atom(self.C, self.fillings)
+        """Update electron density and orbital moments from wavefunctions and fillings."""
+        for functional in self.functionals:
+            functional.update_density(system)
 
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
-        """Update density-dependent energy terms and electron potential.
+        """Update density-mediated energy terms and electron potentials.
         If `requires_grad` is False, only compute the energy (skip the potentials)."""
-        self.density.update_potential(system, requires_grad=requires_grad)
-
-        # +U contributions:
-        if self.xc.plus_U:
-            system.energy["U"] = self.xc.plus_U.update_potential()
+        for functional in self.functionals:
+            functional.update_potential(system, requires_grad=requires_grad)
 
     def update(self, system: dft.System, requires_grad: bool = True) -> None:
         """Update electronic system to current wavefunctions and eigenvalues.
@@ -373,21 +389,15 @@ class Electrons(TreeNode):
         self.fillings.update(system.energy)
         self.update_density(system)
         self.update_potential(system, requires_grad)
-        f = self.fillings.f
-        system.energy["KE"] = globalreduce.sum(
-            self.C.band_ke()[:, :, : f.shape[2]] * self.basis.w_sk * f,
-            self.kpoints.group,
-        ).detach()
-        # Nonlocal projector:
-        beta_C = self.C.proj[..., : self.fillings.n_bands]
-        system.energy["Enl"] = globalreduce.sum(
-            (
-                (beta_C.conj() * (system.ions.D_all @ beta_C)).sum(dim=-2)
-                * self.basis.w_sk
-                * f
-            ).real,
-            self.kpoints.group,
-        ).detach()
+        for functional in self.functionals:
+            functional.update_energy(system)
+
+    def hamiltonian(self, C: Wavefunction) -> Wavefunction:
+        """Apply electronic Hamiltonian on wavefunction `C`"""
+        HC = C.zeros_like()
+        for functional in self.functionals:
+            functional.add_hamiltonian(C, HC)
+        return HC
 
     def accumulate_geometry_grad(self, system: dft.System) -> None:
         """Accumulate geometry gradient contributions of electronic energy.
@@ -399,58 +409,12 @@ class Electrons(TreeNode):
         `system.ions.Vloc_tilde.grad`, `system.ions.n_core_tilde.grad`
         and `system.ions.rho_tilde.grad`.
         """
-        C = self.C[:, :, : self.fillings.n_bands]
+        C_occ = self.C[:, :, : self.fillings.n_bands]
         wf = self.fillings.f * self.basis.w_sk
-
-        # Grid density terms (and tau stress):
-        self.density.accumulate_geometry_grad(system, C, wf)
-
-        # Kinetic, orthonormality constraint and volume contributions to stress:
-        if system.lattice.requires_grad:
-            # Wavefunction squared, with fillings and weights:
-            wf_coeff_sq = abs_squared(C.coeff).sum(dim=3)  # sum over spinors
-            wf_coeff_sq *= wf.unsqueeze(3)
-            if C.basis.real_wavefunctions:
-                wf_coeff_sq *= C.basis.real.Gweight_mine.view(1, 1, 1, -1)
-
-            # Kinetic:
-            lattice_grad_mine = (
-                wf_coeff_sq.sum(dim=(0, 2))[:, :, None, None]
-                * C.basis.get_ke_stress(C.basis.mine)
-            ).sum(dim=(0, 1))
-
-            # Orthonormality constraint:
-            eig = self.eig[..., : self.fillings.n_bands]
-            eye3 = torch.eye(3, device=rc.device)
-            lattice_grad_mine -= (wf_coeff_sq.sum(dim=-1) * eig).sum() * eye3
-
-            # Collect above local contributions over processes:
-            dist.all_reduce(lattice_grad_mine, group=self.group)
-            system.lattice.grad += lattice_grad_mine + eye3 * system.energy["KE"]
-
-        # Nonlocal:
-        ions = system.ions
-        augmentation = ions.augmentation
-        if ions.beta.requires_grad:
-            beta_C = C.proj
-            beta_C_grad = (ions.D_eff @ beta_C) * wf[:, :, None]
-            if augmentation is not None:
-                # Contribution from overlap augmentation:
-                eig = self.eig[..., : self.fillings.n_bands]
-                beta_C_grad -= (augmentation.q_all @ beta_C) * (wf * eig)[:, :, None]
-            if self.n_spinor == 2:
-                beta_C_grad = (
-                    beta_C_grad.unflatten(2, (-1, 2)).swapaxes(-2, -1).flatten(-2, -1)
-                )
-            system.ions.beta.grad = C.non_spinor @ beta_C_grad.transpose(-2, -1).conj()
-
-        # DFT+U:
-        if self.xc.plus_U:
-            self.xc.plus_U.accumulate_geometry_grad(C, wf)
-
-        # Contributions from density augmentation:
-        if augmentation is not None:
-            augmentation.geometry_grad(self.n_tilde.grad)
+        # Note: Nonlocal reads density.n_tilde.grad (`V_ks`), while
+        # Density does not overwrite it in accumulate_geometry_grad.
+        for functional in self.functionals:
+            functional.accumulate_geometry_grad(system, C_occ, wf)
 
     def run(self, system: dft.System, suffix: str = "") -> None:
         """Run any actions specified in the input."""
