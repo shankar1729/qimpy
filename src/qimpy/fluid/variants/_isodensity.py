@@ -21,7 +21,8 @@ class LA12(TreeNode):
     sigma: float  #: transition width in log(n)
 
     shape: FieldR  #: cavity shape function
-    _erfc_arg: torch.Tensor  #: erfc argument cached for gradient propoagation
+    _erfc_arg: torch.Tensor  #: erfc argument cached for gradient propagation
+    _n_sign: torch.Tensor  #: sign(n) for derivative of n.abs()
 
     def __init__(
         self,
@@ -37,13 +38,16 @@ class LA12(TreeNode):
     def update_shape(self, n_tilde: FieldH) -> None:
         n = (~n_tilde[0]).data
         eta = np.sqrt(0.5) / self.sigma
+        self._n_sign = n.sign()
         self._erfc_arg = eta * (n.abs() / self.nc).log()
         self.shape = FieldR(n_tilde.grid, data=0.5 * torch.erfc(self._erfc_arg))
 
     def propagate_shape_grad(self, n_tilde: FieldH) -> None:
         assert self.shape.grad is not None
         eta = np.sqrt(0.5) / self.sigma
-        prefactor = (-eta / (self.nc * np.sqrt(np.pi))) * self.shape.grad.data
+        prefactor = (
+            (-eta / (self.nc * np.sqrt(np.pi))) * self.shape.grad.data * self._n_sign
+        )
         exp_arg = -self._erfc_arg * (self._erfc_arg + 1.0 / eta)
         n_tilde.grad[0] += ~FieldR(n_tilde.grid, data=prefactor * torch.exp(exp_arg))
 

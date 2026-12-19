@@ -28,6 +28,7 @@ def _check_central_diff(
         ("system_Si_k_parallel_only", True, False),
         ("system_Si_mgga_U", True, True),
         ("system_H2O", False, True),
+        ("system_H2O_fluid", False, True),
     ],
     ids=[
         "Si",
@@ -35,6 +36,7 @@ def _check_central_diff(
         "Si_k_parallel_only",
         "Si_mgga_U",
         "H2O",
+        "H2O_fluid",
     ],
 )
 def test_derivatives_grad_geom(

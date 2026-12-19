@@ -199,11 +199,20 @@ def system_Si_mgga_U(make_dft_system: Callable[..., System]) -> System:
     )
 
 
-@pytest.fixture
-def system_H2O(test_pseudo_dir: Path) -> System:
+def _make_H2O_system(
+    test_pseudo_dir: Path,
+    *,
+    fluid: dict[str, Any] | None = None,
+    scf: dict[str, Any] | None = None,
+) -> System:
     psp_filenames = [
         _resolve_test_pseudo(test_pseudo_dir, symbol, ultrasoft=True) for symbol in "OH"
     ]
+    electrons_cfg: dict[str, Any] = dict(
+        basis=dict(ke_cutoff=10.0, real_wavefunctions=True)
+    )
+    if scf is not None:
+        electrons_cfg["scf"] = scf
     return System(
         lattice=dict(system=dict(name="Cubic", a=10.0)),
         ions=dict(
@@ -215,6 +224,21 @@ def system_H2O(test_pseudo_dir: Path) -> System:
                 ["O", 0.0, 0.0, 1.2],
             ],
         ),
-        electrons=dict(basis=dict(ke_cutoff=10.0, real_wavefunctions=True)),
+        electrons=electrons_cfg,
+        fluid=fluid,
         process_grid_shape=(1, 1, -1),
+    )
+
+
+@pytest.fixture
+def system_H2O(test_pseudo_dir: Path) -> System:
+    return _make_H2O_system(test_pseudo_dir)
+
+
+@pytest.fixture
+def system_H2O_fluid(test_pseudo_dir: Path) -> System:
+    return _make_H2O_system(
+        test_pseudo_dir,
+        fluid=dict(solvent="H2O", linear=dict(threshold=1e-11)),
+        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
     )
