@@ -158,10 +158,10 @@ class SpinUnpolarized(torch.nn.Module):
     ) -> torch.Tensor:
         n.requires_grad_(requires_grad)
         # Compute rs:
-        n_tot = n[0]
+        n_tot = n[0].clamp(min=1e-20)
         rs = get_rs(n_tot)
         # Compute energy:
-        E = (n_tot * self.get_ec(rs, rs)).sum() * scale_factor
+        E = (n[0] * self.get_ec(rs, rs)).sum() * scale_factor
         if requires_grad:
             E.backward()  # updates n.grad
         return E
@@ -185,11 +185,12 @@ class SpinPolarized(torch.nn.Module):
     ) -> torch.Tensor:
         n.requires_grad_(requires_grad)
         # Compute rs and zeta:
-        n_tot = n[0] + n[1]
+        n_up, n_dn = n.clamp(min=1e-20).unbind(0)
+        n_tot = n_up + n_dn
         rs = get_rs(n_tot)
-        zeta = (n[0] - n[1]) / n_tot
+        zeta = (n_up - n_dn) / n_tot
         # Compute energy:
-        E = (n_tot * self.get_ec(rs, zeta)).sum() * scale_factor
+        E = ((n[0] + n[1]) * self.get_ec(rs, zeta)).sum() * scale_factor
         if requires_grad:
             E.backward()  # updates n.grad
         return E

@@ -14,6 +14,7 @@ from .functional import Functional, get_libxc_functional_names, FunctionalsLibxc
 from . import lda, gga, mgga, PlusU
 
 N_CUT = 1e-16  # Regularization threshold for densities
+TAU_CUT = 1e-20  # Regularization threshold for kinetic energy densities
 
 
 class XC(TreeNode):
@@ -192,6 +193,9 @@ class XC(TreeNode):
         # Clamp low densities for numerical stability:
         clamp_sel = torch.where(n < N_CUT)
         n[clamp_sel] = N_CUT
+        if self.need_tau:
+            clamp_tau_sel = torch.where(tau < TAU_CUT)
+            tau[clamp_tau_sel] = TAU_CUT
         watch.stop()
 
         # Evaluate functionals:
@@ -280,6 +284,8 @@ class XC(TreeNode):
                     ).sum(dim=2)
             # --- contributions from KE density:
             if self.need_tau:
+                assert tau.grad is not None
+                tau.grad[clamp_tau_sel] = 0.0
                 from_magnetization_grad(tau, tau_in)
                 tau_tilde.grad += ~tau_in.grad
             # --- direct n contributions

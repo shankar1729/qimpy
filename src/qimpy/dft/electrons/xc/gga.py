@@ -55,8 +55,9 @@ class SpinScaled(torch.nn.Module):
         n_spins = n.shape[0]
         n.requires_grad_(requires_grad)
         sigma.requires_grad_(requires_grad)
-        rs = ((n_spins * 4.0 * np.pi / 3.0) * n) ** (-1.0 / 3)  # rs for each spin
-        s2 = ((18.0 * np.pi) ** (-2.0 / 3)) * sigma[::2] * (rs / n).square()
+        n_safe = n.clamp(min=1e-20)
+        rs = ((n_spins * 4.0 * np.pi / 3.0) * n_safe) ** (-1.0 / 3)  # rs for each spin
+        s2 = ((18.0 * np.pi) ** (-2.0 / 3)) * sigma[::2] * (rs / n_safe).square()
         e = self.compute(rs, s2)
         E = (e * n).sum() * scale_factor
         if requires_grad:
@@ -106,14 +107,14 @@ class SpinUnpolarized(torch.nn.Module):
         n.requires_grad_(requires_grad)
         sigma.requires_grad_(requires_grad)
         # Compute dimensionless parameters of correlation functionals:
-        n_tot = n[0]
+        n_tot = n[0].clamp(min=1e-20)
         rs = get_rs(n_tot)
         zeta = torch.zeros_like(rs)
         g = torch.ones_like(rs)
         sigma_tot = sigma[0]
         t2 = ((np.pi / 96) ** (2.0 / 3)) * sigma_tot * rs / n_tot.square()
         # Compute energy:
-        E = (n_tot * self.get_ec(rs, zeta, g, t2)).sum() * scale_factor
+        E = (n[0] * self.get_ec(rs, zeta, g, t2)).sum() * scale_factor
         if requires_grad:
             E.backward()  # updates n.grad and sigma.grad
         return E
@@ -138,29 +139,40 @@ class SpinPolarized(torch.nn.Module):
         n.requires_grad_(requires_grad)
         sigma.requires_grad_(requires_grad)
         # Compute dimensionless parameters of correlation functionals:
-        n_tot = n[0] + n[1]
+        n_up, n_dn = n.clamp(min=1e-20).unbind(0)
+        n_tot = n_up + n_dn
         rs = get_rs(n_tot)
-        zeta = (n[0] - n[1]) / n_tot
-        g = 0.5 * ((1.0 + zeta) ** (2.0 / 3) + (1.0 - zeta) ** (2.0 / 3))
+        zeta = (n_up - n_dn) / n_tot
+        zeta_p = (2.0 * n_up / n_tot).clamp(min=1e-20)
+        zeta_m = (2.0 * n_dn / n_tot).clamp(min=1e-20)
+        g = 0.5 * (zeta_p ** (2.0 / 3) + zeta_m ** (2.0 / 3))
         sigma_tot = sigma[0] + 2 * sigma[1] + sigma[2]
         t2 = ((np.pi / 96) ** (2.0 / 3)) * sigma_tot * rs / (g * n_tot).square()
         # Compute per-particle energy and total:
-        E = (n_tot * self.get_ec(rs, zeta, g, t2)).sum() * scale_factor
+        E = ((n[0] + n[1]) * self.get_ec(rs, zeta, g, t2)).sum() * scale_factor
         if requires_grad:
             E.backward()  # updates n.grad and sigma.grad
         return E
 
 
 def PW91_H0(
-    gamma: float, beta: float, g3: torch.Tensor, t2: torch.Tensor, ec_unif: torch.Tensor
+    gamma: float,
+    beta: float | torch.Tensor,
+    g3: torch.Tensor,
+    t2: torch.Tensor,
+    ec_unif: torch.Tensor,
 ) -> torch.Tensor:
     """H0 function (equations 13, 14) of PW91.
     Same as the H function (equations 7, 8) of PBE.
     Using a mixed notation, picking the shortest of both references: using g
     from PW91 (phi in PBE) and gamma from PBE (beta^2/(2*alpha) in PW91).
     """
-    beta_by_gamma = beta / gamma
-    At2 = t2 * beta_by_gamma / (torch.exp(-ec_unif / (gamma * g3)) - 1)
+    beta_by_gamma = (
+        beta / gamma
+        if isinstance(beta, torch.Tensor)
+        else torch.full((), beta / gamma, dtype=ec_unif.dtype, device=ec_unif.device)
+    )
+    At2 = t2 * beta_by_gamma / torch.expm1(-ec_unif / (gamma * g3))
     frac = (1.0 + At2) / (1.0 + At2 * (1.0 + At2))
     return gamma * g3 * (1.0 + beta_by_gamma * t2 * frac).log()
 
