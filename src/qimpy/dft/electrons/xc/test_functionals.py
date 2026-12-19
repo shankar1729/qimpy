@@ -32,6 +32,12 @@ _INTERNAL_FUNCTIONALS: list[tuple[str, Functional, str | None]] = [
     ("x_revtpss", mgga.x_tpss(True), "XC_MGGA_X_REVTPSS"),
     ("c_tpss", mgga.c_tpss(False), "XC_MGGA_C_TPSS"),
     ("c_revtpss", mgga.c_tpss(True), "XC_MGGA_C_REVTPSS"),
+    ("x_scan", mgga.x_scan("scan"), "XC_MGGA_X_SCAN"),
+    ("x_rscan", mgga.x_scan("rscan"), "XC_MGGA_X_RSCAN"),
+    ("x_r2scan", mgga.x_scan("r2scan"), "XC_MGGA_X_R2SCAN"),
+    ("c_scan", mgga.c_scan("scan"), "XC_MGGA_C_SCAN"),
+    ("c_rscan", mgga.c_scan("rscan"), "XC_MGGA_C_RSCAN"),
+    ("c_r2scan", mgga.c_scan("r2scan"), "XC_MGGA_C_R2SCAN"),
 ]
 
 _FUNC_PARAMS = [
@@ -197,7 +203,11 @@ def test_functional_edge_cases(fn: Functional, spin_polarized: bool) -> None:
 
 _XC_TAU_CLAMP_PARAMS = [
     pytest.param(func, pol, id=f"{func}-{'pol' if pol else 'unpol'}")
-    for func in (("mgga-tpss", "mgga_x_tpss") if LIBXC_AVAILABLE else ("mgga-tpss",))
+    for func in (
+        ("mgga-tpss", "mgga-scan", "mgga-rscan", "mgga-r2scan", "mgga_x_tpss")
+        if LIBXC_AVAILABLE
+        else ("mgga-tpss", "mgga-scan", "mgga-rscan", "mgga-r2scan")
+    )
     for pol in (False, True)
 ]
 

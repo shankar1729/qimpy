@@ -326,6 +326,9 @@ INTERNAL_FUNCTIONAL_NAMES = {
     "gga_pbesol",
     "mgga_tpss",
     "mgga_revtpss",
+    "mgga_scan",
+    "mgga_rscan",
+    "mgga_r2scan",
 }
 
 
@@ -387,6 +390,12 @@ def _get_functionals(name: str, scale_factor: float) -> list[Functional | str]:
             return [
                 mgga.x_tpss(scale_factor=scale_factor, rev=True),
                 mgga.c_tpss(scale_factor=scale_factor, rev=True),
+            ]
+        elif key in ("mgga_scan", "mgga_rscan", "mgga_r2scan"):
+            variant = key.removeprefix("mgga_")
+            return [
+                mgga.x_scan(variant=variant, scale_factor=scale_factor),
+                mgga.c_scan(variant=variant, scale_factor=scale_factor),
             ]
     else:
         # Check LibXC functionals:

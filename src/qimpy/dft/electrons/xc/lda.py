@@ -237,17 +237,23 @@ class SpinInterpolate3(torch.nn.Module):
         self.compute_ferro = Compute("ferro", *args)
         self.compute_stiff = Compute("stiff", *args)
 
-    def forward(self, rs: torch.Tensor, zeta: torch.Tensor) -> torch.Tensor:
-        # Calculate each spin channel:
-        ec_para = self.compute_para(rs)
-        ec_ferro = self.compute_ferro(rs)
-        ec_stiff = self.compute_stiff(rs)
-        # Interpolate between spin channels:
+    def _interp(
+        self,
+        zeta: torch.Tensor,
+        para: torch.Tensor,
+        ferro: torch.Tensor,
+        stiff: torch.Tensor,
+    ) -> torch.Tensor:
         spin_interp = get_spin_interp(zeta)
         zeta4 = zeta**4
         w1 = zeta4 * spin_interp
         w2 = (zeta4 - 1.0) * spin_interp * self.stiffness_scale
-        return ec_para + w1 * (ec_ferro - ec_para) + w2 * ec_stiff
+        return para + w1 * (ferro - para) + w2 * stiff
+
+    def forward(self, rs: torch.Tensor, zeta: torch.Tensor) -> torch.Tensor:
+        return self._interp(
+            zeta, self.compute_para(rs), self.compute_ferro(rs), self.compute_stiff(rs)
+        )
 
 
 class _C_PZ(torch.nn.Module):
@@ -304,14 +310,37 @@ class _C_PW(torch.nn.Module):
             "stiff": (0.11125, 10.357, 3.6231, 0.88026, 0.49671),
         }[spin_mode]
 
-    def forward(self, rs: torch.Tensor) -> torch.Tensor:
-        x = rs.sqrt()
-        den = (
+    def _den(self, x: torch.Tensor) -> torch.Tensor:
+        return (
             self.A2
             * x
             * (self.beta1 + x * (self.beta2 + x * (self.beta3 + x * self.beta4)))
         )
-        return -self.A2 * (1 + self.alpha * rs) * (1.0 + 1.0 / den).log()
+
+    def forward(self, rs: torch.Tensor) -> torch.Tensor:
+        x = rs.sqrt()
+        return -self.A2 * (1 + self.alpha * rs) * (1.0 + 1.0 / self._den(x)).log()
+
+    @torch.jit.export
+    def with_deriv(self, rs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute `ec` and `rs * d(ec)/d(rs)`."""
+        x = rs.sqrt()
+        den = self._den(x)
+        rs_dden = (
+            0.5
+            * self.A2
+            * x
+            * (
+                self.beta1
+                + x * (2.0 * self.beta2 + x * (3.0 * self.beta3 + 4.0 * x * self.beta4))
+            )
+        )
+        L = (1.0 + 1.0 / den).log()
+        ec = -self.A2 * (1.0 + self.alpha * rs) * L
+        rs_dec = -self.A2 * self.alpha * rs * L + (
+            self.A2 * (1.0 + self.alpha * rs) * rs_dden / (den * (den + 1.0))
+        )
+        return ec, rs_dec
 
 
 class _C_VWN(torch.nn.Module):
