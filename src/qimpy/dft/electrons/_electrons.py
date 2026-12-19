@@ -206,7 +206,7 @@ class Electrons(TreeNode):
             n_spinor=self.n_spinor,
         )
 
-        # Initialize exchange-correlation functional and electron density:
+        # Initialize exchange-correlation functional:
         self.add_child(
             "xc",
             XC,
@@ -217,6 +217,7 @@ class Electrons(TreeNode):
             symmetries=symmetries,
             n_spinor=self.n_spinor,
         )
+
         # Register electronic functionals.
         # Note: Nonlocal and Density are coupled for ultrasoft pseudopotentials via
         # augmentation charge/potential (`ions.D_eff` and `density.n_tilde.grad`).
@@ -224,12 +225,15 @@ class Electrons(TreeNode):
         self.register(Kinetic())
         self.register(Nonlocal())
         self.density = Density(self)
-        self.density.register(self.xc)
+        if self.xc._functionals:
+            self.density.register(self.xc)
         self.density.register(Hartree())
         self.density.register(LocalPS())
         self.register(self.density)
         if self.xc.plus_U:
             self.register(self.xc.plus_U)
+        if self.xc.exact_exchange:
+            self.register(self.xc.exact_exchange)
 
         # Initial wavefunctions and eigenvalues:
         self._n_bands_done = 0

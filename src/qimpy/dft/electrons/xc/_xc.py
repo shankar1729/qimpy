@@ -11,7 +11,7 @@ from qimpy.grid import FieldH, FieldR
 from qimpy.dft.ions import Ions
 from qimpy.symmetries import Symmetries
 from .functional import Functional, get_libxc_functional_names, FunctionalsLibxc
-from . import lda, gga, mgga, PlusU
+from . import lda, gga, mgga, ExactExchange, PlusU
 
 N_CUT = 1e-16  # Regularization threshold for densities
 TAU_CUT = 1e-20  # Regularization threshold for kinetic energy densities
@@ -23,6 +23,7 @@ class XC(TreeNode):
     _functional_name: str  #: Internal name of functional for checkpoint
     _functionals: list[Functional]  #: list of functionals that add up to XC
     plus_U: PlusU | None  #: optional DFT+U correction
+    exact_exchange: ExactExchange | None  #: optional exact-exchange contribution
     need_sigma: bool  #: whether overall functional needs gradient
     need_lap: bool  #: whether overall functional needs laplacian
     need_tau: bool  #: whether overall functional needs KE density
@@ -37,6 +38,7 @@ class XC(TreeNode):
         checkpoint_in: CheckpointPath = CheckpointPath(),
         functional: str | list[str] = "gga-pbe",
         plus_U: dict | PlusU | None = None,
+        exact_exchange: dict | ExactExchange | None = None,
     ):
         """Initialize exchange-correlation functional.
 
@@ -77,6 +79,7 @@ class XC(TreeNode):
         # Initialize internal and LibXC functional objects:
         self._functionals = []
         libxc_names: dict[str, float] = {}  # Libxc names with scale factors
+        a_xx = 0.0
         for func_name in functional:
             if "*" in func_name:
                 tokens = func_name.split("*")
@@ -84,6 +87,9 @@ class XC(TreeNode):
                 scale_factor = float(tokens[1])
             else:
                 scale_factor = 1.0
+            if func_name.lower().replace("-", "_") == "hartree_fock":
+                a_xx += scale_factor
+                continue
             for func in _get_functionals(func_name, scale_factor):
                 if isinstance(func, Functional):
                     self._functionals.append(func)
@@ -102,6 +108,13 @@ class XC(TreeNode):
             symmetries=symmetries,
             n_spins=(2 if (spin_polarized and n_spinor == 1) else 1),
             n_spinor=n_spinor,
+        )
+        self.add_child(
+            "exact_exchange",
+            ExactExchange,
+            exact_exchange,
+            checkpoint_in,
+            scale_factor=a_xx,
         )
 
         # Collect overall needs:
@@ -131,6 +144,9 @@ class XC(TreeNode):
         gradients into `n_with_core_tilde.grad` and `tau_tilde.grad` when
         `requires_grad` is True.
         """
+        if not self._functionals:
+            system.energy["Exc"] = torch.tensor(0.0, device=rc.device)
+            return
         grid = n_with_core_tilde.grid
         watch = StopWatch("xc.prepare")
         n_in = ~n_with_core_tilde
@@ -329,6 +345,7 @@ INTERNAL_FUNCTIONAL_NAMES = {
     "mgga_scan",
     "mgga_rscan",
     "mgga_r2scan",
+    "hartree_fock",
 }
 
 

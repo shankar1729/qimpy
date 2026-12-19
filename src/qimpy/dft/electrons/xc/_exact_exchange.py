@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from qimpy import TreeNode, dft, rc
+from qimpy.grid import FieldC, FieldR, Grid
+from qimpy.io import CheckpointContext, CheckpointPath
+from qimpy.lattice import Kmesh
+from qimpy.profiler import StopWatch
+from .. import Wavefunction
+
+
+def _band_ifft(
+    grid: Grid, coeff: torch.Tensor, fft_index: torch.Tensor, real_wf: bool
+) -> torch.Tensor:
+    """Inverse-FFT a single band `(n_spin, n_spinor, n_basis)` to real space."""
+    n_spin, n_spinor, _ = coeff.shape
+    grid_G_shape = grid.shapeH if real_wf else grid.shape
+    Cb = torch.zeros(
+        (int(np.prod(grid_G_shape)), n_spin, n_spinor),
+        dtype=coeff.dtype,
+        device=coeff.device,
+    )
+    Cb[fft_index] = coeff.permute(2, 0, 1)
+    return grid.ifft(Cb.permute(1, 2, 0).view((n_spin, n_spinor) + grid_G_shape))
+
+
+def _spherical_kernel(Rc: float, q: torch.Tensor, Gbasis: torch.Tensor) -> torch.Tensor:
+    """Compute spherically truncated Coulomb kernel `4*pi*(1 - cos(q*Rc))/q^2`."""
+    q_cart = q @ Gbasis.T
+    q_norm = q_cart.square().sum(dim=-1).sqrt()
+    return (2.0 * np.pi * (Rc**2)) * torch.sinc(q_norm * (Rc / (2.0 * np.pi))).square()
+
+
+class ExactExchange(TreeNode):
+    """Exact (Fock) exchange functional (full k-mesh, spherical truncation)."""
+
+    scale_factor: float  #: Exact-exchange mixing weight (`a_xx`)
+    _C_occ: Wavefunction | None
+    _f_occ: torch.Tensor | None
+    _w_spin: int
+    _group: dist.ProcessGroup | None
+
+    def __init__(
+        self,
+        *,
+        scale_factor: float = 0.0,
+        checkpoint_in: CheckpointPath = CheckpointPath(),
+    ) -> None:
+        super().__init__()
+        self.scale_factor = float(scale_factor)
+        self._C_occ = None
+        self._f_occ = None
+        self._w_spin = 1
+        self._group = None
+
+    def __bool__(self) -> bool:
+        return bool(self.scale_factor)
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        if self.scale_factor:
+            cp_path.attrs["scale_factor"] = self.scale_factor
+            return ["scale_factor"]
+        return []
+
+    def update_density(self, system: dft.System) -> None:
+        """Cache occupied `(C_occ, f_occ)` from `system.electrons` for exchange."""
+        if not self.scale_factor:
+            return
+        el = system.electrons
+        basis = el.basis
+        kpoints = basis.kpoints
+        assert isinstance(kpoints, Kmesh)
+        if kpoints.k.shape[0] != int(np.prod(kpoints.size)):
+            raise NotImplementedError(
+                "ExactExchange does not yet support k-point symmetry reduction"
+            )
+        n_bands = el.fillings.n_bands
+        C_occ = el.C[:, :, :n_bands]
+        C_occ_split = C_occ if C_occ.band_division else C_occ.split_bands().wait()
+        b_div = C_occ_split.band_division
+        b_slice = slice(None) if b_div is None else slice(b_div.i_start, b_div.i_stop)
+        self._C_occ = C_occ_split
+        self._f_occ = el.fillings.f[:, :, b_slice]
+        self._w_spin = el.w_spin
+        self._group = el.group
+
+    def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
+        pass
+
+    def update_energy(self, system: dft.System) -> None:
+        """Compute exact-exchange energy `EXX` from cached `(C_occ, f_occ)`."""
+        if not self.scale_factor:
+            return
+        assert (self._C_occ is not None) and (self._f_occ is not None)
+        system.energy["EXX"] = self._apply(
+            self._C_occ, f_in=self._f_occ, accumulate_HC=None
+        ).detach()
+
+    def add_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
+        """Apply exact-exchange Hamiltonian to `C`, accumulating into `HC`."""
+        if not self.scale_factor:
+            return
+        self._apply(C, f_in=None, accumulate_HC=HC)
+
+    def accumulate_geometry_grad(
+        self, system: dft.System, C_occ: Wavefunction, wf: torch.Tensor
+    ) -> None:
+        """Validate geometry gradients (exact exchange has no ionic-position term)."""
+        if self.scale_factor and system.lattice.requires_grad:
+            raise NotImplementedError("ExactExchange lattice stress")
+
+    def _apply(
+        self,
+        C_in: Wavefunction,
+        *,
+        f_in: torch.Tensor | None,
+        accumulate_HC: Wavefunction | None,
+    ) -> torch.Tensor:
+        """Evaluate EXX energy (when `f_in` is set) and/or apply `V_x` to `C_in`."""
+        assert (self._C_occ is not None) and (self._f_occ is not None)
+        assert self._group is not None
+        watch = StopWatch("ExactExchange.apply")
+
+        basis = C_in.basis
+        occ_basis = self._C_occ.basis
+        assert basis is occ_basis
+        grid = basis.grid
+        real_wf = basis.real_wavefunctions
+        FieldSpace = FieldR if real_wf else FieldC
+        G = grid.get_mesh("H" if real_wf else "G")
+        V = grid.lattice.volume
+        kpoints = basis.kpoints
+        assert isinstance(kpoints, Kmesh)
+        Nk = kpoints.k.shape[0]
+        Rc = (3.0 * V * Nk / (4.0 * np.pi)) ** (1.0 / 3)
+
+        need_split_basis = (C_in.band_division is None) and (basis.division.n_procs > 1)
+        C_in_split = C_in.split_bands().wait() if need_split_basis else C_in
+        HC_split = C_in_split.zeros_like() if accumulate_HC is not None else None
+
+        n_spin, nk_in, n_bands_in, n_spinor, _ = C_in_split.coeff.shape
+        k_div = kpoints.division
+        occ_coeff = self._C_occ.coeff.contiguous()
+        occ_f = self._f_occ.contiguous()
+        nk_occ, n_bands_occ, _, n_basis_occ = occ_coeff.shape[1:]
+        fft_index_occ = occ_basis.fft_index.contiguous()
+        group = self._group
+
+        EXX = torch.tensor(0.0, dtype=torch.double, device=rc.device)
+        i_sizes = torch.tensor(
+            [k_div.i_start, k_div.i_stop, n_bands_occ, n_basis_occ],
+            dtype=torch.long,
+            device=rc.device,
+        )
+        for j_process in range(group.size()):
+            j_sizes = (
+                i_sizes if j_process == group.rank() else torch.empty_like(i_sizes)
+            )
+            dist.broadcast(j_sizes, group=group, group_src=j_process)
+            k_other_start, k_other_stop, n_bands_other, n_basis_other = j_sizes.tolist()
+            nk_other = k_other_stop - k_other_start
+            if not (nk_other and n_bands_other and n_basis_other):
+                continue
+
+            if group.rank() == j_process:
+                fft_index_other = fft_index_occ
+                C_other = occ_coeff
+                f_other = occ_f
+            else:
+                fft_index_other = torch.empty(
+                    (nk_other, n_basis_other),
+                    dtype=fft_index_occ.dtype,
+                    device=rc.device,
+                )
+                C_other = torch.empty(
+                    (n_spin, nk_other, n_bands_other, n_spinor, n_basis_other),
+                    dtype=occ_coeff.dtype,
+                    device=rc.device,
+                )
+                f_other = torch.empty(
+                    (n_spin, nk_other, n_bands_other),
+                    dtype=occ_f.dtype,
+                    device=rc.device,
+                )
+            dist.broadcast(fft_index_other, group=group, group_src=j_process)
+            dist.broadcast(
+                torch.view_as_real(C_other), group=group, group_src=j_process
+            )
+            dist.broadcast(f_other, group=group, group_src=j_process)
+
+            for ik1_mine in range(nk_in):
+                ik1 = k_div.i_start + ik1_mine
+                k1 = kpoints.k[ik1]
+                w_k1 = float(kpoints.wk[ik1])
+                fft_k1 = basis.fft_index[ik1_mine]
+                for bk1 in range(n_bands_in):
+                    fbk1 = f_in[:, ik1_mine, bk1] if f_in is not None else None
+                    if (fbk1 is not None) and (not bool(fbk1.any())):
+                        continue
+                    Ipsi_k1 = _band_ifft(
+                        grid, C_in_split.coeff[:, ik1_mine, bk1], fft_k1, real_wf
+                    )
+                    for ik2_other in range(nk_other):
+                        ik2 = k_other_start + ik2_other
+                        k2 = kpoints.k[ik2]
+                        w_k2 = float(kpoints.wk[ik2])
+                        kernel = _spherical_kernel(Rc, k1 - k2 + G, grid.lattice.Gbasis)
+                        fft_k2_other = fft_index_other[ik2_other]
+                        for bk2 in range(n_bands_other):
+                            fbk2 = f_other[:, ik2_other, bk2]
+                            if not bool(fbk2.any()):
+                                continue
+                            Ipsi_k2 = _band_ifft(
+                                grid, C_other[:, ik2_other, bk2], fft_k2_other, real_wf
+                            )
+                            In = (
+                                torch.einsum(
+                                    "sSxyz, sSxyz -> sxyz", Ipsi_k1, Ipsi_k2.conj()
+                                )
+                                / V
+                            )
+                            n_pair = FieldSpace(grid, data=In)
+                            Kn = n_pair.convolve(kernel)
+                            if fbk1 is not None:
+                                prefac_E = (
+                                    -0.5
+                                    * self.scale_factor
+                                    * self._w_spin
+                                    * w_k1
+                                    * w_k2
+                                )
+                                EXX += (
+                                    prefac_E * fbk1 * fbk2 * (n_pair ^ Kn).real
+                                ).sum()
+                            if HC_split is not None:
+                                assert fbk2 is not None
+                                prefac_HC = (
+                                    -self.scale_factor
+                                    * w_k2
+                                    * fbk2[:, None, None, None, None]
+                                )
+                                grad_Ipsi_k1 = (
+                                    ~FieldSpace(
+                                        grid,
+                                        data=(prefac_HC * Ipsi_k2 * Kn.data[:, None]),
+                                    )
+                                ).data.flatten(-3)
+                                HC_split.coeff[:, ik1_mine, bk1] += grad_Ipsi_k1[
+                                    :, :, fft_k1
+                                ]
+
+        if f_in is not None:
+            dist.all_reduce(EXX, group=group)
+        if accumulate_HC is not None:
+            assert HC_split is not None
+            HC_result = HC_split.split_basis().wait() if need_split_basis else HC_split
+            HC_result.constrain()
+            accumulate_HC += HC_result
+        watch.stop()
+        return EXX

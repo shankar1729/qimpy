@@ -98,6 +98,7 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         compute_stress: bool = False,
         sym_override: str | None = None,
         k_size: tuple[int, int, int] = (2, 2, 2),
+        use_inversion: bool = True,
         ke_cutoff: float = 5.0,
         real_wavefunctions: bool = False,
         n_bands: int | None = None,
@@ -133,7 +134,7 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         if spin_polarized:
             fillings_cfg["M"] = m_init if fillings_M is None else fillings_M
         electrons_cfg: dict[str, Any] = dict(
-            k_mesh=dict(size=k_size),
+            k_mesh=dict(size=k_size, use_inversion=use_inversion),
             basis=dict(ke_cutoff=ke_cutoff, real_wavefunctions=real_wavefunctions),
             spinorial=spinorial,
             spin_polarized=spin_polarized,
