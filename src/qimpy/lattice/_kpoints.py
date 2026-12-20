@@ -162,26 +162,14 @@ class Kmesh(Kpoints):
         if np.any(np.logical_and(offset != 0, np.abs(offset) < min_offset)):
             raise ValueError(f"Nonzero offset < {min_offset:g} symmetry tolerance")
 
-        # Create full mesh:
-        grids1d = [
-            (offset[i] + torch.arange(size[i], device=rc.device)) / size[i]
-            for i in range(3)
-        ]
-        mesh = torch.stack(torch.meshgrid(*tuple(grids1d), indexing="ij")).view(3, -1).T
-        mesh -= torch.floor(0.5 + mesh)  # wrap to [-0.5,0.5)
-
-        not_found_index = int(size.prod())
-
         # Compute mapping of arbitrary k-points to mesh:
         def mesh_map(k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
             # Sizes and dimensions on torch:
             assert isinstance(size, np.ndarray)
-            size_i = torch.tensor(size, dtype=torch.int, device=rc.device)
+            size_i = rc.from_np(size)
             size_f = size_i.to(torch.double)  # need as both int and float
-            offset_f = torch.tensor(offset, device=rc.device)
-            stride_i = torch.tensor(
-                [size[1] * size[2], size[2], 1], dtype=torch.int, device=rc.device
-            )
+            offset_f = rc.from_np(offset)
+            stride_i = torch.tensor([size[1] * size[2], size[2], 1], device=rc.device)
             # Compute mesh coordinates:
             mesh_coord = k * size_f - offset_f
             int_coord = torch.round(mesh_coord)
@@ -199,6 +187,10 @@ class Kmesh(Kpoints):
             rot = symmetries.rot
 
         # Transform every k-point under every symmetry:
+        not_found_index = int(size.prod())
+        self.size = tuple(size)  # used by self.mesh
+        self.offset = tuple(offset)  # used by self.mesh
+        mesh = self.mesh
         # --- k-points transform by rot.T, so no transpose on right-multiply
         on_mesh, mesh_index = mesh_map(mesh @ rot)
         is_sym = on_mesh.all(dim=-1)
@@ -218,12 +210,9 @@ class Kmesh(Kpoints):
             f"Reduced {size.prod()} points on k-mesh to" f" {len(k)} under symmetries"
         )
         # --- store mapping from full k-mesh to reduced set:
-        size = tuple(size)
-        self.size = size
-        self.offset = tuple(offset)
         self.use_inversion = use_inversion
-        self.i_reduced = i_reduced.reshape(size)  # index into k
-        self.i_sym = i_sym.reshape(size)  # symmetry number to get to k
+        self.i_reduced = i_reduced.reshape(self.size)  # index into k
+        self.i_sym = i_sym.reshape(self.size)  # symmetry number to get to k
         # --- seperate combined symmetry index into symmetry and inversion:
         self.invert = torch.where(self.i_sym >= symmetries.n_sym, -1, +1)
         self.i_sym = self.i_sym % symmetries.n_sym
@@ -251,6 +240,17 @@ class Kmesh(Kpoints):
             ]
         )
         return saved_list
+
+    @property
+    def mesh(self) -> torch.Tensor:
+        """Full k-mesh (flattened)."""
+        grids1d = [
+            (offset_i + torch.arange(size_i, device=rc.device)) / size_i
+            for offset_i, size_i in zip(self.offset, self.size)
+        ]
+        mesh = torch.stack(torch.meshgrid(*tuple(grids1d), indexing="ij")).view(3, -1).T
+        mesh -= torch.floor(0.5 + mesh)  # wrap to [-0.5, 0.5)
+        return mesh
 
 
 class Kpath(Kpoints):

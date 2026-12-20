@@ -129,15 +129,7 @@ class ExactExchange(TreeNode):
         ProcessGrid.auxiliary("kb")
         symmetries = occ_basis.grid.symmetries
         eye3 = torch.eye(3, dtype=symmetries.rot.dtype, device=rc.device)
-        grids1d = [
-            (kpoints.offset[i] + torch.arange(kpoints.size[i], device=rc.device))
-            / kpoints.size[i]
-            for i in range(3)
-        ]
-        k_full = (
-            torch.stack(torch.meshgrid(*tuple(grids1d), indexing="ij")).view(3, -1).T
-        )
-        k_full -= torch.floor(0.5 + k_full)
+        k_full = kpoints.mesh
         i_reduced = kpoints.i_reduced.flatten()
         i_sym_arr = kpoints.i_sym.flatten()
         invert_arr = kpoints.invert.flatten()
