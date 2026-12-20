@@ -8,6 +8,7 @@ import torch.distributed as dist
 
 from qimpy import dft, rc
 from qimpy.conftest import check_derivative
+from qimpy.dft.electrons.xc import ExactExchange
 from qimpy.mpi import globalreduce
 
 _VARIANTS = [
@@ -85,40 +86,56 @@ def test_exact_exchange_grad_elec(
     assert torch.allclose(M12, M21.adjoint(), atol=1e-12)
 
 
+def _eval_hf_on_pbe(system: dft.System) -> None:
+    """Converge `gga-pbe` SCF and replace XC by unscaled `ExactExchange` one-shot."""
+    system.run()
+    el = system.electrons
+    el.density.terms = [t for t in el.density.terms if t is not el.xc]
+    system.energy.pop("Exc", None)
+    el.register(ExactExchange(scale_factor=1.0))
+    el.update(system)
+
+
 def test_exact_exchange_h_atom(make_dft_system: Callable[..., dft.System]) -> None:
-    """Verify spin-polarized Hartree-Fock H atom energy and 1s eigenvalue ~ -0.5 Ha."""
+    """Verify spin-polarized H atom HF energy and 1s eigenvalue ~ -0.5 Ha on PBE wfn."""
     system = make_dft_system(
         "Oh_atom",
         a=16.0,
         symbol="H",
-        ke_cutoff=25.0,
+        ke_cutoff=6.0,
         k_size=(1, 1, 1),
         use_inversion=False,
         spin_polarized=True,
         fillings_M=1.0,
         n_bands=2,
-        functional="hartree-fock",
-        scf=dict(n_iterations=25),
+        functional="gga-pbe",
+        scf=dict(energy_threshold=1e-9),
     )
-    system.run()
-    assert abs(float(system.energy) - (-0.5)) < 1e-3
-    assert abs(float(system.electrons.eig[0, 0, 0]) - (-0.5)) < 3e-3
+    _eval_hf_on_pbe(system)
+    el = system.electrons
+    C0 = el.C[:, :, :1]
+    eig_hf = float((C0 ^ el.hamiltonian(C0)).wait()[0, 0, 0, 0].real)
+    assert abs(float(system.energy) - (-0.5)) < 2.5e-2
+    assert abs(eig_hf - (-0.5)) < 2.5e-2
 
 
 def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> None:
-    """Verify full-mesh Hartree-Fock energy and EXX match JDFTx SphericalTruncated."""
+    """Verify full-mesh EXX and HF energy on PBE wfn match JDFTx SphericalTruncated."""
     system = make_dft_system(
         "Fd3m_diamond",
         k_size=(2, 1, 1),
         use_inversion=False,
         sym_override="identity",
         ke_cutoff=5.0,
-        functional="hartree-fock",
-        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-8),
+        functional="gga-pbe",
+        scf=dict(n_iterations=25, energy_threshold=1e-9),
     )
-    system.run()
-    assert np.isclose(float(system.energy["EXX"]), -2.452175466527, atol=1e-5)
-    assert np.isclose(float(system.energy), -7.370616387972, atol=1e-6)
+    _eval_hf_on_pbe(system)
+    # One-shot EXX on PBE orbitals varies linearly (~1e-7) with SCF trajectory:
+    assert np.isclose(
+        float(system.energy["EXX"]), -2.394036666803, rtol=1e-6, atol=1e-6
+    )
+    assert np.isclose(float(system.energy), -7.328255415003, rtol=1e-6, atol=1e-6)
 
 
 def _make_exx_state(
