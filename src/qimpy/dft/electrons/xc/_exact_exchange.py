@@ -11,8 +11,9 @@ from qimpy.grid import FieldC, FieldR, Grid
 from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.lattice import Kmesh
 from qimpy.mpi import ProcessGrid, get_block_slices
+from qimpy.math import special
 from qimpy.profiler import StopWatch
-from .. import Wavefunction, WavefunctionTransform
+from .. import Wavefunction, WavefunctionTransform, Basis
 
 
 def _band_ifft(
@@ -28,13 +29,6 @@ def _band_ifft(
     )
     Cb[fft_index] = coeff.movedim(-1, 0)
     return grid.ifft(Cb.movedim(0, -1).view(batch_shape + grid_G_shape))
-
-
-def _spherical_kernel(Rc: float, q: torch.Tensor, Gbasis: torch.Tensor) -> torch.Tensor:
-    """Compute spherically truncated Coulomb kernel `4*pi*(1 - cos(q*Rc))/q^2`."""
-    q_cart = q @ Gbasis.T
-    q_norm = q_cart.square().sum(dim=-1).sqrt()
-    return (2.0 * np.pi * (Rc**2)) * torch.sinc(q_norm * (Rc / (2.0 * np.pi))).square()
 
 
 class ExactExchange(TreeNode):
@@ -131,13 +125,10 @@ class ExactExchange(TreeNode):
         grid = basis.grid
         assert occ_basis.grid is grid
         real_wf = basis.real_wavefunctions
+        assert real_wf == occ_basis.real_wavefunctions
         FieldSpace = FieldR if real_wf else FieldC
         in_kpoints = basis.kpoints
         occ_kpoints = occ_basis.kpoints
-        assert isinstance(occ_kpoints, Kmesh)
-        nk_full = int(np.prod(occ_kpoints.size))
-        G = grid.get_mesh("H" if real_wf else "G")
-        Rc = (3.0 * grid.lattice.volume * nk_full / (4.0 * np.pi)) ** (1.0 / 3)
 
         need_split_basis = (C_in.band_division is None) and (basis.division.n_procs > 1)
         C_in_split = C_in.split_bands().wait() if need_split_basis else C_in
@@ -217,10 +208,6 @@ class ExactExchange(TreeNode):
                     )
                     EXX += self._apply_block(
                         grid,
-                        real_wf,
-                        G,
-                        Rc,
-                        nk_full,
                         Ipsi_k1,
                         fb1,
                         grad_Ipsi_k1,
@@ -251,10 +238,6 @@ class ExactExchange(TreeNode):
     def _apply_block(
         self,
         grid: Grid,
-        real_wf: bool,
-        G: torch.Tensor,
-        Rc: float,
-        nk_full: int,
         Ipsi_k1: torch.Tensor,
         fb1: torch.Tensor | None,
         grad_Ipsi_k1: torch.Tensor | None,
@@ -264,11 +247,12 @@ class ExactExchange(TreeNode):
         block_size: int,
     ) -> torch.Tensor:
         """Apply exact exchange to one real-space `b1` block against `other`."""
+        real_wf = not Ipsi_k1.is_complex()
         FieldSpace = FieldR if real_wf else FieldC
         V = grid.lattice.volume
         C_other, f_other, k_other_start = other
         nk_other = f_other.shape[1]
-        w_k2 = 1.0 / nk_full
+        w_k2 = self.occupied.wk_full
         prefac_E = -0.5 * self.scale_factor * self.occupied.w_spin * w_k1 * w_k2
         EXX_block = torch.zeros((), dtype=torch.double, device=Ipsi_k1.device)
 
@@ -286,7 +270,7 @@ class ExactExchange(TreeNode):
         ]
 
         for ik2_other, active_b2, k2p, basis_k2p, transform in k2p_entries:
-            kernel = _spherical_kernel(Rc, k1 - k2p + G, grid.lattice.Gbasis)
+            kernel = self.occupied.kernel(k1 - k2p)
             fft_k2p = basis_k2p.fft_index[0]
             for b2_slice in get_block_slices(len(active_b2), block_size):
                 b2_idx = active_b2[b2_slice]
@@ -331,13 +315,15 @@ class Occupied:
     C: Wavefunction
     f: torch.Tensor
     w_spin: float | int
-    group: dist.ProcessGroup
+    wk_full: float  #: k-point weight in full k-mesh
+    group: dist.ProcessGroup  #: group for division of k-mesh
     unfold: list[list[Unfold]]  #: list of unfoldings per reduced k-point
+    kernel: ExchangeKernel  #: exchange kernel regularized for occupied k-mesh size
 
     def __init__(
         self, system: dft.System, prev_occupied: Occupied | None = None
     ) -> None:
-        """Initialize from `system`, re-using `prev_occupied.unfold` if possible."""
+        """Initialize from `system`, re-using `prev_occupied` wherever possible."""
         el = system.electrons
         basis = el.basis
         kpoints = basis.kpoints
@@ -352,12 +338,17 @@ class Occupied:
         self.C = C_occ_split
         self.f = el.fillings.f[:, :, b_slice]
         self.w_spin = el.w_spin
+        self.wk_full = 1.0 / np.prod(kpoints.size)
         self.group = el.group
 
-        # Reuse unfolding if possible:
+        # Reuse non-trivial members wherever possible:
         if (prev_occupied is not None) and (basis is prev_occupied.C.basis):
+            self.kernel = prev_occupied.kernel
             self.unfold = prev_occupied.unfold
             return
+
+        # Initialize kernel:
+        self.kernel = ExchangeKernel(basis)
 
         # Calculate unfolding to full k-mesh from all reduced k-points:
         ProcessGrid.auxiliary("kb")  # collective warm-up of ProcessGrid/submeshes
@@ -378,3 +369,27 @@ class Occupied:
                     symmetries, i_sym, invert, basis_i, 0, basis_full_i, 0
                 )
                 unfold_i.append(Unfold(k_full_i, basis_full_i, transform))
+
+
+class ExchangeKernel:
+    """Regularized exchange kernel for a given full k-mesh basis.
+    Currently, hard-coded to spherical truncation.
+
+    TODO: generalize and link this with Coulomb."""
+
+    basis: Basis
+    iG: torch.Tensor
+
+    def __init__(self, basis: Basis) -> None:
+        assert isinstance(basis.kpoints, Kmesh)
+        self.iG = basis.grid.get_mesh("H" if basis.real_wavefunctions else "G")
+        self.basis = basis
+
+    def __call__(self, delta_k: torch.Tensor) -> torch.Tensor:
+        """Return exchange kernel for specified delta_k (fractional coordinates)."""
+        grid = self.basis.grid
+        supercell_volume = grid.lattice.volume * np.prod(self.basis.kpoints.size)
+        radius = (3.0 * supercell_volume / (4.0 * np.pi)) ** (1.0 / 3)
+        q = ((self.iG + delta_k) @ grid.lattice.Gbasis.T).norm(dim=-1)
+        j0 = special.jl_by_xl(0, 0.5 * radius * q)[0]
+        return (2 * np.pi * (radius**2)) * j0.square()
