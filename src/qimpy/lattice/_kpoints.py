@@ -23,32 +23,41 @@ class Kpoints(TreeNode):
     def __init__(
         self,
         *,
-        process_grid: ProcessGrid,
+        process_grid: ProcessGrid | None = None,
         k: torch.Tensor | None = None,
         wk: torch.Tensor | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
-        """Initialize from list of k-points and weights. Typically, this should
-        be used only by derived classes :class:`Kmesh` or :class:`Kpath`.
+        """Initialize from list of k-points and weights.
+
+        When `process_grid` is `None`, initializes auxiliary k-points without MPI
+        parallelization (using the shared `"Xkb"` auxiliary grid, useful for e.g.
+        single-k symmetry-transformed bases). In single-k mode (`k.shape[0] == 1`),
+        `wk` defaults to `[1.0]` if omitted.
         """
         super().__init__()
         if checkpoint_in:
             k = checkpoint_in.read("k")
             wk = checkpoint_in.read("wk")
         assert k is not None
+        if (wk is None) and (k.shape[0] == 1):
+            wk = torch.ones(1, dtype=torch.double, device=k.device)
         assert wk is not None
         assert abs(wk.sum() - 1.0) < 1e-14
         self.k = k
         self.wk = wk
 
         # Initialize process grid dimension (if -1) and split k-points:
+        is_auxiliary = process_grid is None
+        if process_grid is None:
+            process_grid = ProcessGrid.auxiliary("kb")
         process_grid.provide_n_tasks("k", k.shape[0])
         self.group = process_grid.get_group("k")
         self.division = TaskDivision(
             n_tot=k.shape[0],
             n_procs=self.group.size(),
             i_proc=self.group.rank(),
-            name="k-point",
+            name=(None if is_auxiliary else "k-point"),
         )
 
     def _save_checkpoint(

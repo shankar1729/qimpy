@@ -50,6 +50,8 @@ class Basis(TreeNode):
     division: TaskDivision  #: Division of basis across `group`
     mine: slice  #: Slice of basis entries local to this process
     real: BasisReal  #: Extra indices for real wavefunctions
+    _is_auxiliary: bool
+    _single_k_cache: dict[tuple[float, ...], Basis]
 
     apply_gradient = _apply_gradient
     apply_ke = _apply_ke
@@ -59,10 +61,10 @@ class Basis(TreeNode):
     def __init__(
         self,
         *,
-        process_grid: ProcessGrid,
+        process_grid: ProcessGrid | None,
         lattice: Lattice,
         ions: Ions,
-        symmetries: Symmetries,
+        symmetries: Symmetries | None,
         kpoints: Kpoints,
         n_spins: int,
         n_spinor: int,
@@ -119,6 +121,12 @@ class Basis(TreeNode):
             based on the number of bands and k-points being processed by each process.
         """
         super().__init__()
+        self._is_auxiliary = process_grid is None
+        if process_grid is None:
+            process_grid = ProcessGrid.auxiliary("kb")
+        elif rc.n_procs > 1:
+            ProcessGrid.auxiliary("kb")  # warm up collectively for single_k calls
+        self._single_k_cache = {}
         self.group = process_grid.get_group("b")
         self.group_kb = process_grid.get_group("kb")
         self.lattice = lattice
@@ -155,17 +163,21 @@ class Basis(TreeNode):
 
         # Initialize grid to match cutoff:
         self.ke_cutoff = float(ke_cutoff)
-        log.info("\nInitializing wavefunction grid:")
-        self.add_child(
-            "grid",
-            Grid,
-            grid,
-            checkpoint_in,
-            lattice=lattice,
-            symmetries=symmetries,
-            group=None,  # Never parallel
-            ke_cutoff_wavefunction=self.ke_cutoff,
-        )
+        if isinstance(grid, Grid):
+            self.grid = grid
+        else:
+            assert symmetries is not None
+            log.info("\nInitializing wavefunction grid:")
+            self.add_child(
+                "grid",
+                Grid,
+                grid,
+                checkpoint_in,
+                lattice=lattice,
+                symmetries=symmetries,
+                group=None,  # Never parallel
+                ke_cutoff_wavefunction=self.ke_cutoff,
+            )
 
         # Initialize or read indices, along with process-grid-dependent padding:
         # Both paths set iG, fft_index, n and its statistics (min, max, avg and tot)
@@ -180,7 +192,7 @@ class Basis(TreeNode):
             n_tot=self.n_tot,
             n_procs=self.group.size(),
             i_proc=self.group.rank(),
-            name="padded basis",
+            name=(None if self._is_auxiliary else "padded basis"),
         )
         self.division = div
         self.mine = slice(div.i_start, div.i_stop)
@@ -330,10 +342,33 @@ class Basis(TreeNode):
         n_procs_b = self.group.size()
         self.n_tot = ceildiv(self.n_max, n_procs_b) * n_procs_b
         self.n_avg = float(globalreduce.sum(self.n * self.wk, group))
-        log.info(
-            f"n_basis:  min: {self.n_min}  max: {self.n_max}"
-            f"  avg: {self.n_avg:.3f}  ideal: {self.n_ideal:.3f}"
-        )
+        if not self._is_auxiliary:
+            log.info(
+                f"n_basis:  min: {self.n_min}  max: {self.n_max}"
+                f"  avg: {self.n_avg:.3f}  ideal: {self.n_ideal:.3f}"
+            )
+
+    def single_k(self, k: torch.Tensor) -> Basis:
+        """Return a cached auxiliary unparallelized single-k `Basis` at `k`."""
+        k_vec = k.to(dtype=torch.double, device=rc.device).view(3)
+        key = tuple((np.round(k_vec.detach().cpu().numpy(), 12) + 0.0).tolist())
+        if key not in self._single_k_cache:
+            kpoints = Kpoints(process_grid=None, k=k_vec[None])
+            self._single_k_cache[key] = Basis(
+                process_grid=None,
+                lattice=self.lattice,
+                ions=self.ions,
+                symmetries=None,
+                kpoints=kpoints,
+                n_spins=self.n_spins,
+                n_spinor=self.n_spinor,
+                ke_cutoff=self.ke_cutoff,
+                real_wavefunctions=self.real_wavefunctions and not bool(k_vec.any()),
+                grid=self.grid,
+                fft_block_size=self.fft_block_size,
+                mpi_block_size=self.mpi_block_size,
+            )
+        return self._single_k_cache[key]
 
     def _initialize_indices(self) -> None:
         """Initialize iG, fft_index, n and its stats based on ke_cutoff."""

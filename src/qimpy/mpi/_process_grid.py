@@ -1,5 +1,6 @@
 from typing import Sequence
 import functools
+import itertools
 
 import numpy as np
 import torch.distributed as dist
@@ -32,6 +33,20 @@ class ProcessGrid:
         else:
             self.shape = np.full(len(dim_names), -1)  # all dimensions undetermined
         self._check_report()
+
+    @staticmethod
+    @functools.cache
+    def auxiliary(dim_names: str) -> "ProcessGrid":
+        """Shared grid that is unparallelized across all `dim_names`.
+        Efficient way to create a self ProcessGroup to avoid parallelization."""
+        grid = ProcessGrid("X" + dim_names, (rc.n_procs,) + (1,) * len(dim_names))
+        # Pre-warm all sub-meshes and process groups while all processes participate:
+        for r in range(1, len(dim_names) + 1):
+            for sub_dims in itertools.combinations(dim_names, r):
+                sub_name = "".join(sub_dims)
+                grid.get_submesh(sub_name)
+                grid.get_group(sub_name)
+        return grid
 
     def provide_n_tasks(self, dim_name: str, n_tasks: int) -> None:
         """Provide task count for a process grid dimension named `dim_name`.

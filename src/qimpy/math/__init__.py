@@ -6,6 +6,7 @@ __all__ = (
     "fft_suitable",
     "ceildiv",
     "cis",
+    "bmm",
     "abs_squared",
     "dagger",
     "accum_norm_",
@@ -22,6 +23,7 @@ __all__ = (
 from ._integer import prime_factorization, fft_suitable, ceildiv
 from ._linalg import (
     cis,
+    bmm,
     abs_squared,
     dagger,
     accum_norm_,

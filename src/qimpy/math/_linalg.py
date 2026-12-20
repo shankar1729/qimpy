@@ -13,6 +13,15 @@ def cis(x: torch.Tensor) -> torch.Tensor:
     return torch.polar(torch.ones_like(x), x)
 
 
+def bmm(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+    """Batch matrix multiply / dot product for integer tensors.
+    These operations are typically not supported for integers on accelerators."""
+    if len(B.shape) >= 2:  # matrix multiply
+        return (A[..., None] * B[..., None, :, :]).sum(dim=-2)
+    else:  # len(B.shape) == 1:  # dot product
+        return (A * B).sum(dim=-1)
+
+
 def abs_squared(x: torch.Tensor) -> torch.Tensor:
     """Compute absolute value squared of complex or real tensor.
     Avoids complex multiply and square root for efficiency."""

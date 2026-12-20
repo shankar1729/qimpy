@@ -5,6 +5,7 @@ __all__ = (
     "Fillings",
     "Basis",
     "Wavefunction",
+    "WavefunctionTransform",
     "Functional",
     "Kinetic",
     "Nonlocal",
@@ -21,6 +22,7 @@ __all__ = (
 from ._fillings import Fillings
 from ._basis import Basis
 from ._wavefunction import Wavefunction
+from ._wavefunction_transform import WavefunctionTransform
 from ._functional import Functional, Kinetic, Nonlocal
 from ._density import Density, DensityTerm
 from ._davidson import Davidson

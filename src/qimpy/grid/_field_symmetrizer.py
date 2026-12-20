@@ -7,7 +7,7 @@ import torch
 from qimpy import rc, log
 from qimpy.profiler import stopwatch
 from qimpy.mpi import TaskDivision, TaskDivisionCustom, DistributedSparseMatrix
-from qimpy.math import cis
+from qimpy.math import cis, bmm
 from . import Grid, FieldH
 
 
@@ -41,7 +41,7 @@ class FieldSymmetrizer:
             iH_wrapped = iH % shapeR
             is_conj = iH_wrapped[..., 2] >= shapeH[2]  # in redundant half
             iH_wrapped[is_conj] = (-iH_wrapped[is_conj]) % shapeR
-            return _bmm(iH_wrapped, stride_zxy), is_conj
+            return bmm(iH_wrapped, stride_zxy), is_conj
 
         # Find symmetry-reduced set:
         iH = grid.get_mesh("H", mine=False).movedim(2, 0).reshape(-1, 3)
@@ -49,7 +49,7 @@ class FieldSymmetrizer:
         min_equiv_index = get_index(iH)[0]  # lowest equivalent index
         for rot_i in rot:
             # iH transforms by rot.T, so no transpose on right-multiply:
-            index, is_conj = get_index(_bmm(iH, rot_i))
+            index, is_conj = get_index(bmm(iH, rot_i))
             min_equiv_index = torch.where(
                 is_conj,
                 min_equiv_index,  # should be reachable without conj
@@ -59,7 +59,7 @@ class FieldSymmetrizer:
         self._n_orbits = iH_reduced.shape[0]
 
         # Set up indices and multiplicities of each point in reduced set:
-        self._index, is_conj = get_index(_bmm(iH_reduced, rot).transpose(0, 1))
+        self._index, is_conj = get_index(bmm(iH_reduced, rot).transpose(0, 1))
         multiplicity = torch.bincount(self._index.flatten(), minlength=self._n_grid)
         self._inv_multiplicity = (1.0 / self.n_sym) / multiplicity
 
@@ -195,12 +195,3 @@ class FieldSymmetrizer:
             self._apply(v.data[..., 1:, :, :, :], self._spin_operators)
         else:
             self._apply(v.data[..., None, :, :, :], self._scalar_operators)
-
-
-def _bmm(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
-    """Batch matrix multiply / dot product for integer tensors.
-    These operations are typically not supported for integers on accelerators."""
-    if len(B.shape) >= 2:  # matrix multiply
-        return (A[..., None] * B[..., None, :, :]).sum(dim=-2)
-    else:  # len(B.shape) == 1:  # dot product
-        return (A * B).sum(dim=-1)
