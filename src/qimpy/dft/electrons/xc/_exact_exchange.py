@@ -10,9 +10,9 @@ from qimpy import TreeNode, dft, rc
 from qimpy.grid import FieldC, FieldR, Grid
 from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.lattice import Kmesh
-from qimpy.mpi import get_block_slices
+from qimpy.mpi import ProcessGrid, get_block_slices
 from qimpy.profiler import StopWatch
-from .. import Wavefunction
+from .. import Wavefunction, WavefunctionTransform
 
 
 def _band_ifft(
@@ -38,7 +38,7 @@ def _spherical_kernel(Rc: float, q: torch.Tensor, Gbasis: torch.Tensor) -> torch
 
 
 class ExactExchange(TreeNode):
-    """Exact (Fock) exchange functional (full k-mesh, spherical truncation)."""
+    """Exact (Fock) exchange functional (spherical truncated kernel)."""
 
     scale_factor: float  #: Exact-exchange mixing weight (`a_xx`)
     fft_block_size: int  #: Block size for band FFTs (0 selects automatically)
@@ -46,6 +46,11 @@ class ExactExchange(TreeNode):
     _f_occ: torch.Tensor | None
     _w_spin: int
     _group: dist.ProcessGroup | None
+    _unfold_basis: dft.electrons.Basis | None
+    _unfold_kpoints: Kmesh | None
+    _unfold: list[
+        list[tuple[torch.Tensor, dft.electrons.Basis, WavefunctionTransform | None]]
+    ]
 
     def __init__(
         self,
@@ -70,6 +75,9 @@ class ExactExchange(TreeNode):
         self._f_occ = None
         self._w_spin = 1
         self._group = None
+        self._unfold_basis = None
+        self._unfold_kpoints = None
+        self._unfold = []
 
     def __bool__(self) -> bool:
         return bool(self.scale_factor)
@@ -100,10 +108,6 @@ class ExactExchange(TreeNode):
         basis = el.basis
         kpoints = basis.kpoints
         assert isinstance(kpoints, Kmesh)
-        if kpoints.k.shape[0] != int(np.prod(kpoints.size)):
-            raise NotImplementedError(
-                "ExactExchange does not yet support k-point symmetry reduction"
-            )
         n_bands = el.fillings.n_bands
         C_occ = el.C[:, :, :n_bands]
         C_occ_split = C_occ if C_occ.band_division else C_occ.split_bands().wait()
@@ -113,6 +117,63 @@ class ExactExchange(TreeNode):
         self._f_occ = el.fillings.f[:, :, b_slice]
         self._w_spin = el.w_spin
         self._group = el.group
+        self._setup_unfold(basis)
+
+    def _setup_unfold(self, occ_basis: dft.electrons.Basis) -> None:
+        """Cache symmetry unfolding `(k2', basis_k2', transform)` per reduced `k2`."""
+        kpoints = occ_basis.kpoints
+        assert isinstance(kpoints, Kmesh)
+        if (self._unfold_basis is occ_basis) and (self._unfold_kpoints is kpoints):
+            return
+        # Ensure auxiliary single-k ProcessGrid/submeshes are warmed collectively:
+        ProcessGrid.auxiliary("kb")
+        symmetries = occ_basis.grid.symmetries
+        eye3 = torch.eye(3, dtype=symmetries.rot.dtype, device=rc.device)
+        grids1d = [
+            (kpoints.offset[i] + torch.arange(kpoints.size[i], device=rc.device))
+            / kpoints.size[i]
+            for i in range(3)
+        ]
+        k_full = (
+            torch.stack(torch.meshgrid(*tuple(grids1d), indexing="ij")).view(3, -1).T
+        )
+        k_full -= torch.floor(0.5 + k_full)
+        i_reduced = kpoints.i_reduced.flatten()
+        i_sym_arr = kpoints.i_sym.flatten()
+        invert_arr = kpoints.invert.flatten()
+
+        unfold: list[
+            list[tuple[torch.Tensor, dft.electrons.Basis, WavefunctionTransform | None]]
+        ] = [[] for _ in range(kpoints.k.shape[0])]
+        for ik2 in range(kpoints.k.shape[0]):
+            k2 = kpoints.k[ik2]
+            basis_k2 = occ_basis.single_k(k2)
+            for ik_full in torch.where(i_reduced == ik2)[0].tolist():
+                i_sym = int(i_sym_arr[ik_full].item())
+                invert = int(invert_arr[ik_full].item())
+                k2p = k_full[ik_full]
+                basis_k2p = occ_basis.single_k(k2p)
+                is_identity = (
+                    bool((symmetries.rot[i_sym] == eye3).all().item())
+                    and not bool(
+                        (symmetries.trans[i_sym].abs() > symmetries.tolerance)
+                        .any()
+                        .item()
+                    )
+                    and (invert == 1)
+                    and not bool(torch.round(k2 - k2p).any().item())
+                )
+                xform = (
+                    None
+                    if is_identity
+                    else WavefunctionTransform(
+                        symmetries, i_sym, invert, basis_k2, 0, basis_k2p, 0
+                    )
+                )
+                unfold[ik2].append((k2p, basis_k2p, xform))
+        self._unfold_basis = occ_basis
+        self._unfold_kpoints = kpoints
+        self._unfold = unfold
 
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
         pass
@@ -152,16 +213,17 @@ class ExactExchange(TreeNode):
         watch = StopWatch("ExactExchange.apply")
 
         basis = C_in.basis
-        assert self._C_occ.basis is basis
+        occ_basis = self._C_occ.basis
         grid = basis.grid
+        assert occ_basis.grid is grid
         real_wf = basis.real_wavefunctions
         FieldSpace = FieldR if real_wf else FieldC
-        kpoints = basis.kpoints
-        assert isinstance(kpoints, Kmesh)
+        in_kpoints = basis.kpoints
+        occ_kpoints = occ_basis.kpoints
+        assert isinstance(occ_kpoints, Kmesh)
+        nk_full = int(np.prod(occ_kpoints.size))
         G = grid.get_mesh("H" if real_wf else "G")
-        Rc = (3.0 * grid.lattice.volume * kpoints.k.shape[0] / (4.0 * np.pi)) ** (
-            1.0 / 3
-        )
+        Rc = (3.0 * grid.lattice.volume * nk_full / (4.0 * np.pi)) ** (1.0 / 3)
 
         need_split_basis = (C_in.band_division is None) and (basis.division.n_procs > 1)
         C_in_split = C_in.split_bands().wait() if need_split_basis else C_in
@@ -169,16 +231,16 @@ class ExactExchange(TreeNode):
 
         n_spin, nk_in, n_bands_in, n_spinor, _ = C_in_split.coeff.shape
         block_size = self._get_fft_block_size(n_spin, grid.shape)
-        k_div = kpoints.division
+        in_k_div = in_kpoints.division
+        occ_k_div = occ_kpoints.division
         occ_coeff = self._C_occ.coeff.contiguous()
         occ_f = self._f_occ.contiguous()
         n_bands_occ, _, n_basis_occ = occ_coeff.shape[2:]
-        fft_index_occ = self._C_occ.basis.fft_index.contiguous()
         group = self._group
 
         EXX = torch.tensor(0.0, dtype=torch.double, device=rc.device)
         i_sizes = torch.tensor(
-            [k_div.i_start, k_div.i_stop, n_bands_occ, n_basis_occ],
+            [occ_k_div.i_start, occ_k_div.i_stop, n_bands_occ, n_basis_occ],
             dtype=torch.long,
             device=rc.device,
         )
@@ -193,15 +255,9 @@ class ExactExchange(TreeNode):
                 continue
 
             if group.rank() == j_process:
-                fft_index_other = fft_index_occ
                 C_other = occ_coeff
                 f_other = occ_f
             else:
-                fft_index_other = torch.empty(
-                    (nk_other, n_basis_other),
-                    dtype=fft_index_occ.dtype,
-                    device=rc.device,
-                )
                 C_other = torch.empty(
                     (n_spin, nk_other, n_bands_other, n_spinor, n_basis_other),
                     dtype=occ_coeff.dtype,
@@ -212,15 +268,16 @@ class ExactExchange(TreeNode):
                     dtype=occ_f.dtype,
                     device=rc.device,
                 )
-            dist.broadcast(fft_index_other, group=group, group_src=j_process)
             dist.broadcast(
                 torch.view_as_real(C_other), group=group, group_src=j_process
             )
             dist.broadcast(f_other, group=group, group_src=j_process)
 
-            other = (C_other, f_other, fft_index_other, k_other_start)
+            other = (C_other, f_other, k_other_start)
             for ik1_mine in range(nk_in):
-                ik1 = k_div.i_start + ik1_mine
+                ik1 = in_k_div.i_start + ik1_mine
+                k1 = in_kpoints.k[ik1]
+                w_k1 = float(in_kpoints.wk[ik1])
                 fft_k1 = basis.fft_index[ik1_mine]
                 if (f_in is not None) and (accumulate_HC is None):
                     active_b1 = torch.where(f_in[:, ik1_mine].any(dim=0))[0]
@@ -245,13 +302,16 @@ class ExactExchange(TreeNode):
                         torch.zeros_like(Ipsi_k1) if HC_split is not None else None
                     )
                     EXX += self._apply_block(
-                        basis,
+                        grid,
+                        real_wf,
                         G,
                         Rc,
+                        nk_full,
                         Ipsi_k1,
                         fb1,
                         grad_Ipsi_k1,
-                        ik1,
+                        k1,
+                        w_k1,
                         other,
                         block_size,
                     )
@@ -276,48 +336,52 @@ class ExactExchange(TreeNode):
 
     def _apply_block(
         self,
-        basis: dft.electrons.Basis,
+        grid: Grid,
+        real_wf: bool,
         G: torch.Tensor,
         Rc: float,
+        nk_full: int,
         Ipsi_k1: torch.Tensor,
         fb1: torch.Tensor | None,
         grad_Ipsi_k1: torch.Tensor | None,
-        ik1: int,
-        other: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int],
+        k1: torch.Tensor,
+        w_k1: float,
+        other: tuple[torch.Tensor, torch.Tensor, int],
         block_size: int,
     ) -> torch.Tensor:
         """Apply exact exchange to one real-space `b1` block against `other`."""
-        grid = basis.grid
-        real_wf = basis.real_wavefunctions
         FieldSpace = FieldR if real_wf else FieldC
         V = grid.lattice.volume
-        kpoints = basis.kpoints
-        assert isinstance(kpoints, Kmesh)
-        k1 = kpoints.k[ik1]
-        w_k1 = float(kpoints.wk[ik1])
-
-        C_other, f_other, fft_index_other, k_other_start = other
+        C_other, f_other, k_other_start = other
         nk_other = f_other.shape[1]
+        w_k2 = 1.0 / nk_full
+        prefac_E = -0.5 * self.scale_factor * self._w_spin * w_k1 * w_k2
         EXX_block = torch.zeros((), dtype=torch.double, device=Ipsi_k1.device)
 
-        for ik2_other in range(nk_other):
-            active_b2 = torch.where(f_other[:, ik2_other].any(dim=0))[0]
-            if not active_b2.numel():
-                continue
-            ik2 = k_other_start + ik2_other
-            w_k2 = float(kpoints.wk[ik2])
-            kernel = _spherical_kernel(Rc, k1 - kpoints.k[ik2] + G, grid.lattice.Gbasis)
-            fft_k2_other = fft_index_other[ik2_other]
-            prefac_E = -0.5 * self.scale_factor * self._w_spin * w_k1 * w_k2
+        active_by_k2 = [
+            torch.where(f_other[:, ik2_other].any(dim=0))[0]
+            for ik2_other in range(nk_other)
+        ]
+        k2p_entries = [
+            (ik2_other, active_b2, k2p, basis_k2p, xform)
+            for ik2_other, active_b2 in enumerate(active_by_k2)
+            if active_b2.numel()
+            for k2p, basis_k2p, xform in self._unfold[k_other_start + ik2_other]
+        ]
+
+        for ik2_other, active_b2, k2p, basis_k2p, xform in k2p_entries:
+            kernel = _spherical_kernel(Rc, k1 - k2p + G, grid.lattice.Gbasis)
+            fft_k2p = basis_k2p.fft_index[0]
+            n_k2p = int(basis_k2p.n[0].item())
             for b2_slice in get_block_slices(len(active_b2), block_size):
                 b2_idx = active_b2[b2_slice]
                 fb2 = f_other[:, ik2_other, b2_idx]
-                Ipsi_k2 = _band_ifft(
-                    grid,
-                    C_other[:, ik2_other, b2_idx].transpose(0, 1),
-                    fft_k2_other,
-                    real_wf,
-                )
+                coeff_b2 = C_other[:, ik2_other, b2_idx]
+                if xform is not None:
+                    coeff_b2 = xform.transform_coeff(coeff_b2)
+                else:
+                    coeff_b2 = coeff_b2[..., :n_k2p]
+                Ipsi_k2 = _band_ifft(grid, coeff_b2.transpose(0, 1), fft_k2p, real_wf)
                 In = (
                     torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_k1, Ipsi_k2.conj())
                     / V

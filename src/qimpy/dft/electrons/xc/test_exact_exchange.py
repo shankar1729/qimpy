@@ -8,6 +8,7 @@ import torch.distributed as dist
 
 from qimpy import dft, rc
 from qimpy.conftest import check_derivative
+from qimpy.dft.electrons import WavefunctionTransform
 from qimpy.dft.electrons.xc import ExactExchange
 from qimpy.mpi import globalreduce
 
@@ -99,14 +100,16 @@ def test_exact_exchange_grad_elec(
             exx.fft_block_size = saved_bs
 
 
-def _eval_hf_on_pbe(system: dft.System) -> None:
+def _eval_hf_on_pbe(system: dft.System) -> ExactExchange:
     """Converge `gga-pbe` SCF and replace XC by unscaled `ExactExchange` one-shot."""
     system.run()
     el = system.electrons
     el.density.terms = [t for t in el.density.terms if t is not el.xc]
     system.energy.pop("Exc", None)
-    el.register(ExactExchange(scale_factor=1.0))
+    exx = ExactExchange(scale_factor=1.0)
+    el.register(exx)
     el.update(system)
+    return exx
 
 
 def test_exact_exchange_h_atom(make_dft_system: Callable[..., dft.System]) -> None:
@@ -149,6 +152,187 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
         float(system.energy["EXX"]), -2.394036666803, rtol=1e-6, atol=1e-6
     )
     assert np.isclose(float(system.energy), -7.328255415003, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("geom_name", "symbol", "spinorial", "k_size", "ke_cutoff"),
+    [
+        pytest.param("Fd3m_diamond", "Si", False, (2, 2, 2), 5.0, id="Fd3m"),
+        pytest.param("D4h_nonsymmorphic", "H", False, (2, 2, 2), 6.0, id="D4h-nonsym"),
+        pytest.param("D3h_ring", "H", True, (3, 3, 1), 5.0, id="D3h-spinorial"),
+    ],
+)
+def test_exact_exchange_symmetries(
+    make_dft_system: Callable[..., dft.System],
+    geom_name: str,
+    symbol: str,
+    spinorial: bool,
+    k_size: tuple[int, int, int],
+    ke_cutoff: float,
+) -> None:
+    """Verify symmetry-reduced EXX matches full mesh, Hermiticity, and MPI sync."""
+
+    def _run_case(
+        *, sym_override: str | None, use_inversion: bool
+    ) -> tuple[dft.System, ExactExchange]:
+        system = make_dft_system(
+            geom_name,
+            symbol=symbol,
+            spinorial=spinorial,
+            sym_override=sym_override,
+            k_size=k_size,
+            use_inversion=use_inversion,
+            ke_cutoff=ke_cutoff,
+            smearing="Gauss",
+            sigma=0.02,
+            functional="gga-pbe",
+            scf=dict(n_iterations=30, energy_threshold=1e-9),
+        )
+        return system, _eval_hf_on_pbe(system)
+
+    sys_red, exx = _run_case(sym_override=None, use_inversion=True)
+    sys_full, _ = _run_case(sym_override="identity", use_inversion=False)
+    exx_red = float(sys_red.energy["EXX"])
+    etot_red = float(sys_red.energy)
+    assert np.isclose(exx_red, float(sys_full.energy["EXX"]), rtol=1e-5, atol=1e-5)
+    assert np.isclose(etot_red, float(sys_full.energy), rtol=1e-5, atol=1e-5)
+
+    if rc.n_procs > 1:
+        ref = torch.tensor([exx_red], device=rc.device)
+        dist.broadcast(ref, src=0)
+        assert np.isclose(exx_red, float(ref.item()), rtol=1e-13, atol=1e-14)
+
+    # Check V_x Hermiticity on reduced k-mesh and invariance to unoccupied bands:
+    el = sys_red.electrons
+    assert bool(exx)
+    C0 = el.C[:, :, : el.fillings.n_bands].clone()
+    C0._proj_invalidate()
+    dC = C0.clone()
+    dC.randomize(seed=99)
+    el.C = C0
+    exx.update_density(sys_red)
+    exx.update_energy(sys_red)
+    E0 = sys_red.energy["EXX"].clone()
+    HC0, HdC = C0.zeros_like(), dC.zeros_like()
+    exx.add_hamiltonian(C0, HC0)
+    exx.add_hamiltonian(dC, HdC)
+    assert torch.allclose((dC ^ HC0).wait(), (C0 ^ HdC).wait().adjoint(), atol=1e-12)
+
+    el.C = C0.cat(dC[:, :, :2])
+    exx.update_density(sys_red)
+    exx.update_energy(sys_red)
+    assert torch.allclose(sys_red.energy["EXX"], E0, atol=1e-13)
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize(
+    ("geom_name", "symbol", "spinorial", "k_size"),
+    [
+        pytest.param("Fd3m_diamond", "Si", False, (2, 2, 2), id="Fd3m"),
+        pytest.param("D4h_nonsymmorphic", "H", False, (3, 2, 1), id="D4h-nonsym"),
+        pytest.param("D3h_ring", "H", True, (3, 3, 1), id="D3h-spinorial"),
+    ],
+)
+def test_exact_exchange_hamiltonian_symmetries(
+    make_dft_system: Callable[..., dft.System],
+    geom_name: str,
+    symbol: str,
+    spinorial: bool,
+    k_size: tuple[int, int, int],
+) -> None:
+    """Verify symmetry-reduced `add_hamiltonian` matches unfolded full-mesh `V_x`."""
+
+    def _make_rand_sys(sym_override: str | None, use_inversion: bool) -> dft.System:
+        return make_dft_system(
+            geom_name,
+            symbol=symbol,
+            spinorial=spinorial,
+            sym_override=sym_override,
+            k_size=k_size,
+            use_inversion=use_inversion,
+            ke_cutoff=4.0,
+            n_bands=6 if spinorial else 4,
+            smearing="Gauss",
+            sigma=0.02,
+            lcao_iterations=0,
+            functional="hartree-fock",
+        )
+
+    sys_red = _make_rand_sys(None, True)
+    el_r = sys_red.electrons
+    C_r = el_r.C.clone()
+    C_r.randomize(seed=7)
+    el_r.C = C_r
+    rng = torch.Generator().manual_seed(42)
+    el_r.fillings.f = torch.rand(
+        el_r.fillings.f.shape, dtype=torch.double, generator=rng
+    ).to(rc.device)
+    exx_r = el_r.xc.exact_exchange
+    assert exx_r is not None
+    exx_r.update_density(sys_red)
+    HC_r = C_r.zeros_like()
+    exx_r.add_hamiltonian(C_r, HC_r)
+
+    sys_full = _make_rand_sys("identity", False)
+    el_f = sys_full.electrons
+    kp_r, kp_f = el_r.kpoints, el_f.kpoints
+    C_f, f_f = el_f.C.zeros_like(), torch.zeros_like(el_f.fillings.f)
+    grids1d = [
+        (kp_r.offset[d] + torch.arange(kp_r.size[d], device=rc.device)) / kp_r.size[d]
+        for d in range(3)
+    ]
+    k_full = torch.stack(torch.meshgrid(*tuple(grids1d), indexing="ij")).view(3, -1).T
+    k_full -= torch.floor(0.5 + k_full)
+    i_red = kp_r.i_reduced.flatten()
+    i_sym = kp_r.i_sym.flatten()
+    inv_arr = kp_r.invert.flatten()
+    for ik_full in range(k_full.shape[0]):
+        dists = (
+            ((kp_f.k - k_full[ik_full]) - torch.round(kp_f.k - k_full[ik_full]))
+            .abs()
+            .sum(dim=-1)
+        )
+        ik_f = int(torch.argmin(dists).item())
+        ik_r = int(i_red[ik_full].item())
+        xform = WavefunctionTransform(
+            sys_red.symmetries,
+            int(i_sym[ik_full].item()),
+            int(inv_arr[ik_full].item()),
+            el_r.basis,
+            ik_r,
+            el_f.basis,
+            ik_f,
+        )
+        C_f.coeff[:, ik_f] = xform.transform_coeff(C_r.coeff[:, ik_r])
+        f_f[:, ik_f] = el_r.fillings.f[:, ik_r]
+    el_f.C = C_f
+    el_f.fillings.f = f_f
+    exx_f = el_f.xc.exact_exchange
+    assert exx_f is not None
+    exx_f.update_density(sys_full)
+
+    C_in_f = C_f.zeros_like()
+    red_to_full: dict[int, int] = {}
+    for ik_r in range(kp_r.k.shape[0]):
+        dists = (
+            ((kp_f.k - kp_r.k[ik_r]) - torch.round(kp_f.k - kp_r.k[ik_r]))
+            .abs()
+            .sum(dim=-1)
+        )
+        ik_f = int(torch.argmin(dists).item())
+        n_r = int(el_r.basis.n[ik_r].item())
+        C_in_f.coeff[:, ik_f, :, :, :n_r] = C_r.coeff[:, ik_r, :, :, :n_r]
+        red_to_full[ik_r] = ik_f
+    HC_f = C_f.zeros_like()
+    exx_f.add_hamiltonian(C_in_f, HC_f)
+
+    for ik_r, ik_f in red_to_full.items():
+        n_r = int(el_r.basis.n[ik_r].item())
+        assert torch.allclose(
+            HC_r.coeff[:, ik_r, :, :, :n_r],
+            HC_f.coeff[:, ik_f, :, :, :n_r],
+            atol=1e-12,
+        )
 
 
 def _make_exx_state(
