@@ -35,6 +35,21 @@ def test_single_k_basis(make_dft_system: Callable[..., dft.System]) -> None:
         assert torch.equal(basis_k.iG[0, :n_k], basis.iG[ik_mine, :n_k])
         assert torch.equal(basis_k.fft_index[0, :n_k], basis.fft_index[ik_mine, :n_k])
 
+        # Identity transform handles different n_tot between single-k and multi-k bases:
+        xform = WavefunctionTransform(
+            system.symmetries, 0, 1, basis_k, 0, basis, ik_mine
+        )
+        c_src = torch.arange(1, n_k + 1, dtype=torch.double, device=rc.device).to(
+            torch.cdouble
+        )[None]
+        c_out = xform.transform_coeff(c_src)
+        assert c_out.shape == (1, basis.n_tot)
+        assert torch.equal(c_out[..., :n_k], c_src)
+        assert not bool(c_out[..., n_k:].any().item())
+        c_buf = torch.ones((1, basis.n_tot), dtype=torch.cdouble, device=rc.device)
+        xform.transform_coeff(c_src, c_buf)
+        assert torch.equal(c_buf, c_out)
+
 
 _VARIANTS = [
     ("D4h-nonsymmorphic", False),

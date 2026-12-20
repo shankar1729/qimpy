@@ -17,6 +17,7 @@ class WavefunctionTransform:
     basis_dst: Basis
     ik_dst: int
     invert: int
+    is_identity: bool
     n_src: int
     dst_index: torch.Tensor
     phase: torch.Tensor | None
@@ -64,24 +65,22 @@ class WavefunctionTransform:
         n_dst = int(basis_dst.n[ik_dst].item())
         trans = symmetries.trans[i_sym]
 
-        if basis_src.real_wavefunctions or basis_dst.real_wavefunctions:
-            is_identity = (
-                (basis_src.real_wavefunctions == basis_dst.real_wavefunctions)
-                and bool((rot == torch.eye(3, device=rot.device)).all().item())
-                and (invert == 1)
-                and not bool((trans.abs() > symmetries.tolerance).any().item())
-                and not bool(offset.any().item())
-            )
-            if not is_identity:
-                raise NotImplementedError(
-                    "Non-trivial symmetry transform requires complex wavefunctions"
-                )
-            self.dst_index = torch.arange(
-                self.n_src, dtype=torch.long, device=rc.device
-            )
+        # Bypass indexing for identity transformation:
+        self.is_identity = (
+            bool((rot == torch.eye(3, device=rot.device)).all().item())
+            and (invert == 1)
+            and not bool((trans.abs() > symmetries.tolerance).any().item())
+            and not bool(offset.any().item())
+            and (self.n_src == n_dst)
+        )
+        if self.is_identity:
             self.phase = None
             self.spinor_rot = None
             return
+        if basis_src.real_wavefunctions or basis_dst.real_wavefunctions:
+            raise NotImplementedError(
+                "Non-trivial symmetry transform requires complex wavefunctions"
+            )
 
         # Map active source plane waves into destination basis:
         iG_src = basis_src.iG[ik_src, : self.n_src]
@@ -127,6 +126,19 @@ class WavefunctionTransform:
     ) -> torch.Tensor:
         """Transform `coeff_src` `(..., n_spinor, n_basis_src)` to `basis_dst` layout."""
         coeff = coeff_src[..., : self.n_src]
+        if self.is_identity:
+            if coeff_dst is None:
+                if self.n_src == self.basis_dst.n_tot:
+                    return coeff
+                coeff_dst = torch.zeros(
+                    (*coeff.shape[:-1], self.basis_dst.n_tot),
+                    dtype=coeff.dtype,
+                    device=coeff.device,
+                )
+            elif self.n_src < self.basis_dst.n_tot:
+                coeff_dst.zero_()
+            coeff_dst[..., : self.n_src] = coeff
+            return coeff_dst
         if self.invert == -1:
             coeff = coeff.conj()
         if self.spinor_rot is not None:

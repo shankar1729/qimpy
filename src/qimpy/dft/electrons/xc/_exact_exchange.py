@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+from typing import NamedTuple
 import math
 
 import numpy as np
@@ -42,15 +42,7 @@ class ExactExchange(TreeNode):
 
     scale_factor: float  #: Exact-exchange mixing weight (`a_xx`)
     fft_block_size: int  #: Block size for band FFTs (0 selects automatically)
-    _C_occ: Wavefunction | None
-    _f_occ: torch.Tensor | None
-    _w_spin: int
-    _group: dist.ProcessGroup | None
-    _unfold_basis: dft.electrons.Basis | None
-    _unfold_kpoints: Kmesh | None
-    _unfold: list[
-        list[tuple[torch.Tensor, dft.electrons.Basis, WavefunctionTransform | None]]
-    ]
+    occupied: Occupied  #: Occupied C, f with mappings to full k-mesh
 
     def __init__(
         self,
@@ -71,13 +63,6 @@ class ExactExchange(TreeNode):
         super().__init__()
         self.scale_factor = float(scale_factor)
         self.fft_block_size = int(fft_block_size)
-        self._C_occ = None
-        self._f_occ = None
-        self._w_spin = 1
-        self._group = None
-        self._unfold_basis = None
-        self._unfold_kpoints = None
-        self._unfold = []
 
     def __bool__(self) -> bool:
         return bool(self.scale_factor)
@@ -101,71 +86,9 @@ class ExactExchange(TreeNode):
         return []
 
     def update_density(self, system: dft.System) -> None:
-        """Cache occupied `(C_occ, f_occ)` from `system.electrons` for exchange."""
-        if not self.scale_factor:
-            return
-        el = system.electrons
-        basis = el.basis
-        kpoints = basis.kpoints
-        assert isinstance(kpoints, Kmesh)
-        n_bands = el.fillings.n_bands
-        C_occ = el.C[:, :, :n_bands]
-        C_occ_split = C_occ if C_occ.band_division else C_occ.split_bands().wait()
-        b_div = C_occ_split.band_division
-        b_slice = slice(None) if b_div is None else slice(b_div.i_start, b_div.i_stop)
-        self._C_occ = C_occ_split
-        self._f_occ = el.fillings.f[:, :, b_slice]
-        self._w_spin = el.w_spin
-        self._group = el.group
-        self._setup_unfold(basis)
-
-    def _setup_unfold(self, occ_basis: dft.electrons.Basis) -> None:
-        """Cache symmetry unfolding `(k2', basis_k2', transform)` per reduced `k2`."""
-        kpoints = occ_basis.kpoints
-        assert isinstance(kpoints, Kmesh)
-        if (self._unfold_basis is occ_basis) and (self._unfold_kpoints is kpoints):
-            return
-        # Ensure auxiliary single-k ProcessGrid/submeshes are warmed collectively:
-        ProcessGrid.auxiliary("kb")
-        symmetries = occ_basis.grid.symmetries
-        eye3 = torch.eye(3, dtype=symmetries.rot.dtype, device=rc.device)
-        k_full = kpoints.mesh
-        i_reduced = kpoints.i_reduced.flatten()
-        i_sym_arr = kpoints.i_sym.flatten()
-        invert_arr = kpoints.invert.flatten()
-
-        unfold: list[
-            list[tuple[torch.Tensor, dft.electrons.Basis, WavefunctionTransform | None]]
-        ] = [[] for _ in range(kpoints.k.shape[0])]
-        for ik2 in range(kpoints.k.shape[0]):
-            k2 = kpoints.k[ik2]
-            basis_k2 = occ_basis.single_k(k2)
-            for ik_full in torch.where(i_reduced == ik2)[0].tolist():
-                i_sym = int(i_sym_arr[ik_full].item())
-                invert = int(invert_arr[ik_full].item())
-                k2p = k_full[ik_full]
-                basis_k2p = occ_basis.single_k(k2p)
-                is_identity = (
-                    bool((symmetries.rot[i_sym] == eye3).all().item())
-                    and not bool(
-                        (symmetries.trans[i_sym].abs() > symmetries.tolerance)
-                        .any()
-                        .item()
-                    )
-                    and (invert == 1)
-                    and not bool(torch.round(k2 - k2p).any().item())
-                )
-                xform = (
-                    None
-                    if is_identity
-                    else WavefunctionTransform(
-                        symmetries, i_sym, invert, basis_k2, 0, basis_k2p, 0
-                    )
-                )
-                unfold[ik2].append((k2p, basis_k2p, xform))
-        self._unfold_basis = occ_basis
-        self._unfold_kpoints = kpoints
-        self._unfold = unfold
+        """Cache occupied state from `system.electrons` for exchange."""
+        if self.scale_factor:
+            self.occupied = Occupied(system, getattr(self, "occupied", None))
 
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
         pass
@@ -174,9 +97,9 @@ class ExactExchange(TreeNode):
         """Compute exact-exchange energy `EXX` from cached `(C_occ, f_occ)`."""
         if not self.scale_factor:
             return
-        assert (self._C_occ is not None) and (self._f_occ is not None)
+        assert hasattr(self, "occupied")
         system.energy["EXX"] = self._apply(
-            self._C_occ, f_in=self._f_occ, accumulate_HC=None
+            self.occupied.C, f_in=self.occupied.f, accumulate_HC=None
         ).detach()
 
     def add_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
@@ -200,12 +123,11 @@ class ExactExchange(TreeNode):
         accumulate_HC: Wavefunction | None,
     ) -> torch.Tensor:
         """Evaluate EXX energy (when `f_in` is set) and/or apply `V_x` to `C_in`."""
-        assert (self._C_occ is not None) and (self._f_occ is not None)
-        assert self._group is not None
+        assert hasattr(self, "occupied")
         watch = StopWatch("ExactExchange.apply")
 
         basis = C_in.basis
-        occ_basis = self._C_occ.basis
+        occ_basis = self.occupied.C.basis
         grid = basis.grid
         assert occ_basis.grid is grid
         real_wf = basis.real_wavefunctions
@@ -225,10 +147,10 @@ class ExactExchange(TreeNode):
         block_size = self._get_fft_block_size(n_spin, grid.shape)
         in_k_div = in_kpoints.division
         occ_k_div = occ_kpoints.division
-        occ_coeff = self._C_occ.coeff.contiguous()
-        occ_f = self._f_occ.contiguous()
+        occ_coeff = self.occupied.C.coeff.contiguous()
+        occ_f = self.occupied.f.contiguous()
         n_bands_occ, _, n_basis_occ = occ_coeff.shape[2:]
-        group = self._group
+        group = self.occupied.group
 
         EXX = torch.tensor(0.0, dtype=torch.double, device=rc.device)
         i_sizes = torch.tensor(
@@ -347,7 +269,7 @@ class ExactExchange(TreeNode):
         C_other, f_other, k_other_start = other
         nk_other = f_other.shape[1]
         w_k2 = 1.0 / nk_full
-        prefac_E = -0.5 * self.scale_factor * self._w_spin * w_k1 * w_k2
+        prefac_E = -0.5 * self.scale_factor * self.occupied.w_spin * w_k1 * w_k2
         EXX_block = torch.zeros((), dtype=torch.double, device=Ipsi_k1.device)
 
         active_by_k2 = [
@@ -355,24 +277,21 @@ class ExactExchange(TreeNode):
             for ik2_other in range(nk_other)
         ]
         k2p_entries = [
-            (ik2_other, active_b2, k2p, basis_k2p, xform)
+            (ik2_other, active_b2, k2p, basis_k2p, transform)
             for ik2_other, active_b2 in enumerate(active_by_k2)
             if active_b2.numel()
-            for k2p, basis_k2p, xform in self._unfold[k_other_start + ik2_other]
+            for k2p, basis_k2p, transform in self.occupied.unfold[
+                k_other_start + ik2_other
+            ]
         ]
 
-        for ik2_other, active_b2, k2p, basis_k2p, xform in k2p_entries:
+        for ik2_other, active_b2, k2p, basis_k2p, transform in k2p_entries:
             kernel = _spherical_kernel(Rc, k1 - k2p + G, grid.lattice.Gbasis)
             fft_k2p = basis_k2p.fft_index[0]
-            n_k2p = int(basis_k2p.n[0].item())
             for b2_slice in get_block_slices(len(active_b2), block_size):
                 b2_idx = active_b2[b2_slice]
                 fb2 = f_other[:, ik2_other, b2_idx]
-                coeff_b2 = C_other[:, ik2_other, b2_idx]
-                if xform is not None:
-                    coeff_b2 = xform.transform_coeff(coeff_b2)
-                else:
-                    coeff_b2 = coeff_b2[..., :n_k2p]
+                coeff_b2 = transform.transform_coeff(C_other[:, ik2_other, b2_idx])
                 Ipsi_k2 = _band_ifft(grid, coeff_b2.transpose(0, 1), fft_k2p, real_wf)
                 In = (
                     torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_k1, Ipsi_k2.conj())
@@ -395,3 +314,67 @@ class ExactExchange(TreeNode):
                         "absxyz, bsSxyz -> asSxyz", Kn.data, weighted_Ipsi_k2
                     )
         return EXX_block
+
+
+class Unfold(NamedTuple):
+    """Point in full k-mesh with basis and transform from reduced k-mesh."""
+
+    k: torch.Tensor  #: k-point in full k-mesh
+    basis: dft.electrons.Basis  #: corresponding single-k basis
+    transform: WavefunctionTransform  #: transform from reduced k-mesh
+
+
+class Occupied:
+    """Occupied wavefunctions and factors, with full k-mesh mappings.
+    This is effectively the density/moment for ExactExchange as a Functional."""
+
+    C: Wavefunction
+    f: torch.Tensor
+    w_spin: float | int
+    group: dist.ProcessGroup
+    unfold: list[list[Unfold]]  #: list of unfoldings per reduced k-point
+
+    def __init__(
+        self, system: dft.System, prev_occupied: Occupied | None = None
+    ) -> None:
+        """Initialize from `system`, re-using `prev_occupied.unfold` if possible."""
+        el = system.electrons
+        basis = el.basis
+        kpoints = basis.kpoints
+        assert isinstance(kpoints, Kmesh)
+
+        # Store occupied wavefunctions and factors:
+        n_bands = el.fillings.n_bands
+        C_occ = el.C[:, :, :n_bands]
+        C_occ_split = C_occ if C_occ.band_division else C_occ.split_bands().wait()
+        b_div = C_occ_split.band_division
+        b_slice = slice(None) if b_div is None else slice(b_div.i_start, b_div.i_stop)
+        self.C = C_occ_split
+        self.f = el.fillings.f[:, :, b_slice]
+        self.w_spin = el.w_spin
+        self.group = el.group
+
+        # Reuse unfolding if possible:
+        if (prev_occupied is not None) and (basis is prev_occupied.C.basis):
+            self.unfold = prev_occupied.unfold
+            return
+
+        # Calculate unfolding to full k-mesh from all reduced k-points:
+        ProcessGrid.auxiliary("kb")  # collective warm-up of ProcessGrid/submeshes
+        symmetries = basis.grid.symmetries
+        k_full = kpoints.mesh
+        i_reduced = kpoints.i_reduced.flatten()
+        i_sym_arr = kpoints.i_sym.flatten()
+        invert_arr = kpoints.invert.flatten()
+        self.unfold = [[] for _ in range(kpoints.k.shape[0])]
+        for ik, (k_i, unfold_i) in enumerate(zip(kpoints.k, self.unfold)):
+            basis_i = basis.single_k(k_i)
+            for ik_full in torch.where(i_reduced == ik)[0].tolist():
+                i_sym = int(i_sym_arr[ik_full].item())
+                invert = int(invert_arr[ik_full].item())
+                k_full_i = k_full[ik_full]
+                basis_full_i = basis.single_k(k_full_i)
+                transform = WavefunctionTransform(
+                    symmetries, i_sym, invert, basis_i, 0, basis_full_i, 0
+                )
+                unfold_i.append(Unfold(k_full_i, basis_full_i, transform))
