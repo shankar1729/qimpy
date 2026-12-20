@@ -85,6 +85,19 @@ def test_exact_exchange_grad_elec(
     M21 = (C0 ^ HdC).wait()
     assert torch.allclose(M12, M21.adjoint(), atol=1e-12)
 
+    if variant in ("real", "complex"):
+        saved_bs = exx.fft_block_size
+        try:
+            for test_bs in (1, 2):
+                exx.fft_block_size = test_bs
+                E_bs = eval_exx(C0)
+                HC_bs = C0.zeros_like()
+                exx.add_hamiltonian(C0, HC_bs)
+                assert torch.allclose(E_bs, E0, atol=1e-13)
+                assert torch.allclose(HC_bs.coeff, HC0.coeff, atol=1e-12)
+        finally:
+            exx.fft_block_size = saved_bs
+
 
 def _eval_hf_on_pbe(system: dft.System) -> None:
     """Converge `gga-pbe` SCF and replace XC by unscaled `ExactExchange` one-shot."""
