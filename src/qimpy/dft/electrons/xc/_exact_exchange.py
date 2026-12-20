@@ -222,7 +222,7 @@ class ExactExchange(TreeNode):
             for ik1_mine in range(nk_in):
                 ik1 = k_div.i_start + ik1_mine
                 fft_k1 = basis.fft_index[ik1_mine]
-                if f_in is not None:
+                if (f_in is not None) and (accumulate_HC is None):
                     active_b1 = torch.where(f_in[:, ik1_mine].any(dim=0))[0]
                     if not active_b1.numel():
                         continue
