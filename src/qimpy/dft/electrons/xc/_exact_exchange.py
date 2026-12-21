@@ -183,10 +183,8 @@ class ExactExchange(TreeNode):
                 fft_index = basis.fft_index[ik_mine]
                 n_bands_active = n_bands
                 if (f is not None) and (accumulate_HC is None):
-                    active_b = torch.where((f[:, ik_mine] > self.f_cut).any(dim=0))[0]
-                    if not active_b.numel():
+                    if not (n_bands_active := self._count_active_bands(f[:, ik_mine])):
                         continue
-                    n_bands_active = int(active_b[-1].item()) + 1  # f descending order
 
                 # Loop over block of bands of (C, f):
                 for b_slice in get_block_slices(n_bands_active, block_size):
@@ -195,7 +193,7 @@ class ExactExchange(TreeNode):
                     Ipsi = _band_ifft(grid, coeff_slice, fft_index, real_wf)
                     f_b = None if f is None else f[:, ik_mine, b_slice]
                     IHpsi = None if HC_split is None else torch.zeros_like(Ipsi)
-                    EXX += self._apply_block(Ipsi, f_b, IHpsi, k, wk, other, block_size)
+                    self._apply_block(EXX, Ipsi, f_b, IHpsi, k, wk, other, block_size)
                     if IHpsi is not None:
                         assert HC_split is not None
                         Hpsi_data = (~FieldSpace(grid, data=IHpsi)).data.flatten(-3)
@@ -214,67 +212,65 @@ class ExactExchange(TreeNode):
 
     def _apply_block(
         self,
-        Ipsi_k1: torch.Tensor,
-        fb1: torch.Tensor | None,
-        grad_Ipsi_k1: torch.Tensor | None,
-        k1: torch.Tensor,
-        w_k1: float,
-        other: tuple[torch.Tensor, torch.Tensor, int],
+        EXX: torch.Tensor,
+        Ipsi: torch.Tensor,
+        f: torch.Tensor | None,
+        IHpsi: torch.Tensor | None,
+        k: torch.Tensor,
+        wk: float,
+        other: Other,
         block_size: int,
-    ) -> torch.Tensor:
+    ) -> None:
         """Apply exact exchange to one real-space `b1` block against `other`."""
         grid = self.occupied.C.basis.grid
-        real_wf = not Ipsi_k1.is_complex()
+        real_wf = not Ipsi.is_complex()
         FieldSpace = FieldR if real_wf else FieldC
-        V = grid.lattice.volume
         coeff_other, f_other, ik_other_start = other
-        nk_other = f_other.shape[1]
-        w_k2 = self.occupied.wk_full
-        prefac_E = -0.5 * self.scale_factor * self.occupied.w_spin * w_k1 * w_k2
-        EXX_block = torch.zeros((), dtype=torch.double, device=Ipsi_k1.device)
+        wk_other = self.occupied.wk_full
+        prefac_H = -self.scale_factor * wk_other
+        prefac_E = 0.5 * prefac_H * self.occupied.w_spin * wk
+        Ipsi_by_V = (1 / grid.lattice.volume) * Ipsi
 
-        active_by_k2 = [
-            torch.where(f_other[:, ik2_other].any(dim=0))[0]
-            for ik2_other in range(nk_other)
-        ]
-        k2p_entries = [
-            (ik2_other, active_b2, k2p, basis_k2p, transform)
-            for ik2_other, active_b2 in enumerate(active_by_k2)
-            if active_b2.numel()
-            for k2p, basis_k2p, transform in self.occupied.unfold[
-                ik_other_start + ik2_other
-            ]
-        ]
+        # Plan for full-mesh kp (k') covered by k_other:
+        kp_entries: list[tuple[int, int, Unfold]] = []
+        for ik_other, f_other_i in enumerate(f_other.transpose(0, 1)):
+            if not (n_active_bands := self._count_active_bands(f_other_i)):
+                continue
+            for unfold in self.occupied.unfold[ik_other_start + ik_other]:
+                kp_entries.append((ik_other, n_active_bands, unfold))
 
-        for ik2_other, active_b2, k2p, basis_k2p, transform in k2p_entries:
-            kernel = self.occupied.kernel(k1 - k2p)
-            fft_k2p = basis_k2p.fft_index[0]
-            for b2_slice in get_block_slices(len(active_b2), block_size):
-                b2_idx = active_b2[b2_slice]
-                fb2 = f_other[:, ik2_other, b2_idx]
-                coeff_b2 = transform.transform_coeff(coeff_other[:, ik2_other, b2_idx])
-                Ipsi_k2 = _band_ifft(grid, coeff_b2.transpose(0, 1), fft_k2p, real_wf)
-                In = (
-                    torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_k1, Ipsi_k2.conj())
-                    / V
-                )
+        # Loop over full-mesh kp (k') covered by k_other:
+        for ik_other, n_active_bands, (kp, basis_kp, transform) in kp_entries:
+            kernel = self.occupied.kernel(k - kp)
+            fft_index_p = basis_kp.fft_index[0]
+
+            # Loop over blocks of bp (b') transformed together:
+            for bp_slice in get_block_slices(n_active_bands, block_size):
+                fp = f_other[:, ik_other, bp_slice]
+                coeff_p = transform.transform_coeff(coeff_other[:, ik_other, bp_slice])
+                Ipsi_p = _band_ifft(grid, coeff_p.transpose(0, 1), fft_index_p, real_wf)
+
+                # Compute pair density and its Coulomb potential:
+                In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_by_V, Ipsi_p.conj())
                 n_pair = FieldSpace(grid, data=In)
-                Kn = n_pair.convolve(kernel)
-                if fb1 is not None:
-                    EXX_block += (
-                        prefac_E
-                        * fb1.T[:, None, :]
-                        * fb2.T[None, :, :]
-                        * (n_pair ^ Kn).real
-                    ).sum()
-                if grad_Ipsi_k1 is not None:
-                    weighted_Ipsi_k2 = Ipsi_k2 * (
-                        -self.scale_factor * w_k2 * fb2.T[:, :, None, None, None, None]
+                V_pair = n_pair.convolve(kernel)
+
+                # Collect energy and Hamiltonian contributions as needed:
+                if f is not None:
+                    E_pair = (n_pair ^ V_pair).real
+                    EXX += prefac_E * torch.einsum("sa, sb, abs ->", f, fp, E_pair)
+                if IHpsi is not None:
+                    IHpsi += torch.einsum(
+                        "absxyz, bsSxyz -> asSxyz",
+                        V_pair.data,
+                        Ipsi_p * (prefac_H * fp.T[:, :, None, None, None, None]),
                     )
-                    grad_Ipsi_k1 += torch.einsum(
-                        "absxyz, bsSxyz -> asSxyz", Kn.data, weighted_Ipsi_k2
-                    )
-        return EXX_block
+
+    def _count_active_bands(self, f: torch.Tensor) -> int:
+        active = torch.where((f > self.f_cut).any(dim=0))[0]
+        if not active.numel():
+            return 0
+        return int(active[-1].item()) + 1  # f in descending order
 
 
 def _band_ifft(
