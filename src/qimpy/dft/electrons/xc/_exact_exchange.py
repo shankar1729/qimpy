@@ -12,23 +12,8 @@ from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.lattice import Kmesh
 from qimpy.mpi import ProcessGrid, get_block_slices
 from qimpy.math import special
-from qimpy.profiler import StopWatch
+from qimpy.profiler import stopwatch
 from .. import Wavefunction, WavefunctionTransform, Basis
-
-
-def _band_ifft(
-    grid: Grid, coeff: torch.Tensor, fft_index: torch.Tensor, real_wf: bool
-) -> torch.Tensor:
-    """Inverse-FFT wavefunctions `(*batch, n_spin, n_spinor, n_basis)` to real space."""
-    batch_shape = coeff.shape[:-1]
-    grid_G_shape = grid.shapeH if real_wf else grid.shape
-    Cb = torch.zeros(
-        (int(np.prod(grid_G_shape)), *batch_shape),
-        dtype=coeff.dtype,
-        device=coeff.device,
-    )
-    Cb[fft_index] = coeff.movedim(-1, 0)
-    return grid.ifft(Cb.movedim(0, -1).view(batch_shape + grid_G_shape))
 
 
 class ExactExchange(TreeNode):
@@ -42,6 +27,7 @@ class ExactExchange(TreeNode):
         self,
         *,
         scale_factor: float = 0.0,
+        f_cut: float = 1.0e-6,
         fft_block_size: int = 0,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
@@ -51,11 +37,16 @@ class ExactExchange(TreeNode):
         ----------
         scale_factor
             :yaml:`Mixing weight of exact exchange.`
+        f_cut
+            :yaml:`Threshold to consider band occupied.`
+            Unoccupied bands are optimized away from energy calculation,
+            but are still accounted for in Hamiltonian calculation.
         fft_block_size
             :yaml:`Number of bands per FFT block (0 selects automatically).`
         """
         super().__init__()
         self.scale_factor = float(scale_factor)
+        self.f_cut = float(f_cut)
         self.fft_block_size = int(fft_block_size)
 
     def __bool__(self) -> bool:
@@ -87,21 +78,24 @@ class ExactExchange(TreeNode):
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
         pass
 
+    @stopwatch
     def update_energy(self, system: dft.System) -> None:
         """Compute exact-exchange energy `EXX` from cached `(C_occ, f_occ)`."""
         if not self.scale_factor:
             return
         assert hasattr(self, "occupied")
         system.energy["EXX"] = self._apply(
-            self.occupied.C, f_in=self.occupied.f, accumulate_HC=None
+            self.occupied.C, f=self.occupied.f, accumulate_HC=None
         ).detach()
 
+    @stopwatch
     def add_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
         """Apply exact-exchange Hamiltonian to `C`, accumulating into `HC`."""
         if not self.scale_factor:
             return
-        self._apply(C, f_in=None, accumulate_HC=HC)
+        self._apply(C, f=None, accumulate_HC=HC)
 
+    @stopwatch
     def accumulate_geometry_grad(
         self, system: dft.System, C_occ: Wavefunction, wf: torch.Tensor
     ) -> None:
@@ -111,133 +105,115 @@ class ExactExchange(TreeNode):
 
     def _apply(
         self,
-        C_in: Wavefunction,
+        C: Wavefunction,
         *,
-        f_in: torch.Tensor | None,
+        f: torch.Tensor | None,
         accumulate_HC: Wavefunction | None,
     ) -> torch.Tensor:
-        """Evaluate EXX energy (when `f_in` is set) and/or apply `V_x` to `C_in`."""
-        assert hasattr(self, "occupied")
-        watch = StopWatch("ExactExchange.apply")
-
-        basis = C_in.basis
-        occ_basis = self.occupied.C.basis
+        """Evaluate EXX energy (when `f` is set) and/or apply `HC += V_x C`.
+        Note that two sets of `C` and `f` are involved that could differ in general.
+        The one in `self.occupied` belongs to a k-mesh (and can be BZ-integrated),
+        while the one passed in here could be the same, or could even be on a different
+        set of k-points, including a Kpath for band structure calculations.
+        Within the implementation below, quantities for the mesh version are suffixed
+        by `_occ`, while quantities corresponding to C and f above are unsuffixed.
+        """
+        # Parameters corresponding to `C` and `f`:
+        basis = C.basis
+        kpoints = basis.kpoints
+        k_div = kpoints.division
         grid = basis.grid
-        assert occ_basis.grid is grid
         real_wf = basis.real_wavefunctions
-        assert real_wf == occ_basis.real_wavefunctions
         FieldSpace = FieldR if real_wf else FieldC
-        in_kpoints = basis.kpoints
-        occ_kpoints = occ_basis.kpoints
-
-        need_split_basis = (C_in.band_division is None) and (basis.division.n_procs > 1)
-        C_in_split = C_in.split_bands().wait() if need_split_basis else C_in
-        HC_split = C_in_split.zeros_like() if accumulate_HC is not None else None
-
-        n_spin, nk_in, n_bands_in, n_spinor, _ = C_in_split.coeff.shape
+        need_split_basis = (C.band_division is None) and (basis.division.n_procs > 1)
+        C_split = C.split_bands().wait() if need_split_basis else C
+        HC_split = C_split.zeros_like() if accumulate_HC is not None else None
+        n_spin, nk, n_bands, n_spinor, _ = C_split.coeff.shape
         block_size = self._get_fft_block_size(n_spin, grid.shape)
-        in_k_div = in_kpoints.division
-        occ_k_div = occ_kpoints.division
-        occ_coeff = self.occupied.C.coeff.contiguous()
-        occ_f = self.occupied.f.contiguous()
-        n_bands_occ, _, n_basis_occ = occ_coeff.shape[2:]
+
+        # Occupied mesh (could be different k-points, but grid and real_wf must agree):
+        assert hasattr(self, "occupied")
+        basis_occ = self.occupied.C.basis
+        kpoints_occ = basis_occ.kpoints
+        k_div_occ = kpoints_occ.division
+        assert basis_occ.grid is grid
+        assert basis_occ.real_wavefunctions == real_wf
+        coeff_occ = self.occupied.C.coeff.contiguous()
+        f_occ = self.occupied.f.contiguous()
+        n_bands_occ, _, n_basis_occ = coeff_occ.shape[2:]
         group = self.occupied.group
 
-        EXX = torch.tensor(0.0, dtype=torch.double, device=rc.device)
-        i_sizes = torch.tensor(
-            [occ_k_div.i_start, occ_k_div.i_stop, n_bands_occ, n_basis_occ],
+        # Collect owned sizes of coeff_occ on all processes:
+        sizes_occ = torch.tensor(
+            [[k_div_occ.i_start, k_div_occ.i_stop, n_bands_occ, n_basis_occ]],
             dtype=torch.long,
             device=rc.device,
         )
-        for j_process in range(group.size()):
-            j_sizes = (
-                i_sizes if j_process == group.rank() else torch.empty_like(i_sizes)
-            )
-            dist.broadcast(j_sizes, group=group, group_src=j_process)
-            k_other_start, k_other_stop, n_bands_other, n_basis_other = j_sizes.tolist()
-            nk_other = k_other_stop - k_other_start
+        sizes_occ_all = torch.empty(
+            (group.size(), 4), dtype=torch.long, device=rc.device
+        )
+        dist.all_gather_into_tensor(sizes_occ_all, sizes_occ, group=group)
+
+        # Loop over `other` = portion of `occ` belonging to `j_process`:
+        EXX = torch.tensor(0.0, dtype=torch.double, device=rc.device)
+        for j_process, sizes_other in enumerate(sizes_occ_all.tolist()):
+            # Dimensions of other:
+            ik_other_start, ik_other_stop, n_bands_other, n_basis_other = sizes_other
+            nk_other = ik_other_stop - ik_other_start
             if not (nk_other and n_bands_other and n_basis_other):
                 continue
 
+            # Make other C, f available on all processes:
             if group.rank() == j_process:
-                C_other = occ_coeff
-                f_other = occ_f
+                coeff_other = coeff_occ
+                f_other = f_occ
             else:
-                C_other = torch.empty(
-                    (n_spin, nk_other, n_bands_other, n_spinor, n_basis_other),
-                    dtype=occ_coeff.dtype,
-                    device=rc.device,
-                )
-                f_other = torch.empty(
-                    (n_spin, nk_other, n_bands_other),
-                    dtype=occ_f.dtype,
-                    device=rc.device,
-                )
-            dist.broadcast(
-                torch.view_as_real(C_other), group=group, group_src=j_process
-            )
+                dims = (n_spin, nk_other, n_bands_other, n_spinor, n_basis_other)
+                coeff_other = torch.empty(dims, dtype=coeff_occ.dtype, device=rc.device)
+                f_other = torch.empty(dims[:3], dtype=f_occ.dtype, device=rc.device)
+            coeff_other_view = torch.view_as_real(coeff_other)  # broadcast needs real
+            dist.broadcast(coeff_other_view, group=group, group_src=j_process)
             dist.broadcast(f_other, group=group, group_src=j_process)
+            other = Other(coeff_other, f_other, ik_other_start)
 
-            other = (C_other, f_other, k_other_start)
-            for ik1_mine in range(nk_in):
-                ik1 = in_k_div.i_start + ik1_mine
-                k1 = in_kpoints.k[ik1]
-                w_k1 = float(in_kpoints.wk[ik1])
-                fft_k1 = basis.fft_index[ik1_mine]
-                if (f_in is not None) and (accumulate_HC is None):
-                    active_b1 = torch.where(f_in[:, ik1_mine].any(dim=0))[0]
-                    if not active_b1.numel():
+            for ik_mine in range(nk):
+                ik = k_div.i_start + ik_mine
+                k = kpoints.k[ik]
+                wk = float(kpoints.wk[ik])
+                fft_index = basis.fft_index[ik_mine]
+                n_bands_active = n_bands
+                if (f is not None) and (accumulate_HC is None):
+                    active_b = torch.where((f[:, ik_mine] > self.f_cut).any(dim=0))[0]
+                    if not active_b.numel():
                         continue
-                    b1_blocks: list[slice | torch.Tensor] = [
-                        active_b1[s]
-                        for s in get_block_slices(len(active_b1), block_size)
-                    ]
-                else:
-                    b1_blocks = list(get_block_slices(n_bands_in, block_size))
+                    n_bands_active = int(active_b[-1].item()) + 1  # f descending order
 
-                for b1_idx in b1_blocks:
-                    Ipsi_k1 = _band_ifft(
-                        grid,
-                        C_in_split.coeff[:, ik1_mine, b1_idx].transpose(0, 1),
-                        fft_k1,
-                        real_wf,
-                    )
-                    fb1 = f_in[:, ik1_mine, b1_idx] if f_in is not None else None
-                    grad_Ipsi_k1 = (
-                        torch.zeros_like(Ipsi_k1) if HC_split is not None else None
-                    )
-                    EXX += self._apply_block(
-                        grid,
-                        Ipsi_k1,
-                        fb1,
-                        grad_Ipsi_k1,
-                        k1,
-                        w_k1,
-                        other,
-                        block_size,
-                    )
-                    if grad_Ipsi_k1 is not None:
+                # Loop over block of bands of (C, f):
+                for b_slice in get_block_slices(n_bands_active, block_size):
+                    # Fourier transform block together:
+                    coeff_slice = C_split.coeff[:, ik_mine, b_slice].transpose(0, 1)
+                    Ipsi = _band_ifft(grid, coeff_slice, fft_index, real_wf)
+                    f_b = None if f is None else f[:, ik_mine, b_slice]
+                    IHpsi = None if HC_split is None else torch.zeros_like(Ipsi)
+                    EXX += self._apply_block(Ipsi, f_b, IHpsi, k, wk, other, block_size)
+                    if IHpsi is not None:
                         assert HC_split is not None
-                        grad_coeff = (
-                            ~FieldSpace(grid, data=grad_Ipsi_k1)
-                        ).data.flatten(-3)
-                        HC_split.coeff[:, ik1_mine, b1_idx] += grad_coeff[
-                            :, :, :, fft_k1
-                        ].transpose(0, 1)
+                        Hpsi_data = (~FieldSpace(grid, data=IHpsi)).data.flatten(-3)
+                        Hcoeff = Hpsi_data[:, :, :, fft_index].transpose(0, 1)
+                        HC_split.coeff[:, ik_mine, b_slice] += Hcoeff
 
-        if f_in is not None:
-            dist.all_reduce(EXX, group=group)
         if accumulate_HC is not None:
             assert HC_split is not None
             HC_result = HC_split.split_basis().wait() if need_split_basis else HC_split
             HC_result.constrain()
             accumulate_HC += HC_result
-        watch.stop()
+
+        if f is not None:
+            dist.all_reduce(EXX, group=group)
         return EXX
 
     def _apply_block(
         self,
-        grid: Grid,
         Ipsi_k1: torch.Tensor,
         fb1: torch.Tensor | None,
         grad_Ipsi_k1: torch.Tensor | None,
@@ -247,10 +223,11 @@ class ExactExchange(TreeNode):
         block_size: int,
     ) -> torch.Tensor:
         """Apply exact exchange to one real-space `b1` block against `other`."""
+        grid = self.occupied.C.basis.grid
         real_wf = not Ipsi_k1.is_complex()
         FieldSpace = FieldR if real_wf else FieldC
         V = grid.lattice.volume
-        C_other, f_other, k_other_start = other
+        coeff_other, f_other, ik_other_start = other
         nk_other = f_other.shape[1]
         w_k2 = self.occupied.wk_full
         prefac_E = -0.5 * self.scale_factor * self.occupied.w_spin * w_k1 * w_k2
@@ -265,7 +242,7 @@ class ExactExchange(TreeNode):
             for ik2_other, active_b2 in enumerate(active_by_k2)
             if active_b2.numel()
             for k2p, basis_k2p, transform in self.occupied.unfold[
-                k_other_start + ik2_other
+                ik_other_start + ik2_other
             ]
         ]
 
@@ -275,7 +252,7 @@ class ExactExchange(TreeNode):
             for b2_slice in get_block_slices(len(active_b2), block_size):
                 b2_idx = active_b2[b2_slice]
                 fb2 = f_other[:, ik2_other, b2_idx]
-                coeff_b2 = transform.transform_coeff(C_other[:, ik2_other, b2_idx])
+                coeff_b2 = transform.transform_coeff(coeff_other[:, ik2_other, b2_idx])
                 Ipsi_k2 = _band_ifft(grid, coeff_b2.transpose(0, 1), fft_k2p, real_wf)
                 In = (
                     torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_k1, Ipsi_k2.conj())
@@ -298,6 +275,29 @@ class ExactExchange(TreeNode):
                         "absxyz, bsSxyz -> asSxyz", Kn.data, weighted_Ipsi_k2
                     )
         return EXX_block
+
+
+def _band_ifft(
+    grid: Grid, coeff: torch.Tensor, fft_index: torch.Tensor, real_wf: bool
+) -> torch.Tensor:
+    """Inverse-FFT wavefunctions `(*batch, n_spin, n_spinor, n_basis)` to real space."""
+    batch_shape = coeff.shape[:-1]
+    grid_G_shape = grid.shapeH if real_wf else grid.shape
+    Cb = torch.zeros(
+        (int(np.prod(grid_G_shape)), *batch_shape),
+        dtype=coeff.dtype,
+        device=coeff.device,
+    )
+    Cb[fft_index] = coeff.movedim(-1, 0)
+    return grid.ifft(Cb.movedim(0, -1).view(batch_shape + grid_G_shape))
+
+
+class Other(NamedTuple):
+    """Collection of occupied properties from other process."""
+
+    coeff: torch.Tensor  #: Wavefunction coefficients
+    f: torch.Tensor  #: Occupation factors
+    ik_start: int  #: Offset into overall reduced k-mesh (in `Occupied`)
 
 
 class Unfold(NamedTuple):
