@@ -20,6 +20,7 @@ class WavefunctionTransform:
     is_identity: bool
     n_src: int
     dst_index: torch.Tensor
+    fft_index_dst: torch.Tensor
     phase: torch.Tensor | None
     spinor_rot: torch.Tensor | None
 
@@ -74,6 +75,7 @@ class WavefunctionTransform:
             and (self.n_src == n_dst)
         )
         if self.is_identity:
+            self.fft_index_dst = basis_dst.fft_index[ik_dst, : self.n_src]
             self.phase = None
             self.spinor_rot = None
             return
@@ -92,6 +94,7 @@ class WavefunctionTransform:
             device=rc.device,
         )
         grid_index_dst = bmm(iG_dst % shape, strides)
+        self.fft_index_dst = grid_index_dst
         grid_to_basis = torch.full(
             (int(shape.prod()),), -1, dtype=torch.long, device=rc.device
         )
@@ -122,14 +125,24 @@ class WavefunctionTransform:
             self.spinor_rot = None
 
     def transform_coeff(
-        self, coeff_src: torch.Tensor, coeff_dst: torch.Tensor | None = None
+        self,
+        coeff_src: torch.Tensor,
+        coeff_dst: torch.Tensor | None = None,
+        *,
+        skip_index: bool = False,
     ) -> torch.Tensor:
-        """Transform `coeff_src` `(..., n_spinor, n_basis_src)` to `basis_dst` layout."""
+        """Transform `coeff_src` `(..., n_spinor, n_basis_src)` to `basis_dst` layout.
+        If `skip_index` is True, apply conjugation, spinor rotation, and translation
+        phase without scattering to `basis_dst` indices (for use with `fft_index_dst`).
+        """
+        assert not (skip_index and (coeff_dst is not None))
         coeff = coeff_src[..., : self.n_src]
         if self.is_identity:
+            if skip_index or (
+                (coeff_dst is None) and (self.n_src == self.basis_dst.n_tot)
+            ):
+                return coeff
             if coeff_dst is None:
-                if self.n_src == self.basis_dst.n_tot:
-                    return coeff
                 coeff_dst = torch.zeros(
                     (*coeff.shape[:-1], self.basis_dst.n_tot),
                     dtype=coeff.dtype,
@@ -145,6 +158,8 @@ class WavefunctionTransform:
             coeff = torch.einsum("UV, ...Vb -> ...Ub", self.spinor_rot, coeff)
         if self.phase is not None:
             coeff = coeff * self.phase
+        if skip_index:
+            return coeff
         if coeff_dst is None:
             coeff_dst = torch.zeros(
                 (*coeff.shape[:-1], self.basis_dst.n_tot),

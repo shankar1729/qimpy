@@ -148,6 +148,22 @@ def test_wavefunction_transform(
         C_dst = el_full.C.zeros_like(n_bands=n_bands)
         xform_full.transform_coeff(el_red.C.coeff[:, ik_red], C_dst.coeff[:, ik_full])
         C_dst._proj_invalidate()
+        # Verify skip_index=True + fft_index_dst matches scatter into FFT grid:
+        coeff_raw = xform_full.transform_coeff(
+            el_red.C.coeff[:, ik_red], skip_index=True
+        )
+        n_grid = int(torch.prod(torch.tensor(el_full.basis.grid.shape)).item())
+        fft_from_full = torch.zeros(
+            (n_grid, *C_dst.coeff[:, ik_full].shape[:-1]),
+            dtype=torch.cdouble,
+            device=rc.device,
+        )
+        fft_from_skip = torch.zeros_like(fft_from_full)
+        fft_from_full[el_full.basis.fft_index[ik_full]] = C_dst.coeff[
+            :, ik_full
+        ].movedim(-1, 0)
+        fft_from_skip[xform_full.fft_index_dst] = coeff_raw.movedim(-1, 0)
+        assert torch.equal(fft_from_skip, fft_from_full)
         n_k = int(basis_sk.n[0].item())
         assert torch.allclose(
             C_sk.coeff[:, 0, :, :, :n_k],

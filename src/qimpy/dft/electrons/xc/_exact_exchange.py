@@ -20,6 +20,7 @@ class ExactExchange(TreeNode):
     """Exact (Fock) exchange functional (spherical truncated kernel)."""
 
     scale_factor: float  #: Exact-exchange mixing weight (`a_xx`)
+    f_cut: float  #: Occupation cutoff below which bands are excluded from calculation
     fft_block_size: int  #: Block size for band FFTs (0 selects automatically)
     occupied: Occupied  #: Occupied C, f with mappings to full k-mesh
 
@@ -66,8 +67,9 @@ class ExactExchange(TreeNode):
     ) -> list[str]:
         if self.scale_factor:
             cp_path.attrs["scale_factor"] = self.scale_factor
+            cp_path.attrs["f_cut"] = self.f_cut
             cp_path.attrs["fft_block_size"] = self.fft_block_size
-            return ["scale_factor", "fft_block_size"]
+            return ["scale_factor", "f_cut", "fft_block_size"]
         return []
 
     def update_density(self, system: dft.System) -> None:
@@ -232,23 +234,27 @@ class ExactExchange(TreeNode):
         Ipsi_by_V = (1 / grid.lattice.volume) * Ipsi
 
         # Plan for full-mesh kp (k') covered by k_other:
-        kp_entries: list[tuple[int, int, Unfold]] = []
+        kp_entries: list[tuple[int, int, WavefunctionTransform]] = []
         for ik_other, f_other_i in enumerate(f_other.transpose(0, 1)):
             if not (n_active_bands := self._count_active_bands(f_other_i)):
                 continue
-            for unfold in self.occupied.unfold[ik_other_start + ik_other]:
-                kp_entries.append((ik_other, n_active_bands, unfold))
+            for transform in self.occupied.transforms[ik_other_start + ik_other]:
+                kp_entries.append((ik_other, n_active_bands, transform))
 
         # Loop over full-mesh kp (k') covered by k_other:
-        for ik_other, n_active_bands, (kp, basis_kp, transform) in kp_entries:
+        for ik_other, n_active_bands, transform in kp_entries:
+            kp = transform.basis_dst.k[0]
             kernel = self.occupied.kernel(k - kp)
-            fft_index_p = basis_kp.fft_index[0]
 
             # Loop over blocks of bp (b') transformed together:
             for bp_slice in get_block_slices(n_active_bands, block_size):
                 fp = f_other[:, ik_other, bp_slice]
-                coeff_p = transform.transform_coeff(coeff_other[:, ik_other, bp_slice])
-                Ipsi_p = _band_ifft(grid, coeff_p.transpose(0, 1), fft_index_p, real_wf)
+                coeff_p = transform.transform_coeff(
+                    coeff_other[:, ik_other, bp_slice], skip_index=True
+                )
+                Ipsi_p = _band_ifft(
+                    grid, coeff_p.transpose(0, 1), transform.fft_index_dst, real_wf
+                )
 
                 # Compute pair density and its Coulomb potential:
                 In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_by_V, Ipsi_p.conj())
@@ -296,14 +302,6 @@ class Other(NamedTuple):
     ik_start: int  #: Offset into overall reduced k-mesh (in `Occupied`)
 
 
-class Unfold(NamedTuple):
-    """Point in full k-mesh with basis and transform from reduced k-mesh."""
-
-    k: torch.Tensor  #: k-point in full k-mesh
-    basis: dft.electrons.Basis  #: corresponding single-k basis
-    transform: WavefunctionTransform  #: transform from reduced k-mesh
-
-
 class Occupied:
     """Occupied wavefunctions and factors, with full k-mesh mappings.
     This is effectively the density/moment for ExactExchange as a Functional."""
@@ -313,7 +311,7 @@ class Occupied:
     w_spin: float | int
     wk_full: float  #: k-point weight in full k-mesh
     group: dist.ProcessGroup  #: group for division of k-mesh
-    unfold: list[list[Unfold]]  #: list of unfoldings per reduced k-point
+    transforms: list[list[WavefunctionTransform]]  #: list of transforms per reduced k
     kernel: ExchangeKernel  #: exchange kernel regularized for occupied k-mesh size
 
     def __init__(
@@ -340,21 +338,21 @@ class Occupied:
         # Reuse non-trivial members wherever possible:
         if (prev_occupied is not None) and (basis is prev_occupied.C.basis):
             self.kernel = prev_occupied.kernel
-            self.unfold = prev_occupied.unfold
+            self.transforms = prev_occupied.transforms
             return
 
         # Initialize kernel:
         self.kernel = ExchangeKernel(basis)
 
-        # Calculate unfolding to full k-mesh from all reduced k-points:
+        # Calculate transforms to full k-mesh from all reduced k-points:
         ProcessGrid.auxiliary("kb")  # collective warm-up of ProcessGrid/submeshes
         symmetries = basis.grid.symmetries
         k_full = kpoints.mesh
         i_reduced = kpoints.i_reduced.flatten()
         i_sym_arr = kpoints.i_sym.flatten()
         invert_arr = kpoints.invert.flatten()
-        self.unfold = [[] for _ in range(kpoints.k.shape[0])]
-        for ik, (k_i, unfold_i) in enumerate(zip(kpoints.k, self.unfold)):
+        self.transforms = [[] for _ in range(kpoints.k.shape[0])]
+        for ik, (k_i, transforms_i) in enumerate(zip(kpoints.k, self.transforms)):
             basis_i = basis.single_k(k_i)
             for ik_full in torch.where(i_reduced == ik)[0].tolist():
                 i_sym = int(i_sym_arr[ik_full].item())
@@ -364,7 +362,7 @@ class Occupied:
                 transform = WavefunctionTransform(
                     symmetries, i_sym, invert, basis_i, 0, basis_full_i, 0
                 )
-                unfold_i.append(Unfold(k_full_i, basis_full_i, transform))
+                transforms_i.append(transform)
 
 
 class ExchangeKernel:
