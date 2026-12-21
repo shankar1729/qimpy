@@ -28,6 +28,50 @@ def test_exact_exchange_grad_elec(
 ) -> None:
     """Verify exact-exchange energy matches 4th-order FD against add_hamiltonian."""
     system, C0, wf = _make_exx_state(make_dft_system, variant)
+    _check_grad_elec(system, C0, wf, check_blocks=variant in ("real", "complex"))
+
+
+@pytest.mark.parametrize("real_wfn", [True, False], ids=["real", "complex"])
+def test_exact_exchange_embedded(
+    get_test_pseudo: Callable[..., str], real_wfn: bool
+) -> None:
+    """Verify ExactExchange with Embedder on an isolated box (`periodic=(False,)*3`)."""
+    system = dft.System(
+        lattice=dict(
+            system=dict(name="cubic", a=8.0),
+            periodic=(False, False, False),
+        ),
+        coulomb=dict(embed=True),
+        ions=dict(
+            pseudopotentials=get_test_pseudo("H"),
+            coordinates=[["H", 0.0, 0.0, 0.0]],
+        ),
+        symmetries=dict(override="identity"),
+        electrons=dict(
+            k_mesh=dict(size=(1, 1, 1), use_inversion=False),
+            basis=dict(ke_cutoff=4.0, real_wavefunctions=real_wfn),
+            fillings=dict(n_bands=3, smearing="Gauss", sigma=0.02),
+            lcao=dict(n_iterations=0),
+            xc=dict(functional="hartree-fock"),
+        ),
+    )
+    el = system.electrons
+    exx = el.xc.exact_exchange
+    assert exx is not None
+    exx.update_density(system)
+    assert exx.occupied.kernel.embedder is not None
+    C0, wf = _randomize_exx_state(el)
+    _check_grad_elec(system, C0, wf, check_blocks=False)
+
+
+def _check_grad_elec(
+    system: dft.System,
+    C0: dft.electrons.Wavefunction,
+    wf: torch.Tensor,
+    *,
+    check_blocks: bool,
+) -> None:
+    """Run 4th-order FD derivative, Hermiticity, and block consistency checks."""
     el = system.electrons
     exx = el.xc.exact_exchange
     assert (exx is not None) and bool(exx)
@@ -86,7 +130,7 @@ def test_exact_exchange_grad_elec(
     M21 = (C0 ^ HdC).wait()
     assert torch.allclose(M12, M21.adjoint(), atol=1e-12)
 
-    if variant in ("real", "complex"):
+    if check_blocks:
         saved_bs = exx.fft_block_size
         try:
             for test_bs in (1, 2):
@@ -358,7 +402,13 @@ def _make_exx_state(
         lcao_iterations=0,
         functional="hartree-fock*0.25" if scaled else "hartree-fock",
     )
-    el = system.electrons
+    C0, wf = _randomize_exx_state(system.electrons)
+    return system, C0, wf
+
+
+def _randomize_exx_state(
+    el: dft.electrons.Electrons,
+) -> tuple[dft.electrons.Wavefunction, torch.Tensor]:
     C0 = el.C.clone()
     C0.randomize()
     rng = torch.Generator().manual_seed(42)
@@ -366,4 +416,4 @@ def _make_exx_state(
         el.fillings.f.shape, dtype=torch.double, generator=rng
     ).to(rc.device)
     wf = el.fillings.f * el.basis.w_sk
-    return system, C0, wf
+    return C0, wf

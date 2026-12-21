@@ -1,4 +1,6 @@
 from __future__ import annotations
+from collections.abc import Sequence
+import math
 
 import numpy as np
 import torch
@@ -62,49 +64,132 @@ class KernelIsolated:
 
 
 class KernelSpherical:
-    """Coulomb interactions between fields with no periodicity: analytical version."""
+    """Coulomb interactions with spherical truncation."""
 
     grid: Grid  #: Grid associated with fields for coulomb interaction
-    radius: float  #: Spherical truncation radius
-    _kernel: torch.Tensor  # Coulomb kernel
+    k_size: tuple[int, int, int]  #: Supercell k-mesh dimensions
+    match_volume: bool  #: Whether default radius matches supercell volume
+    _radius_override: float  #: Explicit radius if non-zero
+    _kernels: dict[tuple[bool, tuple[float, float, float] | None, float], torch.Tensor]
+    _cached_Gbasis: torch.Tensor | None
     G0_correction: float  #: G=0 correction to kernel for ion width
 
-    def __init__(self, grid: Grid, radius: float = 0.0) -> None:
-        """Initialize truncated coulomb calculation"""
+    def __init__(
+        self,
+        grid: Grid,
+        radius: float = 0.0,
+        *,
+        k_size: Sequence[int] = (1, 1, 1),
+        match_volume: bool = False,
+    ) -> None:
+        """Initialize truncated spherical Coulomb kernel."""
         self.grid = grid
-        Rc_max = grid.lattice.wigner_seitz_cell.in_radius()
-        if radius:
-            if not (0.0 < radius <= Rc_max):
+        self._radius_override = float(radius)
+        self.k_size = (int(k_size[0]), int(k_size[1]), int(k_size[2]))
+        self.match_volume = match_volume
+        self.G0_correction = 0.0
+        self._kernels = {}
+        self._cached_Gbasis = None
+
+        if self._radius_override and (not match_volume):
+            Rc_max = grid.lattice.wigner_seitz_cell.in_radius()
+            if not (0.0 < self._radius_override <= Rc_max):
                 raise ValueError(
-                    f"Spherical truncation radius {radius:g} must be in "
+                    f"Spherical truncation radius {self._radius_override:g} must be in "
                     f"(0, {Rc_max:g}] bohrs (Wigner-Seitz cell in-radius)."
                 )
-            self.radius = radius
             method = "specified"
+        elif match_volume:
+            method = "from supercell volume"
         else:
-            self.radius = Rc_max
             method = "from Wigner-Seitz cell"
         log.info(f"Spherical truncated kernel with radius {self.radius:.5} ({method})")
-        G = grid.get_mesh("H").to(torch.double) @ grid.lattice.Gbasis.T
-        Gsq = G.square().sum(dim=-1)
-        j0 = special.jl_by_xl(0, 0.5 * self.radius * Gsq.sqrt())[0]
-        self._kernel = (2 * np.pi * (self.radius**2)) * j0.square()
-        self.G0_correction = 0.0
+
+    @property
+    def radius(self) -> float:
+        """Effective spherical truncation radius for current lattice."""
+        if self._radius_override:
+            return self._radius_override
+        lattice = self.grid.lattice
+        if self.match_volume:
+            supercell_volume = lattice.volume * math.prod(self.k_size)
+            return (3.0 * supercell_volume / (4.0 * np.pi)) ** (1.0 / 3)
+        return lattice.wigner_seitz_cell.in_radius()
+
+    def _sync_cache(self) -> None:
+        if self.grid.lattice.Gbasis is not self._cached_Gbasis:
+            self._kernels.clear()
+            self._cached_Gbasis = self.grid.lattice.Gbasis
+
+    def _get_q_vectors(
+        self,
+        delta_k: Sequence[float] | torch.Tensor | None,
+        is_complex: bool,
+    ) -> torch.Tensor:
+        iG = self.grid.get_mesh("G" if is_complex else "H").to(torch.double)
+        if delta_k is not None:
+            dk = (
+                delta_k
+                if isinstance(delta_k, torch.Tensor)
+                else torch.tensor(delta_k, dtype=torch.double, device=iG.device)
+            )
+            iG = iG + dk
+        return iG @ self.grid.lattice.Gbasis.T
+
+    def get_kernel(
+        self,
+        *,
+        is_complex: bool = False,
+        delta_k: Sequence[float] | torch.Tensor | None = None,
+        omega: float = 0.0,
+    ) -> torch.Tensor:
+        """Return reciprocal-space kernel at optional `delta_k` and screening `omega`."""
+        if omega:
+            raise NotImplementedError("Screened spherical exchange kernel")
+        self._sync_cache()
+        dk_key = (
+            None
+            if delta_k is None
+            else (
+                float(delta_k[0]),
+                float(delta_k[1]),
+                float(delta_k[2]),
+            )
+        )
+        key = (is_complex, dk_key, float(omega))
+        if (kernel := self._kernels.get(key)) is None:
+            radius = self.radius
+            q = self._get_q_vectors(delta_k, is_complex).norm(dim=-1)
+            j0 = special.jl_by_xl(0, 0.5 * radius * q)[0]
+            kernel = (2 * np.pi * (radius**2)) * j0.square()
+            self._kernels[key] = kernel
+        return kernel
+
+    def get_stress_kernel(
+        self,
+        *,
+        is_complex: bool = False,
+        delta_k: Sequence[float] | torch.Tensor | None = None,
+        omega: float = 0.0,
+    ) -> torch.Tensor:
+        """Return reciprocal-space stress kernel at optional `delta_k` and `omega`."""
+        if omega:
+            raise NotImplementedError("Screened spherical exchange stress kernel")
+        radius = self.radius
+        q_vec = self._get_q_vectors(delta_k, is_complex)
+        q = q_vec.norm(dim=-1)
+        j0, j1_by_x = special.jl_by_xl(1, 0.5 * radius * q)
+        stress_prefac = (np.pi * (radius**4)) * j0 * j1_by_x
+        return torch.einsum("..., ...a, ...b -> ab...", stress_prefac, q_vec, q_vec)
 
     def __call__(self, rho: FieldH) -> FieldH:
         """Apply coulomb operator on charge density `rho`."""
         assert self.grid is rho.grid
-        return rho.convolve(self._kernel)
+        return rho.convolve(self.get_kernel(is_complex=False))
 
     def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
         """Return stress due to Coulomb interaction between `rho1` and `rho2`."""
-        grid = self.grid
-        G = grid.get_mesh("H").to(torch.double) @ grid.lattice.Gbasis.T
-        Gsq = G.square().sum(dim=-1)
-        j0, j1_by_x = special.jl_by_xl(1, 0.5 * self.radius * Gsq.sqrt())
-        stress_prefac = (np.pi * (self.radius**4)) * j0 * j1_by_x
-        stress_kernel = torch.einsum("..., ...a, ...b -> ab...", stress_prefac, G, G)
-        return rho1 ^ rho2.convolve(stress_kernel)
+        return rho1 ^ rho2.convolve(self.get_stress_kernel(is_complex=False))
 
 
 class EwaldIsolated:

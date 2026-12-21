@@ -8,20 +8,22 @@ import torch.distributed as dist
 
 from qimpy import TreeNode, dft, rc
 from qimpy.grid import FieldC, FieldR, Grid
+from qimpy.grid.coulomb import ExchangeKernel, Regularization
 from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.lattice import Kmesh
 from qimpy.mpi import ProcessGrid, get_block_slices
-from qimpy.math import special
 from qimpy.profiler import stopwatch
-from .. import Wavefunction, WavefunctionTransform, Basis
+from .. import Wavefunction, WavefunctionTransform
 
 
 class ExactExchange(TreeNode):
-    """Exact (Fock) exchange functional (spherical truncated kernel)."""
+    """Exact (Fock) exchange functional."""
 
     scale_factor: float  #: Exact-exchange mixing weight (`a_xx`)
     f_cut: float  #: Occupation cutoff below which bands are excluded from calculation
     fft_block_size: int  #: Block size for band FFTs (0 selects automatically)
+    regularization: Regularization  #: Regularization or truncation scheme
+    omega: float  #: Range-separation screening parameter (0 for unscreened)
     occupied: Occupied  #: Occupied C, f with mappings to full k-mesh
 
     def __init__(
@@ -30,6 +32,8 @@ class ExactExchange(TreeNode):
         scale_factor: float = 0.0,
         f_cut: float = 1.0e-6,
         fft_block_size: int = 0,
+        regularization: Regularization = "spherical-truncated",
+        omega: float = 0.0,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
         """Initialize exact exchange parameters.
@@ -44,11 +48,17 @@ class ExactExchange(TreeNode):
             but are still accounted for in Hamiltonian calculation.
         fft_block_size
             :yaml:`Number of bands per FFT block (0 selects automatically).`
+        regularization
+            :yaml:`Coulomb singularity regularization / truncation scheme.`
+        omega
+            :yaml:`Range-separation screening parameter (0 for unscreened).`
         """
         super().__init__()
         self.scale_factor = float(scale_factor)
         self.f_cut = float(f_cut)
         self.fft_block_size = int(fft_block_size)
+        self.regularization = regularization
+        self.omega = float(omega)
 
     def __bool__(self) -> bool:
         return bool(self.scale_factor)
@@ -69,13 +79,26 @@ class ExactExchange(TreeNode):
             cp_path.attrs["scale_factor"] = self.scale_factor
             cp_path.attrs["f_cut"] = self.f_cut
             cp_path.attrs["fft_block_size"] = self.fft_block_size
-            return ["scale_factor", "f_cut", "fft_block_size"]
+            cp_path.attrs["regularization"] = self.regularization
+            cp_path.attrs["omega"] = self.omega
+            return [
+                "scale_factor",
+                "f_cut",
+                "fft_block_size",
+                "regularization",
+                "omega",
+            ]
         return []
 
     def update_density(self, system: dft.System) -> None:
         """Cache occupied state from `system.electrons` for exchange."""
         if self.scale_factor:
-            self.occupied = Occupied(system, getattr(self, "occupied", None))
+            self.occupied = Occupied(
+                system,
+                getattr(self, "occupied", None),
+                regularization=self.regularization,
+                omega=self.omega,
+            )
 
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
         pass
@@ -244,7 +267,7 @@ class ExactExchange(TreeNode):
         # Loop over full-mesh kp (k') covered by k_other:
         for ik_other, n_active_bands, transform in kp_entries:
             kp = transform.basis_dst.k[0]
-            kernel = self.occupied.kernel(k - kp)
+            delta_k = tuple((k - kp).tolist())
 
             # Loop over blocks of bp (b') transformed together:
             for bp_slice in get_block_slices(n_active_bands, block_size):
@@ -259,7 +282,7 @@ class ExactExchange(TreeNode):
                 # Compute pair density and its Coulomb potential:
                 In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_by_V, Ipsi_p.conj())
                 n_pair = FieldSpace(grid, data=In)
-                V_pair = n_pair.convolve(kernel)
+                V_pair = self.occupied.kernel(n_pair, delta_k)
 
                 # Collect energy and Hamiltonian contributions as needed:
                 if f is not None:
@@ -315,7 +338,12 @@ class Occupied:
     kernel: ExchangeKernel  #: exchange kernel regularized for occupied k-mesh size
 
     def __init__(
-        self, system: dft.System, prev_occupied: Occupied | None = None
+        self,
+        system: dft.System,
+        prev_occupied: Occupied | None = None,
+        *,
+        regularization: Regularization = "spherical-truncated",
+        omega: float = 0.0,
     ) -> None:
         """Initialize from `system`, re-using `prev_occupied` wherever possible."""
         el = system.electrons
@@ -342,7 +370,16 @@ class Occupied:
             return
 
         # Initialize kernel:
-        self.kernel = ExchangeKernel(basis)
+        coulomb = system.coulomb
+        self.kernel = ExchangeKernel(
+            grid=basis.grid,
+            k_size=kpoints.size,
+            regularization=regularization,
+            omega=omega,
+            embed=coulomb.embed,
+            analytic=coulomb.analytic,
+            radius=coulomb.radius,
+        )
 
         # Calculate transforms to full k-mesh from all reduced k-points:
         ProcessGrid.auxiliary("kb")  # collective warm-up of ProcessGrid/submeshes
@@ -363,27 +400,3 @@ class Occupied:
                     symmetries, i_sym, invert, basis_i, 0, basis_full_i, 0
                 )
                 transforms_i.append(transform)
-
-
-class ExchangeKernel:
-    """Regularized exchange kernel for a given full k-mesh basis.
-    Currently, hard-coded to spherical truncation.
-
-    TODO: generalize and link this with Coulomb."""
-
-    basis: Basis
-    iG: torch.Tensor
-
-    def __init__(self, basis: Basis) -> None:
-        assert isinstance(basis.kpoints, Kmesh)
-        self.iG = basis.grid.get_mesh("H" if basis.real_wavefunctions else "G")
-        self.basis = basis
-
-    def __call__(self, delta_k: torch.Tensor) -> torch.Tensor:
-        """Return exchange kernel for specified delta_k (fractional coordinates)."""
-        grid = self.basis.grid
-        supercell_volume = grid.lattice.volume * np.prod(self.basis.kpoints.size)
-        radius = (3.0 * supercell_volume / (4.0 * np.pi)) ** (1.0 / 3)
-        q = ((self.iG + delta_k) @ grid.lattice.Gbasis.T).norm(dim=-1)
-        j0 = special.jl_by_xl(0, 0.5 * radius * q)[0]
-        return (2 * np.pi * (radius**2)) * j0.square()

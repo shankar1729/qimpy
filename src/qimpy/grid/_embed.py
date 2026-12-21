@@ -1,13 +1,16 @@
 from __future__ import annotations
+from typing import TypeVar
 
 import torch
 import numpy as np
 
-from . import Grid, FieldR
+from . import Grid, FieldC, FieldR
 from qimpy import rc, log
 from qimpy.mpi import DistributedSparseMatrix, TaskDivisionCustom
 from qimpy.symmetries import Symmetries
 from qimpy.lattice import Lattice
+
+FieldType = TypeVar("FieldType", FieldR, FieldC)
 
 
 class Embedder:
@@ -93,19 +96,29 @@ class Embedder:
             i_small, i_large, weights, split_small, split_large, grid_small.group
         )
 
-    def expand(self, field_small: FieldR) -> FieldR:
-        """Expand `field_small` to larger grid."""
-        data_small = field_small.data.flatten(-3, -1).swapaxes(0, -1)
-        data_large_flat = (self.expand_mat @ data_small).swapaxes(0, -1)
-        data_large = data_large_flat.unflatten(-1, self.grid_large.shapeR_mine)
-        return FieldR(self.grid_large, data=data_large)
+    def expand(self, field_small: FieldType) -> FieldType:
+        """Expand `field_small` (`FieldR` or `FieldC`) to larger grid."""
+        return self._apply_matrix(field_small, self.expand_mat, self.grid_large)
 
-    def shrink(self, field_large: FieldR) -> FieldR:
-        """Shrink `field_large` to smaller grid."""
-        data_large = field_large.data.flatten(-3, -1).swapaxes(0, -1)
-        data_small_flat = (self.shrink_mat @ data_large).swapaxes(0, -1)
-        data_small = data_small_flat.unflatten(-1, self.grid_small.shapeR_mine)
-        return FieldR(self.grid_small, data=data_small)
+    def shrink(self, field_large: FieldType) -> FieldType:
+        """Shrink `field_large` (`FieldR` or `FieldC`) to smaller grid."""
+        return self._apply_matrix(field_large, self.shrink_mat, self.grid_small)
+
+    @staticmethod
+    def _apply_matrix(
+        field_in: FieldType, mat: DistributedSparseMatrix, grid_out: Grid
+    ) -> FieldType:
+        data = field_in.data.flatten(-3, -1)
+        if field_in.is_complex:
+            data = torch.view_as_real(data).movedim(-2, 0)
+            data_out = (mat @ data).movedim(0, -2).contiguous()
+            data_out = torch.view_as_complex(data_out)
+        else:
+            data = data.movedim(-1, 0)
+            data_out = (mat @ data).movedim(0, -1)
+        return field_in.__class__(
+            grid_out, data=data_out.unflatten(-1, grid_out.shapeR_mine)
+        )
 
 
 def smooth_theta(x: torch.Tensor) -> torch.Tensor:
