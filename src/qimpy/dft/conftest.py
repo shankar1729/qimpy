@@ -108,6 +108,7 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         lcao_iterations: int | None = None,
         functional: str | None = None,
         plus_U: dict[str, float] | None = None,
+        exact_exchange: dict[str, Any] | None = None,
         scf: dict[str, Any] | None = None,
         process_grid_shape: tuple[int, int, int] | None = None,
     ) -> System:
@@ -143,12 +144,14 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
             electrons_cfg["fillings"] = fillings_cfg
         if lcao_iterations is not None:
             electrons_cfg["lcao"] = dict(n_iterations=lcao_iterations)
-        if functional is not None or plus_U is not None:
+        if functional is not None or plus_U is not None or exact_exchange is not None:
             xc_cfg: dict[str, Any] = {}
             if functional is not None:
                 xc_cfg["functional"] = functional
             if plus_U is not None:
                 xc_cfg["plus_U"] = plus_U
+            if exact_exchange is not None:
+                xc_cfg["exact_exchange"] = exact_exchange
             electrons_cfg["xc"] = xc_cfg
         if scf is not None:
             electrons_cfg["scf"] = scf

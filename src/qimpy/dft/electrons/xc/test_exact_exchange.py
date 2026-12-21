@@ -10,6 +10,7 @@ from qimpy import dft, rc
 from qimpy.conftest import check_derivative
 from qimpy.dft.electrons import WavefunctionTransform
 from qimpy.dft.electrons.xc import ExactExchange
+from qimpy.grid.coulomb import Regularization
 from qimpy.mpi import globalreduce
 
 _VARIANTS = [
@@ -19,6 +20,8 @@ _VARIANTS = [
     "spinorial",
     "spinorial-polarized",
     "scaled",
+    "wigner-seitz",
+    "wigner-seitz-screened",
 ]
 
 
@@ -144,13 +147,18 @@ def _check_grad_elec(
             exx.fft_block_size = saved_bs
 
 
-def _eval_hf_on_pbe(system: dft.System) -> ExactExchange:
+def _eval_hf_on_pbe(
+    system: dft.System,
+    *,
+    regularization: Regularization = "spherical-truncated",
+    omega: float = 0.0,
+) -> ExactExchange:
     """Converge `gga-pbe` SCF and replace XC by unscaled `ExactExchange` one-shot."""
     system.run()
     el = system.electrons
     el.density.terms = [t for t in el.density.terms if t is not el.xc]
     system.energy.pop("Exc", None)
-    exx = ExactExchange(scale_factor=1.0)
+    exx = ExactExchange(scale_factor=1.0, regularization=regularization, omega=omega)
     el.register(exx)
     el.update(system)
     return exx
@@ -199,11 +207,66 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
 
 
 @pytest.mark.parametrize(
-    ("geom_name", "symbol", "spinorial", "k_size", "ke_cutoff"),
+    (
+        "geom_name",
+        "symbol",
+        "spinorial",
+        "k_size",
+        "ke_cutoff",
+        "regularization",
+        "omega",
+    ),
     [
-        pytest.param("Fd3m_diamond", "Si", False, (2, 2, 2), 5.0, id="Fd3m"),
-        pytest.param("D4h_nonsymmorphic", "H", False, (2, 2, 2), 6.0, id="D4h-nonsym"),
-        pytest.param("D3h_ring", "H", True, (3, 3, 1), 5.0, id="D3h-spinorial"),
+        pytest.param(
+            "Fd3m_diamond",
+            "Si",
+            False,
+            (2, 2, 2),
+            5.0,
+            "spherical-truncated",
+            0.0,
+            id="Fd3m",
+        ),
+        pytest.param(
+            "D4h_nonsymmorphic",
+            "H",
+            False,
+            (2, 2, 2),
+            6.0,
+            "spherical-truncated",
+            0.0,
+            id="D4h-nonsym",
+        ),
+        pytest.param(
+            "D3h_ring",
+            "H",
+            True,
+            (3, 3, 1),
+            5.0,
+            "spherical-truncated",
+            0.0,
+            id="D3h-spinorial",
+        ),
+        pytest.param(
+            "Fd3m_diamond",
+            "Si",
+            False,
+            (2, 2, 2),
+            5.0,
+            "wigner-seitz-truncated",
+            0.11,
+            id="Fd3m-ws",
+        ),
+        pytest.param(
+            "D3h_ring",
+            "H",
+            True,
+            (3, 3, 1),
+            5.0,
+            "wigner-seitz-truncated",
+            0.11,
+            id="D3h-ws-spinorial",
+        ),
     ],
 )
 def test_exact_exchange_symmetries(
@@ -213,6 +276,8 @@ def test_exact_exchange_symmetries(
     spinorial: bool,
     k_size: tuple[int, int, int],
     ke_cutoff: float,
+    regularization: Regularization,
+    omega: float,
 ) -> None:
     """Verify symmetry-reduced EXX matches full mesh, Hermiticity, and MPI sync."""
 
@@ -232,7 +297,9 @@ def test_exact_exchange_symmetries(
             functional="gga-pbe",
             scf=dict(n_iterations=30, energy_threshold=1e-9),
         )
-        return system, _eval_hf_on_pbe(system)
+        return system, _eval_hf_on_pbe(
+            system, regularization=regularization, omega=omega
+        )
 
     sys_red, exx = _run_case(sym_override=None, use_inversion=True)
     sys_full, _ = _run_case(sym_override="identity", use_inversion=False)
@@ -270,11 +337,53 @@ def test_exact_exchange_symmetries(
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize(
-    ("geom_name", "symbol", "spinorial", "k_size"),
+    ("geom_name", "symbol", "spinorial", "k_size", "regularization", "omega"),
     [
-        pytest.param("Fd3m_diamond", "Si", False, (2, 2, 2), id="Fd3m"),
-        pytest.param("D4h_nonsymmorphic", "H", False, (3, 2, 1), id="D4h-nonsym"),
-        pytest.param("D3h_ring", "H", True, (3, 3, 1), id="D3h-spinorial"),
+        pytest.param(
+            "Fd3m_diamond",
+            "Si",
+            False,
+            (2, 2, 2),
+            "spherical-truncated",
+            0.0,
+            id="Fd3m",
+        ),
+        pytest.param(
+            "D4h_nonsymmorphic",
+            "H",
+            False,
+            (3, 2, 1),
+            "spherical-truncated",
+            0.0,
+            id="D4h-nonsym",
+        ),
+        pytest.param(
+            "D3h_ring",
+            "H",
+            True,
+            (3, 3, 1),
+            "spherical-truncated",
+            0.0,
+            id="D3h-spinorial",
+        ),
+        pytest.param(
+            "Fd3m_diamond",
+            "Si",
+            False,
+            (2, 2, 2),
+            "wigner-seitz-truncated",
+            0.11,
+            id="Fd3m-ws",
+        ),
+        pytest.param(
+            "D3h_ring",
+            "H",
+            True,
+            (3, 3, 1),
+            "wigner-seitz-truncated",
+            0.11,
+            id="D3h-ws-spinorial",
+        ),
     ],
 )
 def test_exact_exchange_hamiltonian_symmetries(
@@ -283,6 +392,8 @@ def test_exact_exchange_hamiltonian_symmetries(
     symbol: str,
     spinorial: bool,
     k_size: tuple[int, int, int],
+    regularization: Regularization,
+    omega: float,
 ) -> None:
     """Verify symmetry-reduced `add_hamiltonian` matches unfolded full-mesh `V_x`."""
 
@@ -300,6 +411,7 @@ def test_exact_exchange_hamiltonian_symmetries(
             sigma=0.02,
             lcao_iterations=0,
             functional="hartree-fock",
+            exact_exchange=dict(regularization=regularization, omega=omega),
         )
 
     sys_red = _make_rand_sys(None, True)
@@ -387,6 +499,10 @@ def _make_exx_state(
     spinorial = "spinorial" in tags
     spin_polarized = "polarized" in tags
     scaled = "scaled" in tags
+    regularization: Regularization = (
+        "wigner-seitz-truncated" if "wigner" in tags else "spherical-truncated"
+    )
+    omega = 0.2 if "screened" in tags else 0.0
     system = make_dft_system(
         "Fd3m_diamond",
         spinorial=spinorial,
@@ -401,6 +517,7 @@ def _make_exx_state(
         sigma=0.02,
         lcao_iterations=0,
         functional="hartree-fock*0.25" if scaled else "hartree-fock",
+        exact_exchange=dict(regularization=regularization, omega=omega),
     )
     C0, wf = _randomize_exx_state(system.electrons)
     return system, C0, wf

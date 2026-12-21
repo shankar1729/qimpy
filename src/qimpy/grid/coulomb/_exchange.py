@@ -5,7 +5,8 @@ from typing import Literal, get_args
 import torch
 
 from qimpy.grid import Embedder, FieldC, FieldR, Grid
-from ._isolated import KernelSpherical
+from ._cached import KernelCached
+from ._isolated import KernelIsolated, KernelSpherical
 
 Regularization = Literal[
     "spherical-truncated",
@@ -27,7 +28,7 @@ class ExchangeKernel:
     analytic: bool  #: Whether Coulomb uses analytic truncation
     radius: float  #: Explicit truncation radius if non-zero
     embedder: Embedder | None  #: Optional embedding to expanded grid
-    kernel: KernelSpherical  #: Underlying reciprocal-space kernel
+    kernel: KernelCached  #: Underlying reciprocal-space kernel
     _cached_Gbasis: torch.Tensor | None
 
     def __init__(
@@ -77,6 +78,8 @@ class ExchangeKernel:
             self.kernel = KernelSpherical(
                 grid_kernel, k_size=self.k_size, match_volume=True
             )
+        elif self.regularization == "wigner-seitz-truncated":
+            self.kernel = KernelIsolated(grid_kernel, k_size=self.k_size)
         else:
             raise NotImplementedError(
                 f"Exchange regularization {self.regularization!r} not yet implemented"

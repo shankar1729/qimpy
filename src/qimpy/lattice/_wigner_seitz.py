@@ -14,6 +14,7 @@ class WignerSeitz:
     faces: torch.Tensor  # Face centers of Wigner-Seitz lattice (Cartesian coords)
     faces_reduced: torch.Tensor  # Inversion-reduced version of `faces`
     tol: float  # Relative error threshold in detecting geometric properties
+    _boundary_shifts: torch.Tensor | None  #: Cached lattice shifts for boundary ties
 
     def __init__(self, v_basis: torch.Tensor, tol: float = 1e-6) -> None:
         """Initialize Wigner-Seitz lattice.
@@ -68,6 +69,7 @@ class WignerSeitz:
         on_boundary = self.plane_count(edge_midpoints) == 2
         edges = i_vertex_pairs[on_boundary]
         self.edges = edges
+        self._boundary_shifts = None
 
     def get_plane_distance(self, r):
         """Signed distance of r from each perpendicular bisector plane from 0->faces."""
@@ -101,6 +103,46 @@ class WignerSeitz:
                 r[outside] -= (0.5 * (1 + r_dot_f[outside][..., None])).floor() * face
                 changed = True
         return r
+
+    def wrap_symmetrized(
+        self, r: torch.Tensor, tol: float = 1.0e-8
+    ) -> tuple[
+        torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None
+    ]:
+        """Wrap `r` to Wigner-Seitz cell, resolving equivalent boundary images.
+        Returns `(r_ws, bdy_idx, r_bdy, w_bdy)` where `r_ws` has shape `r.shape`,
+        `bdy_idx` indexes flattened boundary points (or `None` if no boundary points),
+        `r_bdy` has shape `(n_bdy, n_shifts, 3)`, and `w_bdy` averages tied images."""
+        r_ws = self.wrap(r, tol=tol)
+        r_flat = r_ws.reshape(-1, 3)
+        bdy_idx = torch.where(self.boundary_distance(r_flat) >= -self.tol)[0]
+        if not bdy_idx.numel():
+            return r_ws, None, None, None
+
+        if self._boundary_shifts is None:
+            R_lim = 2.0 * self.circum_radius() + self.tol
+            n_max = torch.ceil(R_lim * torch.linalg.inv(self.v_basis).norm(dim=1)).to(
+                torch.int
+            )
+            axes = [
+                torch.arange(-int(n), int(n) + 1, device=self.v_basis.device)
+                for n in n_max.tolist()
+            ]
+            n_grid = (
+                torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
+                .reshape(-1, 3)
+                .to(self.v_basis.dtype)
+            )
+            shifts = n_grid @ self.v_basis.T
+            self._boundary_shifts = shifts[shifts.norm(dim=-1) <= R_lim]
+
+        r_b = r_flat[bdy_idx]
+        r_bdy = r_b[:, None, :] - self._boundary_shifts[None, :, :]
+        d_sq = r_bdy.square().sum(dim=-1)
+        min_d_sq = d_sq.min(dim=-1, keepdim=True)[0]
+        tie_mask = d_sq <= (min_d_sq + 1.0e-10 * min_d_sq + 1.0e-12)
+        w_bdy = tie_mask.to(r.dtype) / tie_mask.sum(dim=-1, keepdim=True)
+        return r_ws, bdy_idx, r_bdy, w_bdy
 
     def wrap_mesh(
         self, indices: torch.Tensor, shape: torch.Tensor, tol: float = 1.0e-8
