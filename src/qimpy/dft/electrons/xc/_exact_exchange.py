@@ -109,9 +109,8 @@ class ExactExchange(TreeNode):
         if not self.scale_factor:
             return
         assert hasattr(self, "occupied")
-        system.energy["EXX"] = self._apply(
-            self.occupied.C, f=self.occupied.f, accumulate_HC=None
-        ).detach()
+        EXX, _ = self._apply(self.occupied.C, f=self.occupied.f, accumulate_HC=None)
+        system.energy["EXX"] = EXX.detach()
 
     @stopwatch
     def add_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
@@ -124,9 +123,16 @@ class ExactExchange(TreeNode):
     def accumulate_geometry_grad(
         self, system: dft.System, C_occ: Wavefunction, wf: torch.Tensor
     ) -> None:
-        """Validate geometry gradients (exact exchange has no ionic-position term)."""
-        if self.scale_factor and system.lattice.requires_grad:
-            raise NotImplementedError("ExactExchange lattice stress")
+        """Accumulate exact-exchange lattice stress into `system.lattice.grad`."""
+        if (not self.scale_factor) or (not system.lattice.requires_grad):
+            return
+        assert hasattr(self, "occupied")
+        assert system.lattice.grad is not None
+        EXX, lattice_grad = self._apply(
+            self.occupied.C, f=self.occupied.f, accumulate_HC=None, need_stress=True
+        )
+        assert lattice_grad is not None
+        system.lattice.grad += lattice_grad + torch.eye(3, device=rc.device) * EXX
 
     def _apply(
         self,
@@ -134,7 +140,8 @@ class ExactExchange(TreeNode):
         *,
         f: torch.Tensor | None,
         accumulate_HC: Wavefunction | None,
-    ) -> torch.Tensor:
+        need_stress: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Evaluate EXX energy (when `f` is set) and/or apply `HC += V_x C`.
         Note that two sets of `C` and `f` are involved that could differ in general.
         The one in `self.occupied` belongs to a k-mesh (and can be BZ-integrated),
@@ -181,6 +188,11 @@ class ExactExchange(TreeNode):
 
         # Loop over `other` = portion of `occ` belonging to `j_process`:
         EXX = torch.tensor(0.0, dtype=torch.double, device=rc.device)
+        lattice_grad = (
+            torch.zeros((3, 3), dtype=torch.double, device=rc.device)
+            if need_stress
+            else None
+        )
         for j_process, sizes_other in enumerate(sizes_occ_all.tolist()):
             # Dimensions of other:
             ik_other_start, ik_other_stop, n_bands_other, n_basis_other = sizes_other
@@ -218,7 +230,9 @@ class ExactExchange(TreeNode):
                     Ipsi = _band_ifft(grid, coeff_slice, fft_index, real_wf)
                     f_b = None if f is None else f[:, ik_mine, b_slice]
                     IHpsi = None if HC_split is None else torch.zeros_like(Ipsi)
-                    self._apply_block(EXX, Ipsi, f_b, IHpsi, k, wk, other, block_size)
+                    self._apply_block(
+                        EXX, lattice_grad, Ipsi, f_b, IHpsi, k, wk, other, block_size
+                    )
                     if IHpsi is not None:
                         assert HC_split is not None
                         Hpsi_data = (~FieldSpace(grid, data=IHpsi)).data.flatten(-3)
@@ -233,11 +247,14 @@ class ExactExchange(TreeNode):
 
         if f is not None:
             dist.all_reduce(EXX, group=group)
-        return EXX
+        if lattice_grad is not None:
+            dist.all_reduce(lattice_grad, group=group)
+        return EXX, lattice_grad
 
     def _apply_block(
         self,
         EXX: torch.Tensor,
+        lattice_grad: torch.Tensor | None,
         Ipsi: torch.Tensor,
         f: torch.Tensor | None,
         IHpsi: torch.Tensor | None,
@@ -282,17 +299,23 @@ class ExactExchange(TreeNode):
                 # Compute pair density and its Coulomb potential:
                 In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_by_V, Ipsi_p.conj())
                 n_pair = FieldSpace(grid, data=In)
-                V_pair = self.occupied.kernel(n_pair, delta_k)
-
-                # Collect energy and Hamiltonian contributions as needed:
-                if f is not None:
-                    E_pair = (n_pair ^ V_pair).real
-                    EXX += prefac_E * torch.einsum("sa, sb, abs ->", f, fp, E_pair)
-                if IHpsi is not None:
-                    IHpsi += torch.einsum(
-                        "absxyz, bsSxyz -> asSxyz",
-                        V_pair.data,
-                        Ipsi_p * (prefac_H * fp.T[:, :, None, None, None, None]),
+                # Collect energy, stress, and Hamiltonian contributions as needed:
+                if (f is not None) or (IHpsi is not None):
+                    V_pair = self.occupied.kernel(n_pair, delta_k)
+                    if f is not None:
+                        E_pair = (n_pair ^ V_pair).real
+                        EXX += prefac_E * torch.einsum("sa, sb, abs ->", f, fp, E_pair)
+                    if IHpsi is not None:
+                        IHpsi += torch.einsum(
+                            "absxyz, bsSxyz -> asSxyz",
+                            V_pair.data,
+                            Ipsi_p * (prefac_H * fp.T[:, :, None, None, None, None]),
+                        )
+                if lattice_grad is not None:
+                    assert f is not None
+                    S_pair = self.occupied.kernel.stress(n_pair, n_pair, delta_k)
+                    lattice_grad += prefac_E * torch.einsum(
+                        "sa, sb, ijabs -> ij", f, fp, S_pair
                     )
 
     def _count_active_bands(self, f: torch.Tensor) -> int:

@@ -237,12 +237,20 @@ class KernelSpherical(KernelCached):
         if not need_stress:
             j0 = special.jl_by_xl(0, 0.5 * radius * q)[0]
             return (2 * np.pi * (radius**2)) * j0.square(), None
+
+        # Corresponding stress kernel:
         j0, j1_by_x = special.jl_by_xl(1, 0.5 * radius * q)
         kernel = (2 * np.pi * (radius**2)) * j0.square()
         stress_prefac = (np.pi * (radius**4)) * j0 * j1_by_x
         stress_kernel = torch.einsum(
             "..., ...a, ...b -> ab...", stress_prefac, q_vec, q_vec
         )
+        if self.match_volume:
+            # Extra stress contribution due to change of radius with cell:
+            j0_full = special.jl_by_xl(0, radius * q)[0]
+            stress_kernel.diagonal(dim1=0, dim2=1).add_(
+                ((4.0 * np.pi / 3.0) * (radius**2)) * j0_full[..., None]
+            )
         return kernel, stress_kernel
 
 

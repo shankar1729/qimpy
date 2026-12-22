@@ -191,6 +191,34 @@ class ExchangeKernel:
             return self.embedder.shrink(V_pair_kernel)
         return V_pair_kernel
 
+    def stress(
+        self,
+        n_pair1: FieldR | FieldC,
+        n_pair2: FieldR | FieldC,
+        delta_k: Sequence[float] | torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return kernel-derivative stress tensor `(3, 3, *batch)` for `n_pair1` and `n_pair2`."""
+        assert (self.grid is n_pair1.grid) and (self.grid is n_pair2.grid)
+        self._sync_lattice()
+        if self.embedder is not None:
+            n2_kernel = self.embedder.expand(n_pair2)
+            n1_kernel = (
+                n2_kernel if (n_pair1 is n_pair2) else self.embedder.expand(n_pair1)
+            )
+        else:
+            n2_kernel = n_pair2
+            n1_kernel = n_pair1
+        stress_kernel = self.get_stress_kernel(
+            is_complex=n2_kernel.is_complex, delta_k=delta_k
+        )
+        n2_tilde = ~n2_kernel
+        n1_tilde = n2_tilde if (n_pair1 is n_pair2) else (~n1_kernel)
+        sk_view = stress_kernel.view(
+            3, 3, *((1,) * (n2_tilde.data.ndim - 3)), *stress_kernel.shape[-3:]
+        )
+        V_stress_tilde = n2_tilde.__class__(n2_tilde.grid, data=n2_tilde.data * sk_view)
+        return (n1_tilde ^ V_stress_tilde).real
+
     def _sync_lattice(self) -> None:
         """Rebuild embedding/kernel if the lattice vectors changed."""
         if self.grid.lattice.Gbasis is not self._cached_Gbasis:
