@@ -238,7 +238,7 @@ def _eval_hf_on_pbe(
 
 
 def test_exact_exchange_h_atom(make_dft_system: Callable[..., dft.System]) -> None:
-    """Verify spin-polarized H atom HF energy and 1s eigenvalue ~ -0.5 Ha on PBE wfn."""
+    """Verify spin-polarized H atom HF SCF energy and 1s eigenvalue ~ -0.5 Ha."""
     system = make_dft_system(
         "Oh_atom",
         a=16.0,
@@ -249,15 +249,105 @@ def test_exact_exchange_h_atom(make_dft_system: Callable[..., dft.System]) -> No
         spin_polarized=True,
         fillings_M=1.0,
         n_bands=2,
-        functional="gga-pbe",
-        scf=dict(energy_threshold=1e-9),
+        functional="hartree-fock",
+        scf=dict(energy_threshold=1e-9, eig_threshold=1e-8),
     )
-    _eval_hf_on_pbe(system)
+    system.run()
     el = system.electrons
-    C0 = el.C[:, :, :1]
-    eig_hf = float((C0 ^ el.hamiltonian(C0)).wait()[0, 0, 0, 0].real)
+    exx = el.xc.exact_exchange
+    assert (exx is not None) and (exx.ace is None)
     assert abs(float(system.energy) - (-0.5)) < 2.5e-2
-    assert abs(eig_hf - (-0.5)) < 2.5e-2
+    assert abs(float(el.eig[0, 0, 0]) - (-0.5)) < 2.5e-2
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "real",
+        "complex",
+        "polarized",
+        "spinorial",
+        "sym",
+        "wigner-seitz",
+        "auxiliary-screened",
+        "scaled",
+    ],
+)
+def test_exact_exchange_ace(
+    make_dft_system: Callable[..., dft.System], variant: str
+) -> None:
+    """Verify ACE matches exact EXX energy and Hamiltonian on its training subspace."""
+    system, C0, _wf = _make_exx_state(make_dft_system, variant)
+    el = system.electrons
+    exx = el.xc.exact_exchange
+    assert exx is not None
+    el.C = C0
+    exx.update_density(system)
+    exx.update_energy(system)
+    E_exact = float(system.energy["EXX"])
+    HC_exact = C0.zeros_like()
+    exx.add_hamiltonian(C0, HC_exact)
+
+    # Rotate and slice within C0's span to ensure ACE reproduces the linear subspace:
+    n_bands = C0.n_bands()
+    torch.manual_seed(7)
+    A = torch.randn(n_bands, n_bands, dtype=torch.double, device=rc.device)
+    Q, _ = torch.linalg.qr(A)
+    C_sub = (C0 @ Q.to(C0.coeff.dtype))[:, :, :2]
+    HC_sub_exact = C_sub.zeros_like()
+    exx.add_hamiltonian(C_sub, HC_sub_exact)
+
+    # Enable ACE and verify frozen density, energy, full/subspace & band-split HC:
+    exx.update_ace(system)
+    assert exx.ace is not None
+    exx.update_density(system)  # must not overwrite frozen ACE
+    exx.update_energy(system)
+    assert np.isclose(float(system.energy["EXX"]), E_exact, rtol=1e-12, atol=1e-12)
+
+    HC_ace = C0.zeros_like()
+    exx.add_hamiltonian(C0, HC_ace)
+    assert torch.allclose(HC_ace.coeff, HC_exact.coeff, rtol=1e-12, atol=1e-12)
+
+    HC_sub_ace = C_sub.zeros_like()
+    exx.add_hamiltonian(C_sub, HC_sub_ace)
+    assert torch.allclose(HC_sub_ace.coeff, HC_sub_exact.coeff, rtol=1e-12, atol=1e-12)
+
+    C_split = C0.split_bands().wait()
+    HC_split = C_split.zeros_like()
+    exx.add_hamiltonian(C_split, HC_split)
+    assert torch.allclose(
+        HC_split.split_basis().wait().coeff, HC_exact.coeff, rtol=1e-12, atol=1e-12
+    )
+
+    exx.clear_ace()
+    assert exx.ace is None
+
+
+def test_exact_exchange_scf_consistency(
+    make_dft_system: Callable[..., dft.System],
+) -> None:
+    """Verify SCF with ACE (`use_ace=True`) matches exact EXX SCF (`use_ace=False`)."""
+    energies = []
+    for use_ace in (True, False):
+        system = make_dft_system(
+            "Fd3m_diamond",
+            delta=0.01,
+            k_size=(2, 1, 1),
+            ke_cutoff=4.0,
+            functional="gga-pbe*0.75 hartree-fock*0.25",
+            exact_exchange=dict(use_ace=use_ace),
+            scf=dict(
+                energy_threshold=1e-9,
+                residual_threshold=1e-8,
+                eig_threshold=1e-8,
+            ),
+        )
+        system.run()
+        exx = system.electrons.xc.exact_exchange
+        assert (exx is not None) and (exx.ace is None)
+        assert float(system.energy["EXX"]) < 0.0
+        energies.append(float(system.energy))
+    assert np.isclose(energies[0], energies[1], rtol=1e-7, atol=1e-7)
 
 
 def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> None:
@@ -654,14 +744,15 @@ def _make_exx_state(
     else:
         regularization = "spherical-truncated"
     omega = 0.2 if "screened" in tags else 0.0
+    use_sym = "sym" in tags
     geom_name = "C1_triclinic" if "wigner" in tags else "Fd3m_diamond"
     system = make_dft_system(
         geom_name,
         spinorial=spinorial,
         spin_polarized=spin_polarized,
-        sym_override="identity",
+        sym_override=None if use_sym else "identity",
         k_size=(1, 1, 1) if real_wfn else (2, 1, 1),
-        use_inversion=False,
+        use_inversion=use_sym and not (spinorial and spin_polarized),
         ke_cutoff=4.0,
         real_wavefunctions=real_wfn,
         n_bands=10 if spinorial else 5,

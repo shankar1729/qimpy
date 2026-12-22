@@ -11,7 +11,8 @@ from qimpy.grid import FieldC, FieldR, Grid
 from qimpy.grid.coulomb import ExchangeKernel, Regularization
 from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.lattice import Kmesh
-from qimpy.mpi import ProcessGrid, get_block_slices
+from qimpy.math import abs_squared, dagger
+from qimpy.mpi import ProcessGrid, get_block_slices, globalreduce
 from qimpy.profiler import stopwatch
 from .. import Wavefunction, WavefunctionTransform
 
@@ -24,7 +25,9 @@ class ExactExchange(TreeNode):
     fft_block_size: int  #: Block size for band FFTs (0 selects automatically)
     regularization: Regularization  #: Regularization or truncation scheme
     omega: float  #: Range-separation screening parameter (0 for unscreened)
+    use_ace: bool  #: Whether to use ACE compression during SCF
     occupied: Occupied  #: Occupied C, f with mappings to full k-mesh
+    ace: Wavefunction | None  #: ACE projector representation when active
 
     def __init__(
         self,
@@ -34,6 +37,7 @@ class ExactExchange(TreeNode):
         fft_block_size: int = 0,
         regularization: Regularization = "spherical-truncated",
         omega: float = 0.0,
+        use_ace: bool = True,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
         """Initialize exact exchange parameters.
@@ -52,6 +56,8 @@ class ExactExchange(TreeNode):
             :yaml:`Coulomb singularity regularization / truncation scheme.`
         omega
             :yaml:`Range-separation screening parameter (0 for unscreened).`
+        use_ace
+            :yaml:`Use Adaptively Compressed Exchange (ACE) during SCF.`
         """
         super().__init__()
         self.scale_factor = float(scale_factor)
@@ -59,6 +65,8 @@ class ExactExchange(TreeNode):
         self.fft_block_size = int(fft_block_size)
         self.regularization = regularization
         self.omega = float(omega)
+        self.use_ace = bool(use_ace)
+        self.ace = None
 
     def __bool__(self) -> bool:
         return bool(self.scale_factor)
@@ -81,18 +89,48 @@ class ExactExchange(TreeNode):
             cp_path.attrs["fft_block_size"] = self.fft_block_size
             cp_path.attrs["regularization"] = self.regularization
             cp_path.attrs["omega"] = self.omega
+            cp_path.attrs["use_ace"] = self.use_ace
             return [
                 "scale_factor",
                 "f_cut",
                 "fft_block_size",
                 "regularization",
                 "omega",
+                "use_ace",
             ]
         return []
 
+    @stopwatch
+    def update_ace(self, system: dft.System) -> None:
+        """Build ACE projector representation for current `(C, fillings)`."""
+        if not self.scale_factor:
+            return
+        el = system.electrons
+        self.ace = None
+        self.occupied = Occupied(
+            system,
+            getattr(self, "occupied", None),
+            regularization=self.regularization,
+            omega=self.omega,
+        )
+        W = el.C.zeros_like()
+        self._apply(el.C, f=None, accumulate_HC=W, scale_factor=-1.0)
+        M = (el.C ^ W).wait()
+        M = 0.5 * (M + dagger(M))
+        eigs, V = torch.linalg.eigh(M)
+        eig_cut = 1e-14 * eigs.detach().amax(dim=-1, keepdim=True).clamp(min=1e-14)
+        inv_sqrt = torch.where(eigs > eig_cut, eigs.clamp(min=1e-30).rsqrt(), 0.0)
+        M_inv_sqrt = V @ (inv_sqrt[..., None] * dagger(V))
+        self.ace = W @ M_inv_sqrt
+        self.ace.constrain()
+
+    def clear_ace(self) -> None:
+        """Disable cached ACE projector representation."""
+        self.ace = None
+
     def update_density(self, system: dft.System) -> None:
         """Cache occupied state from `system.electrons` for exchange."""
-        if self.scale_factor:
+        if self.scale_factor and (self.ace is None):
             self.occupied = Occupied(
                 system,
                 getattr(self, "occupied", None),
@@ -105,11 +143,24 @@ class ExactExchange(TreeNode):
 
     @stopwatch
     def update_energy(self, system: dft.System) -> None:
-        """Compute exact-exchange energy `EXX` from cached `(C_occ, f_occ)`."""
+        """Compute exact-exchange energy `EXX` from cached `(C_occ, f_occ)` or ACE."""
         if not self.scale_factor:
             return
         assert hasattr(self, "occupied")
-        EXX, _ = self._apply(self.occupied.C, f=self.occupied.f, accumulate_HC=None)
+        el = system.electrons
+        if (self.ace is not None) and (el.C.basis is self.ace.basis):
+            C_occ = el.C[:, :, : el.fillings.n_bands]
+            Z = (self.ace ^ C_occ).wait()
+            EXX = (
+                -0.5
+                * self.scale_factor
+                * globalreduce.sum(
+                    abs_squared(Z).sum(dim=2) * el.basis.w_sk * el.fillings.f,
+                    el.kpoints.group,
+                )
+            )
+        else:
+            EXX, _ = self._apply(self.occupied.C, f=self.occupied.f, accumulate_HC=None)
         system.energy["EXX"] = EXX.detach()
 
     @stopwatch
@@ -117,7 +168,21 @@ class ExactExchange(TreeNode):
         """Apply exact-exchange Hamiltonian to `C`, accumulating into `HC`."""
         if not self.scale_factor:
             return
-        self._apply(C, f=None, accumulate_HC=HC)
+        if (self.ace is not None) and (C.basis is self.ace.basis):
+            self._add_ace_hamiltonian(C, HC)
+        else:
+            self._apply(C, f=None, accumulate_HC=HC)
+
+    def _add_ace_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
+        """Apply frozen ACE projector Hamiltonian `-scale_factor * |zeta><zeta| C`."""
+        assert self.ace is not None
+        if (C.band_division is not None) and (C.basis.division.n_procs > 1):
+            C_basis = C.split_basis().wait()
+            HC_basis = C_basis.zeros_like()
+            HC_basis -= self.scale_factor * (self.ace @ (self.ace ^ C_basis).wait())
+            HC += HC_basis.split_bands().wait()
+        else:
+            HC -= self.scale_factor * (self.ace @ (self.ace ^ C).wait())
 
     @stopwatch
     def accumulate_geometry_grad(
@@ -141,6 +206,7 @@ class ExactExchange(TreeNode):
         f: torch.Tensor | None,
         accumulate_HC: Wavefunction | None,
         need_stress: bool = False,
+        scale_factor: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Evaluate EXX energy (when `f` is set) and/or apply `HC += V_x C`.
         Note that two sets of `C` and `f` are involved that could differ in general.
@@ -150,6 +216,7 @@ class ExactExchange(TreeNode):
         Within the implementation below, quantities for the mesh version are suffixed
         by `_occ`, while quantities corresponding to C and f above are unsuffixed.
         """
+        scale_val = self.scale_factor if (scale_factor is None) else scale_factor
         # Parameters corresponding to `C` and `f`:
         basis = C.basis
         kpoints = basis.kpoints
@@ -231,7 +298,16 @@ class ExactExchange(TreeNode):
                     f_b = None if f is None else f[:, ik_mine, b_slice]
                     IHpsi = None if HC_split is None else torch.zeros_like(Ipsi)
                     self._apply_block(
-                        EXX, lattice_grad, Ipsi, f_b, IHpsi, k, wk, other, block_size
+                        EXX,
+                        lattice_grad,
+                        Ipsi,
+                        f_b,
+                        IHpsi,
+                        k,
+                        wk,
+                        other,
+                        block_size,
+                        scale_val,
                     )
                     if IHpsi is not None:
                         assert HC_split is not None
@@ -262,6 +338,7 @@ class ExactExchange(TreeNode):
         wk: float,
         other: Other,
         block_size: int,
+        scale_factor: float,
     ) -> None:
         """Apply exact exchange to one real-space `b1` block against `other`."""
         grid = self.occupied.C.basis.grid
@@ -269,7 +346,7 @@ class ExactExchange(TreeNode):
         FieldSpace = FieldR if real_wf else FieldC
         coeff_other, f_other, ik_other_start = other
         wk_other = self.occupied.wk_full
-        prefac_H = -self.scale_factor * wk_other
+        prefac_H = -scale_factor * wk_other
         prefac_E = 0.5 * prefac_H * self.occupied.w_spin * wk
         Ipsi_by_V = (1 / grid.lattice.volume) * Ipsi
 

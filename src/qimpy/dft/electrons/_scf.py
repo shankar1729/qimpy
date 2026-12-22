@@ -2,10 +2,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
-from qimpy import dft, Energy
+from qimpy import dft, log, rc, Energy
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.mpi import globalreduce
 from qimpy.algorithms import Pulay
@@ -22,6 +23,7 @@ class SCF(Pulay["Variable"]):
     q_kappa: float | None  #: Debye wavevector (automatic if None)
     n_eig_steps: int  #: Number of eigenvalue steps per cycle
     eig_threshold: float  #: Eigenvalue convergence threshold
+    n_outer: int  #: Maximum outer loop iterations for exact exchange (ACE)
     mix_density: bool  #: Mix density if True, else mix potential
     scale_kinetic: (
         float  #: Preconditioning scale for kinetic density/potential (meta-GGA)
@@ -48,6 +50,7 @@ class SCF(Pulay["Variable"]):
         q_kappa: float | None = None,
         n_eig_steps: int = 2,
         eig_threshold: float = 1e-8,
+        n_outer: int = 20,
         mix_density: bool = True,
         scale_kinetic: float = 0.0,
         scale_atomic: float = 0.0,
@@ -97,6 +100,8 @@ class SCF(Pulay["Variable"]):
             :yaml:`Convergence threshold on eigenvalues in Hartrees.`
             Stop when the maximum change in any eigenvalue between SCF cycles
             falls below this threshold.
+        n_outer
+            :yaml:`Maximum number of outer loop iterations for exact exchange (ACE).`
         mix_density
             :yaml:`Whether to mix density or potential.`
             Mix density if True, and potential if False.
@@ -113,6 +118,7 @@ class SCF(Pulay["Variable"]):
         self.q_kappa = q_kappa
         self.n_eig_steps = n_eig_steps
         self.eig_threshold = float(eig_threshold)
+        self.n_outer = int(n_outer)
         self.mix_density = mix_density
         self.scale_kinetic = float(scale_kinetic)
         self.scale_atomic = float(scale_atomic)
@@ -150,6 +156,7 @@ class SCF(Pulay["Variable"]):
             attrs["q_kappa"] = self.q_kappa
         attrs["n_eig_steps"] = self.n_eig_steps
         attrs["eig_threshold"] = self.eig_threshold
+        attrs["n_outer"] = self.n_outer
         attrs["mix_density"] = self.mix_density
         attrs["scale_kinetic"] = self.scale_kinetic
         attrs["scale_atomic"] = self.scale_atomic
@@ -174,8 +181,53 @@ class SCF(Pulay["Variable"]):
             if self.mix_density
             else Gsq_reg / (Gsq_reg + q_metric_sq)
         )
-        # Initialize electronic energy for current state:
+        # Initialize electronic energy (and initial ACE operator if active):
+        if (exx := self._exx_ace) is not None:
+            system.electrons.fillings.update(system.energy)
+            exx.update_ace(system)
         system.electrons.update(system)
+
+    @property
+    def _exx_ace(self) -> dft.electrons.xc.ExactExchange | None:
+        """Return active exact-exchange functional when ACE is enabled, else None."""
+        exx = self.system.electrons.xc.exact_exchange
+        return exx if (exx is not None and exx.scale_factor and exx.use_ace) else None
+
+    def optimize(self) -> None:
+        """Run Pulay SCF, wrapped in an outer ACE loop when exact exchange is active."""
+        if (exx := self._exx_ace) is None:
+            super().optimize()
+            return
+        Ename = self.energy.name
+        try:
+            if exx.ace is None:
+                self.system.electrons.fillings.update(self.system.energy)
+                exx.update_ace(self.system)
+                self.system.electrons.update(self.system)
+            Eprev = self._sync(self.energy.total).item()
+            for i_outer in range(self.n_outer):
+                super().optimize()
+                exx.update_ace(self.system)
+                self.system.electrons.update(self.system)
+                E = self._sync(self.energy.total).item()
+                dE = E - Eprev
+                log.info(
+                    f"SCF_EXX: {i_outer}  {Ename}: {E:+.11f}"
+                    f"  d{Ename}: {dE:+.3e}  t[s]: {rc.clock():.2f}"
+                )
+                if abs(dE) < self.energy_threshold:
+                    log.info(f"SCF_EXX: Converged on d{Ename} criterion.")
+                    break
+                if not np.isfinite(E):
+                    log.info("SCF_EXX: Stopping due to non-finite energy.")
+                    break
+                if i_outer == self.n_outer - 1:
+                    log.info(
+                        f"SCF_EXX: Not converged in {self.n_outer} outer iterations."
+                    )
+                Eprev = E
+        finally:
+            exx.clear_ace()
 
     def cycle(self, dEprev: float) -> torch.Tensor:
         electrons = self.system.electrons
