@@ -10,6 +10,7 @@ from qimpy import dft, rc
 from qimpy.conftest import check_derivative
 from qimpy.dft.electrons import WavefunctionTransform
 from qimpy.dft.electrons.xc import ExactExchange
+from qimpy.dft.electrons.xc.functional import LIBXC_AVAILABLE
 from qimpy.grid.coulomb import Regularization
 from qimpy.mpi import globalreduce
 
@@ -334,7 +335,7 @@ def test_exact_exchange_scf_consistency(
             delta=0.01,
             k_size=(2, 1, 1),
             ke_cutoff=4.0,
-            functional="gga-pbe*0.75 hartree-fock*0.25",
+            functional="hyb-pbe0",
             exact_exchange=dict(use_ace=use_ace),
             scf=dict(
                 energy_threshold=1e-9,
@@ -348,6 +349,71 @@ def test_exact_exchange_scf_consistency(
         assert float(system.energy["EXX"]) < 0.0
         energies.append(float(system.energy))
     assert np.isclose(energies[0], energies[1], rtol=1e-7, atol=1e-7)
+
+
+@pytest.mark.mpi_skip
+def test_hybrid_xc_hooks(make_dft_system: Callable[..., dft.System]) -> None:
+    """Verify internal `hyb-pbe0` and LibXC hybrid functional XC hooks."""
+
+    def _build(
+        functional: str, exact_exchange: dict | None = None
+    ) -> tuple[dft.System, float, float, torch.Tensor]:
+        system = make_dft_system(
+            "Fd3m_diamond",
+            sym_override="identity",
+            k_size=(1, 1, 1),
+            use_inversion=False,
+            ke_cutoff=4.0,
+            lcao_iterations=0,
+            functional=functional,
+            exact_exchange=exact_exchange,
+        )
+        el = system.electrons
+        C0 = el.C.clone()
+        C0.randomize(seed=5)
+        el.C = C0
+        el.update(system)
+        assert el.n_tilde.grad is not None
+        return (
+            system,
+            float(system.energy["Exc"]),
+            float(system.energy["EXX"]),
+            el.n_tilde.grad.data.clone(),
+        )
+
+    sys_pbe0, exc_pbe0, exx_pbe0, v_pbe0 = _build("hyb-pbe0")
+    exx = sys_pbe0.electrons.xc.exact_exchange
+    assert (exx is not None) and (exx.scale_factor == 0.25) and (exx.omega == 0.0)
+
+    if not LIBXC_AVAILABLE:
+        return
+
+    sys_lib, exc_lib, exx_lib, v_lib = _build("hyb_gga_xc_pbeh")
+    exx_l = sys_lib.electrons.xc.exact_exchange
+    assert (exx_l is not None) and (exx_l.scale_factor == 0.25) and (exx_l.omega == 0.0)
+    assert np.isclose(exc_pbe0, exc_lib, rtol=1e-12, atol=1e-12)
+    assert np.isclose(exx_pbe0, exx_lib, rtol=1e-12, atol=1e-12)
+    assert torch.allclose(v_pbe0, v_lib, rtol=1e-11, atol=1e-11)
+
+    _, exc_half, exx_half, _ = _build("hyb_gga_xc_pbeh*0.5")
+    assert np.isclose(exc_half, 0.5 * exc_lib, rtol=1e-12, atol=1e-12)
+    assert np.isclose(exx_half, 0.5 * exx_lib, rtol=1e-12, atol=1e-12)
+
+    sys_hse, _, _, _ = _build(
+        "hyb_gga_xc_hse06", exact_exchange=dict(regularization="wigner-seitz-truncated")
+    )
+    exx_hse = sys_hse.electrons.xc.exact_exchange
+    assert (exx_hse is not None) and (exx_hse.scale_factor == 0.25)
+    assert np.isclose(exx_hse.omega, 0.11)
+
+    for bad_func in ("hyb_gga_xc_cam_b3lyp", "hyb_gga_xc_camy_b3lyp"):
+        with pytest.raises(NotImplementedError):
+            _build(bad_func)
+    for bad_cfg in (dict(omega=0.2), dict(scale_factor=0.5)):
+        with pytest.raises(TypeError):
+            _build("hyb_gga_xc_hse06", exact_exchange=bad_cfg)
+    with pytest.raises(ValueError):
+        _build("hyb_gga_xc_hse06 hyb-pbe0")
 
 
 def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> None:
@@ -645,7 +711,13 @@ def test_exact_exchange_hamiltonian_symmetries(
             sigma=0.02,
             lcao_iterations=0,
             functional="hartree-fock",
-            exact_exchange=dict(regularization=regularization, omega=omega),
+            exact_exchange=(
+                ExactExchange(
+                    scale_factor=1.0, regularization=regularization, omega=omega
+                )
+                if omega
+                else dict(regularization=regularization)
+            ),
         )
 
     sys_red = _make_rand_sys(None, True)
@@ -760,7 +832,15 @@ def _make_exx_state(
         sigma=0.02,
         lcao_iterations=0,
         functional="hartree-fock*0.25" if scaled else "hartree-fock",
-        exact_exchange=dict(regularization=regularization, omega=omega),
+        exact_exchange=(
+            ExactExchange(
+                scale_factor=0.25 if scaled else 1.0,
+                regularization=regularization,
+                omega=omega,
+            )
+            if omega
+            else dict(regularization=regularization)
+        ),
     )
     C0, wf = _randomize_exx_state(system.electrons)
     return system, C0, wf

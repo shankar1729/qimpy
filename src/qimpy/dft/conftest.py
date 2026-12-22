@@ -211,7 +211,7 @@ def system_Si_exx(make_dft_system: Callable[..., System]) -> System:
         ultrasoft=False,
         k_size=(2, 1, 1),
         ke_cutoff=6.0,
-        functional="gga-pbe*0.75 hartree-fock*0.25",
+        functional="hyb-pbe0",
         scf=dict(
             energy_threshold=1e-10,
             residual_threshold=1e-9,

@@ -10,7 +10,12 @@ from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.grid import FieldH, FieldR
 from qimpy.dft.ions import Ions
 from qimpy.symmetries import Symmetries
-from .functional import Functional, get_libxc_functional_names, FunctionalsLibxc
+from .functional import (
+    Functional,
+    combine_exx,
+    get_libxc_functional_names,
+    FunctionalsLibxc,
+)
 from . import lda, gga, mgga, ExactExchange, PlusU
 
 N_CUT = 1e-16  # Regularization threshold for densities
@@ -82,6 +87,7 @@ class XC(TreeNode):
         self._functionals = []
         libxc_names: dict[str, float] = {}  # Libxc names with scale factors
         a_xx = 0.0
+        omega_xx = 0.0
         for func_name in functional:
             if "*" in func_name:
                 tokens = func_name.split("*")
@@ -89,17 +95,24 @@ class XC(TreeNode):
                 scale_factor = float(tokens[1])
             else:
                 scale_factor = 1.0
-            if func_name.lower().replace("-", "_") == "hartree_fock":
-                a_xx += scale_factor
+            key = func_name.lower().replace("-", "_")
+            if key == "hartree_fock":
+                a_xx, omega_xx = combine_exx(a_xx, omega_xx, scale_factor, 0.0)
                 continue
+            if key == "hyb_pbe0":
+                a_xx, omega_xx = combine_exx(a_xx, omega_xx, 0.25 * scale_factor, 0.0)
             for func in _get_functionals(func_name, scale_factor):
                 if isinstance(func, Functional):
                     self._functionals.append(func)
                 else:
                     libxc_names.setdefault(func, 0.0)
-                    libxc_names[func] += 1.0
+                    libxc_names[func] += scale_factor
         if libxc_names:
-            self._functionals.append(FunctionalsLibxc(spin_polarized, libxc_names))
+            libxc_func = FunctionalsLibxc(spin_polarized, libxc_names)
+            self._functionals.append(libxc_func)
+            a_xx, omega_xx = combine_exx(
+                a_xx, omega_xx, libxc_func.exx_scale, libxc_func.exx_omega
+            )
 
         self.add_child(
             "plus_U",
@@ -117,6 +130,7 @@ class XC(TreeNode):
             exact_exchange,
             checkpoint_in,
             scale_factor=a_xx,
+            omega=omega_xx,
         )
 
         # Collect overall needs:
@@ -347,6 +361,7 @@ INTERNAL_FUNCTIONAL_NAMES = {
     "mgga_scan",
     "mgga_rscan",
     "mgga_r2scan",
+    "hyb_pbe0",
     "hartree_fock",
 }
 
@@ -415,6 +430,11 @@ def _get_functionals(name: str, scale_factor: float) -> list[Functional | str]:
             return [
                 mgga.x_scan(variant=variant, scale_factor=scale_factor),
                 mgga.c_scan(variant=variant, scale_factor=scale_factor),
+            ]
+        elif key == "hyb_pbe0":
+            return [
+                gga.x_pbe(scale_factor=0.75 * scale_factor, sol=False),
+                gga.c_pbe(scale_factor=scale_factor, sol=False),
             ]
     else:
         # Check LibXC functionals:

@@ -45,7 +45,7 @@ class ExactExchange(TreeNode):
         Parameters
         ----------
         scale_factor
-            :yaml:`Mixing weight of exact exchange.`
+            Mixing weight of exact exchange (set internally by XC functional).
         f_cut
             :yaml:`Threshold to consider band occupied.`
             Unoccupied bands are optimized away from energy calculation,
@@ -55,7 +55,8 @@ class ExactExchange(TreeNode):
         regularization
             :yaml:`Coulomb singularity regularization / truncation scheme.`
         omega
-            :yaml:`Range-separation screening parameter (0 for unscreened).`
+            Range-separation screening parameter, or 0 for unscreened
+            (set internally by XC functional).
         use_ace
             :yaml:`Use Adaptively Compressed Exchange (ACE) during SCF.`
         """
@@ -84,20 +85,11 @@ class ExactExchange(TreeNode):
         self, cp_path: CheckpointPath, context: CheckpointContext
     ) -> list[str]:
         if self.scale_factor:
-            cp_path.attrs["scale_factor"] = self.scale_factor
             cp_path.attrs["f_cut"] = self.f_cut
             cp_path.attrs["fft_block_size"] = self.fft_block_size
             cp_path.attrs["regularization"] = self.regularization
-            cp_path.attrs["omega"] = self.omega
             cp_path.attrs["use_ace"] = self.use_ace
-            return [
-                "scale_factor",
-                "f_cut",
-                "fft_block_size",
-                "regularization",
-                "omega",
-                "use_ace",
-            ]
+            return ["f_cut", "fft_block_size", "regularization", "use_ace"]
         return []
 
     @stopwatch

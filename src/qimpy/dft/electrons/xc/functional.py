@@ -14,6 +14,7 @@ from qimpy import rc, log
 __all__ = (
     "Functional",
     "LIBXC_AVAILABLE",
+    "combine_exx",
     "get_libxc_functional_names",
     "FunctionalsLibxc",
 )
@@ -112,6 +113,22 @@ def get_libxc_functional_names() -> Set[str]:
         return set()
 
 
+def combine_exx(
+    scale_a: float, omega_a: float, scale_b: float, omega_b: float
+) -> tuple[float, float]:
+    """Combine exact-exchange `(scale_factor, omega)` pairs if compatible."""
+    if not scale_b:
+        return scale_a, omega_a
+    if not scale_a:
+        return scale_b, omega_b
+    if omega_a != omega_b:
+        raise ValueError(
+            "Cannot combine exact-exchange functionals with different omega: "
+            f"{omega_a} vs {omega_b}"
+        )
+    return scale_a + scale_b, omega_a
+
+
 class _FunctionalLibxc:
     """Single Libxc functional.
     Uses a different internal interface than Functional, and is wrapped
@@ -119,6 +136,8 @@ class _FunctionalLibxc:
 
     functional: pylibxc.LibXCFunctional
     scale_factor: float  #: Scale factor in energy and potential
+    exx_scale: float  #: Unscaled exact-exchange coefficient
+    exx_omega: float  #: Range-separation screening parameter (0 for unscreened)
     needs_sigma: bool  #: Whether functional needs gradient :math:`\sigma`
     needs_lap: bool  #: Whether functional needs Laplacian :math:`\nabla^2 n`
     needs_tau: bool  #: Whether functional needs KE density :math:`\tau`
@@ -150,14 +169,36 @@ class _FunctionalLibxc:
         else:
             raise KeyError(f"Unknown Libxc functional family {family}")
 
-        # Check for hybrid functionals:
+        # Extract exact-exchange fraction / range parameter for hybrids:
+        self.exx_scale = 0.0
+        self.exx_omega = 0.0
         if family in (
             libxc_flags.XC_FAMILY_HYB_LDA,
             libxc_flags.XC_FAMILY_HYB_GGA,
             libxc_flags.XC_FAMILY_HYB_MGGA,
         ):
             family_str = "Hybrid " + family_str
-            raise NotImplementedError("Exact exchange / hybrid functionals.")
+            camy_flags = getattr(libxc_flags, "XC_FLAGS_HYB_CAMY", 0) | getattr(
+                libxc_flags, "XC_FLAGS_HYB_LCY", 0
+            )
+            if func.get_flags() & camy_flags:
+                raise NotImplementedError(
+                    f"Yukawa range-separated Libxc functional {name} is not supported."
+                )
+            if func._have_cam:
+                omega, alpha, beta = func.get_cam_coef()
+                if alpha and beta:
+                    raise NotImplementedError(
+                        f"Libxc hybrid functional {name} combines both long- and "
+                        f"short-range exact exchange ({alpha=}, {beta=})."
+                    )
+                if alpha:
+                    self.exx_scale = float(alpha)
+                elif beta:
+                    self.exx_scale = float(beta)
+                    self.exx_omega = float(omega)
+            else:
+                self.exx_scale = float(func.get_hyb_exx_coef())
 
         # Check kind to determine what components are provided:
         self.has_exchange = False
@@ -183,6 +224,7 @@ class _FunctionalLibxc:
 
         # Store and report functional:
         self.functional = func
+        self.scale_factor = scale_factor
         name_str = f"{func.get_name()} {family_str} {kind_str}"
         scale_str = "" if (scale_factor == 1.0) else f" (scaled by {scale_factor})"
         log.info(f"  {name_str} functional from Libxc{scale_str}.")
@@ -210,13 +252,15 @@ class _FunctionalLibxc:
         # Accumulate results:
         for label in self.output_labels:
             if requires_grad or (label == "zk"):
-                outputs[label] += out[label]
+                outputs[label] += self.scale_factor * out[label]
 
 
 class FunctionalsLibxc(Functional):
     """Evaluate one or more functionals from Libxc together."""
 
     _functionals: list[_FunctionalLibxc]  #: Individual Libxc functionals
+    exx_scale: float  #: Combined exact-exchange weight
+    exx_omega: float  #: Range-separation screening parameter
 
     def __init__(
         self,
@@ -230,6 +274,15 @@ class FunctionalsLibxc(Functional):
             _FunctionalLibxc(spin_str, name, scale_factor)
             for name, scale_factor in libxc_names.items()
         ]
+        self.exx_scale = 0.0
+        self.exx_omega = 0.0
+        for f in self._functionals:
+            self.exx_scale, self.exx_omega = combine_exx(
+                self.exx_scale,
+                self.exx_omega,
+                f.scale_factor * f.exx_scale,
+                f.exx_omega,
+            )
         # Set combined inputs / components provided:
         super().__init__(
             needs_sigma=any(f.needs_sigma for f in self._functionals),
