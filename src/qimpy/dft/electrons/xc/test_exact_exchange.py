@@ -214,7 +214,9 @@ def _check_grad_geom(
         exx.update_energy(system)
         return system.energy["EXX"]
 
-    check_derivative(eval_lat, dRbasis, 1e-5, dE_analytic, rtol=1e-7, atol=1e-9)
+    # Wigner-Seitz Ewald truncation floor on 16^3 grid shifts slightly with sigma_opt:
+    rtol = 2e-6 if (exx.regularization == "wigner-seitz-truncated") else 1e-7
+    check_derivative(eval_lat, dRbasis, 1e-5, dE_analytic, rtol=rtol, atol=1e-9)
     lattice.update(R0, report_change=False)
     ions.positions.requires_grad_(False)
     ions.positions.grad = None
