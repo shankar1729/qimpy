@@ -5,70 +5,159 @@ import torch
 
 from qimpy import log
 from qimpy.lattice import Lattice
-from qimpy.grid import Grid, FieldH
+from qimpy.grid import Grid
+from ._cached import KernelCached, screened_periodic_kernel
 from ._periodic import ewald_real_space, get_mesh
 
 
-class KernelSlab:
+class KernelSlab(KernelCached):
     """Coulomb interactions between fields in a truncated Slab geometry."""
 
-    grid: Grid  #: Grid associated with fields for coulomb interaction
     i_dir: int  #: Truncated direction (zero-based indexing)
-    radius: float  #: Range of truncation (half the truncated direction length)
-    _kernel: torch.Tensor  # Coulomb kernel
-    G0_correction: float  #: G=0 correction to kernel for ion width
 
     def __init__(self, grid: Grid, i_dir: int) -> None:
-        """Initialize truncated coulomb calculation"""
-        self.grid = grid
+        """Initialize truncated coulomb calculation."""
         self.i_dir = i_dir
-        self.radius = grid.lattice.Rbasis[:, i_dir].norm().item() * 0.5
-        Gsq, iG_perp, iG_plane = self._get_G_components(i_dir)
-        G_plane = (iG_plane @ grid.lattice.Gbasis.T).norm(dim=-1)
-        aniso = 1 - torch.exp(-G_plane * self.radius) * torch.cos(np.pi * iG_perp)
-        self._kernel = (4 * np.pi) * aniso / Gsq
-        self._kernel[Gsq == 0.0] = -2 * np.pi * self.radius**2  # regularization
-        self.G0_correction = 0.0
+        super().__init__(grid)
+        self._sync_cache()
 
-    def __call__(self, rho: FieldH) -> FieldH:
-        """Apply coulomb operator on charge density `rho`."""
-        assert self.grid is rho.grid
-        return rho.convolve(self._kernel)
+    @property
+    def radius(self) -> float:
+        """Truncation half-thickness along the slab normal."""
+        return self.grid.lattice.Rbasis[:, self.i_dir].norm().item() * 0.5
 
-    def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
-        """Return stress due to Coulomb interaction between `rho1` and `rho2`."""
-        radius = self.radius
-        Gbasis = self.grid.lattice.Gbasis
-        Gsq, iG_perp, iG_plane = self._get_G_components(self.i_dir)
-        Gsq_inv = torch.where(Gsq == 0.0, 0.0, 1 / Gsq)
-        G_plane = (iG_plane @ Gbasis.T).norm(dim=-1)
-        G_plane_inv = torch.where(G_plane == 0.0, 0.0, 1 / G_plane)
+    def _compute(
+        self,
+        *,
+        is_complex: bool,
+        dk_tensor: torch.Tensor | None,
+        omega: float,
+        need_stress: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        lattice = self.grid.lattice
+        Gbasis = lattice.Gbasis
+        half_L = self.radius
+        z_hat = lattice.Rbasis[:, self.i_dir] / (2.0 * half_L)
 
-        # Compute planar part of stress kernel in fractional coordinates:
-        exp_cos = torch.exp(-G_plane * radius) * torch.cos(np.pi * iG_perp)
-        combo = 2 * (1 - exp_cos) * Gsq_inv
-        prefac = (4 * np.pi) * Gsq_inv * (combo - exp_cos * radius * G_plane_inv)
-        kernel = torch.einsum("..., ...a, ...b -> ab...", prefac, iG_plane, iG_plane)
+        # Prepare fractional and Cartesian q, separating in-plane / perp components:
+        iG = self.grid.get_mesh("G" if is_complex else "H").to(torch.double)
+        iG_perp = iG[..., self.i_dir]
+        q_in = (iG + dk_tensor) if (dk_tensor is not None) else iG
+        if dk_tensor is not None:
+            assert abs(float(dk_tensor[self.i_dir].item())) < 1.0e-8
+        iG_plane = q_in.clone()
+        iG_plane[..., self.i_dir] = 0.0
+        q_vec = q_in @ Gbasis.T
+        q_plane_vec = iG_plane @ Gbasis.T
+        q_plane = q_plane_vec.norm(dim=-1)
+        q_sq = q_vec.square().sum(dim=-1)
 
-        # Set normal component:
-        R_by_Gi_sq = radius / Gbasis[:, self.i_dir].square().sum().item()
-        prefac = Gsq_inv * (combo * iG_perp.square() + R_by_Gi_sq * exp_cos * G_plane)
-        prefac[Gsq == 0.0] = -(radius * R_by_Gi_sq)
-        kernel[self.i_dir, self.i_dir] = (4 * np.pi) * prefac
+        if omega and (omega * half_L > 8.0):
+            # Range-separated erfc(omega * r) negligible at slab boundary -> periodic
+            return screened_periodic_kernel(q_vec, omega, need_stress)
 
-        # Convert to Cartesian:
-        stress_kernel = torch.einsum("ab..., ca, db -> cd...", kernel, Gbasis, Gbasis)
-        return rho1 ^ rho2.convolve(stress_kernel)
+        if omega:
+            # Calculate screened kernel using Gauss-Legendre integration:
+            max_iz = int(iG_perp.abs().max().item()) if iG_perp.numel() else 0
+            n_quadrature = max(96, 2 * max_iz + 16, int(12 * omega * half_L) + 16)
+            q_plane_var = q_plane.detach().requires_grad_(need_stress)
+            half_L_var = torch.full_like(q_plane, half_L).requires_grad_(need_stress)
+            with torch.enable_grad():
+                kernel_var = _slab_screened_kernel(
+                    q_plane_var, iG_perp, half_L_var, omega, n_quadrature
+                )
+                if not need_stress:
+                    return kernel_var.detach(), None
 
-    def _get_G_components(
-        self, i_dir: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Calculate Gsq, iG_perp and iG_plane."""
-        iG = self.grid.get_mesh("H").to(torch.double)
-        Gsq = (iG @ self.grid.lattice.Gbasis.T).square().sum(dim=-1)
-        iG_perp = iG[..., i_dir].clone()  # separate out slab normal direction
-        iG[..., i_dir] = 0.0  # now project it out, so that iG = iG_plane
-        return Gsq, iG_perp, iG
+                # Corresponding stress from autograd derivative of above:
+                dK_dq_plane, dK_dhalf_L = torch.autograd.grad(
+                    kernel_var.sum(), (q_plane_var, half_L_var)
+                )
+            kernel = kernel_var.detach()
+            prefac_plane = torch.where(
+                q_plane > 1.0e-12, -dK_dq_plane / q_plane.clamp(min=1.0e-12), 0.0
+            )
+            prefac_perp = half_L * dK_dhalf_L
+            stress_kernel = torch.einsum(
+                "..., ...a, ...b -> ab...", prefac_plane, q_plane_vec, q_plane_vec
+            ) + torch.einsum("..., a, b -> ab...", prefac_perp, z_hat, z_hat)
+            return kernel, stress_kernel
+
+        # Unscreened analytic slab kernel:
+        exp_cos = torch.exp(-q_plane * half_L) * torch.cos(np.pi * iG_perp)
+        q_sq_inv = torch.where(q_sq == 0.0, 0.0, 1.0 / q_sq)
+        kernel = (4 * np.pi) * (1.0 - exp_cos) * q_sq_inv
+        kernel[q_sq == 0.0] = -2 * np.pi * (half_L**2)
+        if not need_stress:
+            return kernel, None
+
+        # Corresponding stress kernel when needed:
+        q_plane_inv = torch.where(q_plane == 0.0, 0.0, 1.0 / q_plane)
+        q_perp_sq = (q_sq - q_plane.square()).clamp(min=0.0)
+        combo = 2.0 * (1.0 - exp_cos) * q_sq_inv
+        prefac_plane = (4 * np.pi) * q_sq_inv * (combo - exp_cos * half_L * q_plane_inv)
+        prefac_perp = (
+            (4 * np.pi) * q_sq_inv * (combo * q_perp_sq + half_L * exp_cos * q_plane)
+        )
+        prefac_perp = torch.where(q_sq == 0.0, -4 * np.pi * (half_L**2), prefac_perp)
+        stress_kernel = torch.einsum(
+            "..., ...a, ...b -> ab...", prefac_plane, q_plane_vec, q_plane_vec
+        ) + torch.einsum("..., a, b -> ab...", prefac_perp, z_hat, z_hat)
+        return kernel, stress_kernel
+
+
+def _slab_screened_kernel(
+    q_plane: torch.Tensor,
+    i_perp: torch.Tensor,
+    half_L: torch.Tensor,
+    omega: float,
+    n_quadrature: int,
+) -> torch.Tensor:
+    """Evaluate erfc-screened 2D slab kernel on `q_plane >= 0` and integer `i_perp`."""
+    # Setup 1D Gauss-Legendre quadrature over z in [0, half_L]:
+    u_np, w_np = np.polynomial.legendre.leggauss(n_quadrature)
+    u = torch.from_numpy(0.5 * (u_np + 1.0)).to(
+        dtype=torch.double, device=q_plane.device
+    )
+    w = torch.from_numpy(0.5 * w_np).to(dtype=torch.double, device=q_plane.device)
+    z = half_L[..., None] * u
+    cos_kz = torch.cos(np.pi * i_perp[..., None] * u)
+
+    # Unscreened slab kernel (1/r part):
+    qz = (np.pi / half_L) * i_perp
+    q_sq = q_plane.square() + qz.square()
+    v_unscreened = torch.where(
+        q_sq > 0.0,
+        (4 * np.pi)
+        * (1.0 - torch.exp(-q_plane * half_L) * torch.cos(np.pi * i_perp))
+        / q_sq.clamp(min=1.0e-300),
+        -2 * np.pi * half_L.square(),
+    )
+
+    # Smooth screening correction (-erf(omega * r)/r part) for q_plane > 0:
+    q_plane_safe = q_plane.clamp(min=1.0e-12)[..., None]
+    u_plus = (0.5 / omega) * q_plane_safe + omega * z
+    u_minus = (0.5 / omega) * q_plane_safe - omega * z
+    gauss = torch.exp(
+        (-0.25 / (omega * omega)) * q_plane_safe.square() - (omega * omega) * z.square()
+    )
+    term_p = gauss * torch.special.erfcx(u_plus)
+    term_m = torch.where(
+        u_minus >= 0.0,
+        gauss * torch.special.erfcx(u_minus.clamp(min=0.0)),
+        2.0 * torch.exp(-q_plane_safe * z)
+        - gauss * torch.special.erfcx((-u_minus).clamp(min=0.0)),
+    )
+    delta_f_pos = (-np.pi / q_plane_safe) * (term_p + term_m)
+    v_pos = v_unscreened + (2.0 * half_L) * (delta_f_pos * cos_kz * w).sum(dim=-1)
+
+    # Direct integral for q_plane = 0:
+    f_0 = (2 * np.pi) * (
+        torch.exp(-(omega * omega) * z.square()) / (omega * np.sqrt(np.pi))
+        - z * torch.erfc(omega * z)
+    )
+    v_qp0 = (2.0 * half_L) * (f_0 * cos_kz * w).sum(dim=-1)
+    return torch.where(q_plane > 1.0e-12, v_pos, v_qp0)
 
 
 class EwaldSlab:

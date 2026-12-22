@@ -22,6 +22,11 @@ _VARIANTS = [
     "scaled",
     "wigner-seitz",
     "wigner-seitz-screened",
+    "auxiliary",
+    "auxiliary-screened",
+    "probe-charge",
+    "probe-charge-screened",
+    "unregularized",
 ]
 
 
@@ -188,7 +193,7 @@ def test_exact_exchange_h_atom(make_dft_system: Callable[..., dft.System]) -> No
 
 
 def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> None:
-    """Verify full-mesh EXX and HF energy on PBE wfn match JDFTx SphericalTruncated."""
+    """Verify full-mesh EXX on PBE wfn matches JDFTx across regularizations."""
     system = make_dft_system(
         "Fd3m_diamond",
         k_size=(2, 1, 1),
@@ -198,12 +203,31 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
         functional="gga-pbe",
         scf=dict(n_iterations=25, energy_threshold=1e-9),
     )
-    _eval_hf_on_pbe(system)
-    # One-shot EXX on PBE orbitals varies linearly (~1e-7) with SCF trajectory:
-    assert np.isclose(
-        float(system.energy["EXX"]), -2.394036666803, rtol=1e-6, atol=1e-6
+    system.run()
+    el = system.electrons
+    el.density.terms = [t for t in el.density.terms if t is not el.xc]
+    system.energy.pop("Exc", None)
+
+    jdftx_refs: tuple[tuple[Regularization, float, float], ...] = (
+        ("spherical-truncated", 0.0, -2.394036666803),
+        ("none", 0.0, -1.0973678031),
+        ("none", 0.11, -2.9693019605),
+        ("auxiliary-function", 0.0, -2.0099999108),
+        ("auxiliary-function", 0.11, -1.5662096017),
+        ("probe-charge-ewald", 0.0, -2.3210251304),
+        ("probe-charge-ewald", 0.11, -1.8252315973),
     )
-    assert np.isclose(float(system.energy), -7.328255415003, rtol=1e-6, atol=1e-6)
+    for reg, omega, ref in jdftx_refs:
+        system.energy.pop("EXX", None)
+        exx = ExactExchange(scale_factor=1.0, regularization=reg, omega=omega)
+        el.register(exx)
+        el.update(system)
+        assert np.isclose(float(system.energy["EXX"]), ref, rtol=1e-6, atol=1e-6)
+        if reg == "spherical-truncated":
+            assert np.isclose(
+                float(system.energy), -7.328255415003, rtol=1e-6, atol=1e-6
+            )
+        el.functionals = [f for f in el.functionals if f is not exx]
 
 
 @pytest.mark.parametrize(
@@ -266,6 +290,26 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
             "wigner-seitz-truncated",
             0.11,
             id="D3h-ws-spinorial",
+        ),
+        pytest.param(
+            "Fd3m_diamond",
+            "Si",
+            False,
+            (2, 2, 2),
+            5.0,
+            "auxiliary-function",
+            0.11,
+            id="Fd3m-aux",
+        ),
+        pytest.param(
+            "D3h_ring",
+            "H",
+            True,
+            (3, 3, 1),
+            5.0,
+            "probe-charge-ewald",
+            0.0,
+            id="D3h-probe-spinorial",
         ),
     ],
 )
@@ -384,6 +428,24 @@ def test_exact_exchange_symmetries(
             0.11,
             id="D3h-ws-spinorial",
         ),
+        pytest.param(
+            "Fd3m_diamond",
+            "Si",
+            False,
+            (2, 2, 2),
+            "auxiliary-function",
+            0.11,
+            id="Fd3m-aux",
+        ),
+        pytest.param(
+            "D3h_ring",
+            "H",
+            True,
+            (3, 3, 1),
+            "probe-charge-ewald",
+            0.0,
+            id="D3h-probe-spinorial",
+        ),
     ],
 )
 def test_exact_exchange_hamiltonian_symmetries(
@@ -499,9 +561,16 @@ def _make_exx_state(
     spinorial = "spinorial" in tags
     spin_polarized = "polarized" in tags
     scaled = "scaled" in tags
-    regularization: Regularization = (
-        "wigner-seitz-truncated" if "wigner" in tags else "spherical-truncated"
-    )
+    if "wigner" in tags:
+        regularization: Regularization = "wigner-seitz-truncated"
+    elif "auxiliary" in tags:
+        regularization = "auxiliary-function"
+    elif "probe" in tags:
+        regularization = "probe-charge-ewald"
+    elif "unregularized" in tags:
+        regularization = "none"
+    else:
+        regularization = "spherical-truncated"
     omega = 0.2 if "screened" in tags else 0.0
     system = make_dft_system(
         "Fd3m_diamond",

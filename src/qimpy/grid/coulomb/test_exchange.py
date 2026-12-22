@@ -9,6 +9,9 @@ from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid, FieldC, FieldG, FieldR
 from . import ExchangeKernel, Regularization
 from ._isolated import KernelIsolated, KernelSpherical
+from ._periodic import KernelPeriodic
+from ._slab import KernelSlab
+from ._wire import KernelCylindrical, KernelWire
 
 
 def _direct_spherical(
@@ -64,8 +67,21 @@ def test_exchange_kernel_spherical() -> None:
 
     with pytest.raises(ValueError):
         ExchangeKernel(grid=grid, regularization="unknown")  # type: ignore[arg-type]
-    with pytest.raises(NotImplementedError):
-        ExchangeKernel(grid=grid, regularization="auxiliary-function")
+
+    lat_iso = Lattice(
+        Rbasis=torch.diag(
+            torch.tensor([6.0, 6.0, 6.0], dtype=torch.double, device=rc.device)
+        ),
+        periodic=(False, False, False),
+    )
+    grid_iso = Grid(
+        lattice=lat_iso,
+        symmetries=Symmetries(lattice=lat_iso, override="identity"),
+        shape=(8, 8, 8),
+        group=None,
+    )
+    with pytest.raises(ValueError):
+        ExchangeKernel(grid=grid_iso, regularization="auxiliary-function")
 
     lat_slab = Lattice(
         Rbasis=torch.diag(
@@ -81,6 +97,10 @@ def test_exchange_kernel_spherical() -> None:
     )
     with pytest.raises(ValueError):
         ExchangeKernel(grid=grid_slab, k_size=(2, 2, 2), embed=True)
+    with pytest.raises(ValueError):
+        ExchangeKernel(
+            grid=grid_slab, k_size=(2, 2, 2), regularization="auxiliary-function"
+        )
 
 
 @pytest.mark.mpi_skip
@@ -369,3 +389,245 @@ def test_wigner_seitz_boundary_symmetrization() -> None:
     K1_at = K1[ix % 8, iy % 8, iz % 8]
     K2_rot = K2[(-iy) % 8, ix % 8, iz % 8]
     assert torch.allclose(K1_at, K2_rot, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize(
+    ("periodic", "k_size", "analytic", "expected_type"),
+    [
+        ((True, True, True), (2, 2, 2), False, KernelPeriodic),
+        ((True, True, False), (2, 2, 1), False, KernelSlab),
+        ((False, False, True), (1, 1, 3), False, KernelWire),
+        ((False, False, True), (1, 1, 3), True, KernelCylindrical),
+    ],
+    ids=["3D-periodic", "2D-slab", "1D-wire", "1D-cylindrical"],
+)
+def test_exchange_kernel_q0fix_geometry(
+    periodic: tuple[bool, bool, bool],
+    k_size: tuple[int, int, int],
+    analytic: bool,
+    expected_type: type,
+) -> None:
+    """Verify q0fix kernel selection, Hermiticity, and q=0 exact references."""
+    Rbasis = torch.diag(
+        torch.tensor([7.0, 7.5, 8.0], dtype=torch.double, device=rc.device)
+    )
+    lattice = Lattice(Rbasis=Rbasis, periodic=periodic)
+    grid = Grid(
+        lattice=lattice,
+        symmetries=Symmetries(lattice=lattice, override="identity"),
+        shape=(8, 8, 8),
+        group=None,
+    )
+    regs: tuple[Regularization, ...] = (
+        ("none",) if analytic else ("none", "auxiliary-function", "probe-charge-ewald")
+    )
+    for reg in regs:
+        for omega in (0.0,) if analytic else (0.0, 0.2):
+            exx_k = ExchangeKernel(
+                grid=grid,
+                k_size=k_size,
+                regularization=reg,
+                omega=omega,
+                analytic=analytic,
+                radius=2.5 if analytic else 0.0,
+            )
+            assert isinstance(exx_k.kernel, expected_type)
+
+            n1 = FieldC(grid)
+            n2 = FieldC(grid)
+            n1.randomize(seed=13)
+            n2.randomize(seed=29)
+            dk = tuple(0.25 if p else 0.0 for p in periodic)
+            for dk_val in (None, dk):
+                lhs = n1 ^ exx_k(n2, dk_val)
+                rhs = exx_k(n1, dk_val) ^ n2
+                assert torch.allclose(lhs, rhs, rtol=1e-12, atol=1e-12)
+
+            if (
+                (periodic == (True, True, True))
+                and (reg == "probe-charge-ewald")
+                and (omega == 0.0)
+            ):
+                K0 = exx_k.get_kernel(is_complex=False, delta_k=None, omega=0.0)
+                assert float(K0[0, 0, 0]) > 0.0
+
+    if periodic == (True, True, True):
+        # Exact cubic 3D Madelung check for ProbeChargeEwald and cache reset:
+        a_sc = 5.0
+        lat_sc = Lattice(
+            Rbasis=a_sc * torch.eye(3, dtype=torch.double, device=rc.device),
+            periodic=(True, True, True),
+        )
+        grid_sc = Grid(
+            lattice=lat_sc,
+            symmetries=Symmetries(lattice=lat_sc, override="identity"),
+            shape=(8, 8, 8),
+            group=None,
+        )
+        exx_sc = ExchangeKernel(
+            grid=grid_sc, k_size=(2, 2, 2), regularization="probe-charge-ewald"
+        )
+        xi_sc = 2.83729747948549
+        v0_got = float(exx_sc.get_kernel(is_complex=False, delta_k=None)[0, 0, 0])
+        v0_ref = xi_sc * ((2.0 * a_sc) ** 2)
+        assert np.isclose(v0_got, v0_ref, rtol=1e-11, atol=1e-11)
+
+        lat_sc.update(1.1 * lat_sc.Rbasis, report_change=False)
+        v0_scaled = float(exx_sc.get_kernel(is_complex=False, delta_k=None)[0, 0, 0])
+        assert np.isclose(
+            v0_scaled, xi_sc * ((2.2 * a_sc) ** 2), rtol=1e-11, atol=1e-11
+        )
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize(
+    ("periodic", "k_size", "reg", "omega", "is_complex", "dk", "analytic"),
+    [
+        ((True, True, True), (2, 3, 2), "none", 0.2, False, None, False),
+        ((True, True, True), (2, 3, 2), "auxiliary-function", 0.2, False, None, False),
+        ((True, True, True), (2, 3, 2), "probe-charge-ewald", 0.0, False, None, False),
+        ((True, True, False), (2, 2, 1), "auxiliary-function", 0.2, False, None, False),
+        (
+            (True, True, False),
+            (2, 2, 1),
+            "probe-charge-ewald",
+            0.2,
+            True,
+            (0.25, 0.5, 0.0),
+            False,
+        ),
+        (
+            (False, False, True),
+            (1, 1, 3),
+            "auxiliary-function",
+            0.2,
+            False,
+            None,
+            False,
+        ),
+        (
+            (False, False, True),
+            (1, 1, 3),
+            "probe-charge-ewald",
+            0.0,
+            False,
+            None,
+            False,
+        ),
+        ((False, False, True), (1, 1, 3), "none", 0.0, True, (0.0, 0.0, 1.0 / 3), True),
+    ],
+    ids=[
+        "3D-none-w0.2",
+        "3D-aux-w0.2",
+        "3D-probe-w0",
+        "2D-aux-w0.2",
+        "2D-probe-w0.2-dk",
+        "1D-aux-w0.2",
+        "1D-probe-w0",
+        "1D-cyl-dk",
+    ],
+)
+def test_exchange_kernel_q0fix_stress(
+    periodic: tuple[bool, bool, bool],
+    k_size: tuple[int, int, int],
+    reg: Regularization,
+    omega: float,
+    is_complex: bool,
+    dk: tuple[float, float, float] | None,
+    analytic: bool,
+) -> None:
+    """Verify q0fix ExchangeKernel stress (including V0 derivatives) against FD."""
+    n_p = sum(periodic)
+    if n_p == 3:
+        Rbasis = torch.tensor(
+            [[6.5, 1.2, 0.3], [0.0, 7.0, -0.8], [0.0, 0.5, 8.0]],
+            dtype=torch.double,
+            device=rc.device,
+        )
+        shape = (12, 12, 12)
+    elif n_p == 2:
+        Rbasis = torch.tensor(
+            [[5.5, -1.2, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 14.0]],
+            dtype=torch.double,
+            device=rc.device,
+        )
+        shape = (12, 12, 24)
+    else:
+        Rbasis = torch.tensor(
+            [[10.0, -2.0, 0.0], [0.0, 11.0, 0.0], [0.0, 0.0, 4.5]],
+            dtype=torch.double,
+            device=rc.device,
+        )
+        shape = (35, 35, 16)
+
+    lattice = Lattice(Rbasis=Rbasis, periodic=periodic, compute_stress=True)
+    grid = Grid(
+        lattice=lattice,
+        symmetries=Symmetries(lattice=lattice, override="identity"),
+        shape=shape,
+        group=None,
+    )
+    FieldSpace = FieldC if is_complex else FieldR
+    n1 = FieldSpace(grid)
+    n2 = FieldSpace(grid)
+    n1.randomize(seed=3)
+    n2.randomize(seed=5)
+
+    radius = 4.0 if analytic else 0.0
+    exx_k = ExchangeKernel(
+        grid=grid,
+        k_size=k_size,
+        regularization=reg,
+        omega=omega,
+        analytic=analytic,
+        radius=radius,
+    )
+    dk_t = (
+        None if dk is None else torch.tensor(dk, dtype=torch.double, device=rc.device)
+    )
+    stress_k = exx_k.get_stress_kernel(is_complex=is_complex, delta_k=dk_t, omega=omega)
+    stress = (n1 ^ n2.convolve(stress_k)).real
+
+    rng = torch.Generator(device=rc.device).manual_seed(123)
+    strain = torch.randn((3, 3), generator=rng, dtype=torch.double, device=rc.device)
+    strain = 0.5 * (strain + strain.T)
+    if n_p == 2:
+        i_dir = 2
+        z_hat = Rbasis[:, i_dir] / Rbasis[:, i_dir].norm()
+        z_proj = torch.outer(z_hat, z_hat)
+        plane_proj = torch.eye(3, dtype=torch.double, device=rc.device) - z_proj
+        strain = plane_proj @ strain @ plane_proj + z_proj @ strain @ z_proj
+    elif n_p == 1:
+        i_dir = 2
+        for d in range(3):
+            if d != i_dir:
+                strain[i_dir, d] = strain[d, i_dir] = 0.0
+
+    dE_a = float((stress * strain).sum())
+    dR = strain @ Rbasis
+
+    def eval_stress(delta: torch.Tensor) -> float:
+        lat_s = Lattice(Rbasis=Rbasis + delta, periodic=periodic)
+        g_s = Grid(
+            lattice=lat_s,
+            symmetries=Symmetries(lattice=lat_s, override="identity"),
+            shape=shape,
+            group=None,
+        )
+        exx_s = ExchangeKernel(
+            grid=g_s,
+            k_size=k_size,
+            regularization=reg,
+            omega=omega,
+            analytic=analytic,
+            radius=radius,
+        )
+        val = float(
+            (
+                FieldSpace(g_s, data=n1.data) ^ exx_s(FieldSpace(g_s, data=n2.data), dk)
+            ).real
+        )
+        return val / lat_s.volume * lattice.volume
+
+    check_derivative(eval_stress, dR, 1e-5, dE_a, rtol=1e-7, atol=0.0)

@@ -9,39 +9,65 @@ from qimpy import log, rc
 from qimpy.lattice import Lattice
 from qimpy.math import quintic_spline, special
 from qimpy.mpi import TaskDivision, all_gather_padded
-from qimpy.grid import Grid, FieldH, coulomb
+from qimpy.grid import Grid, coulomb
+from ._cached import KernelCached, screened_periodic_kernel
 from ._periodic import ewald_real_space, get_mesh
 
 
-class KernelWire:
+class KernelWire(KernelCached):
     """Coulomb interactions between fields with 1D periodicity: Wigner-Seitz version."""
 
-    grid: Grid  #: Grid associated with fields for coulomb interaction
     i_dir: int  #: Periodic direction (wire axis)
     rho0: float  #: Reference radius used in the log-divergent part of the kernel
-    _kernel: torch.Tensor  # Coulomb kernel
-    _stress_kernel: torch.Tensor  # Lattice derivative kernel (only if compute_stress)
-    G0_correction: float  #: G=0 correction to kernel for ion width
+    _sigma: float  #: Range-separation width for numerical long-range table
 
     def __init__(self, grid: Grid, i_dir: int) -> None:
-        self.grid = grid
         self.i_dir = i_dir
         self.rho0 = 1.0
-        self.G0_correction = 0.0
+        super().__init__(grid)
+        self._sync_cache()
 
-        # Determine optimal range separation for kernel calculation:
-        lattice = grid.lattice
+    def _on_lattice_update(self) -> None:
+        lattice = self.grid.lattice
         ws = lattice.wigner_seitz_cell
-        j_dir = (i_dir + 1) % 3
-        k_dir = (i_dir + 2) % 3
-        perp_dirs = (j_dir, k_dir)
-        S = grid.shape
+        i_dir = self.i_dir
+        perp_dirs = ((i_dir + 1) % 3, (i_dir + 2) % 3)
+        S = self.grid.shape
         grid_shape_perp = torch.tensor([S[d] for d in perp_dirs], device=rc.device)
         R_norm_perp = lattice.Rbasis[:, perp_dirs].norm(dim=0)
         Gnyq = np.pi * (grid_shape_perp / R_norm_perp).min().item()
-        sigma = np.sqrt(ws.in_radius(i_dir) / Gnyq)
-        log.info(f"Constructing wire kernel with range separation width {sigma:.6}")
+        self._sigma = float(np.sqrt(ws.in_radius(i_dir) / Gnyq))
+        log.info(
+            f"Constructing wire kernel with range separation width {self._sigma:.6}"
+        )
 
+    def _compute(
+        self,
+        *,
+        is_complex: bool,
+        dk_tensor: torch.Tensor | None,
+        omega: float,
+        need_stress: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        grid = self.grid
+        lattice = grid.lattice
+        ws = lattice.wigner_seitz_cell
+        i_dir = self.i_dir
+        j_dir = (i_dir + 1) % 3
+        k_dir = (i_dir + 2) % 3
+        S = grid.shape
+
+        if dk_tensor is not None:
+            assert (
+                max(abs(float(dk_tensor[j_dir])), abs(float(dk_tensor[k_dir]))) < 1.0e-8
+            )
+
+        # Skip truncation if screening range is negligible at transverse boundary:
+        q_vec = self._get_q_vectors(dk_tensor, is_complex)
+        if omega and (omega * ws.in_radius(i_dir) > 6.5):
+            return screened_periodic_kernel(q_vec, omega, need_stress)
+
+        sigma = self._sigma
         # 2D real-space coordinates on plane perpendicular to i_dir:
         x_j = torch.arange(S[j_dir], device=rc.device, dtype=torch.double) / S[j_dir]
         x_k = torch.arange(S[k_dir], device=rc.device, dtype=torch.double) / S[k_dir]
@@ -51,43 +77,77 @@ class KernelWire:
         r_vec = ws.wrap(x @ lattice.Rbasis.T)
         rho = r_vec.norm(dim=-1)
 
-        # Determine planes along i_dir handled by this MPI process:
-        n_planes = 1 + S[i_dir] // 2
-        if grid.is_split and i_dir == 2:
-            i_start, i_stop = grid.split2H.i_start, grid.split2H.i_stop
+        # Collect distinct |k_axis| planes across shifted reciprocal mesh:
+        L = lattice.Rbasis[:, i_dir].norm().item()
+        area = lattice.volume / L
+        dk_axis = 0.0 if (dk_tensor is None) else float(dk_tensor[i_dir].item())
+        i_axis_all = torch.arange(
+            -(S[i_dir] // 2), S[i_dir] // 2 + 1, dtype=torch.double, device=rc.device
+        )
+        k_all = ((i_axis_all + dk_axis) * (2.0 * np.pi / L)).abs()
+        k_sorted = k_all.sort()[0]
+        keep = torch.ones_like(k_sorted, dtype=torch.bool)
+        keep[1:] = (k_sorted[1:] - k_sorted[:-1]) > 1.0e-12
+        k_planes_all_t = k_sorted[keep]
+        k_planes_all = rc.to_np(k_planes_all_t)
+        n_planes = len(k_planes_all)
+
+        # Split planes across MPI if needed:
+        if grid.is_split and i_dir == 2 and (dk_tensor is None) and (not is_complex):
+            iG_z_mine = grid.get_mesh("H")[..., 2].unique()
+            k_mine = (iG_z_mine.to(torch.double).abs() * (2.0 * np.pi / L)).sort()[0]
+            k_keep = torch.ones_like(k_mine, dtype=torch.bool)
+            k_keep[1:] = (k_mine[1:] - k_mine[:-1]) > 1.0e-12
+            k_planes_mine_t = k_mine[k_keep]
+            k_planes = rc.to_np(k_planes_mine_t)
             split_planes = None
         else:
             split_planes = TaskDivision(
                 n_tot=n_planes, n_procs=grid.n_procs, i_proc=grid.i_proc
             )
-            i_start, i_stop = split_planes.i_start, split_planes.i_stop
-        i_planes = np.arange(i_start, i_stop)
-        n_planes_mine = len(i_planes)
+            k_planes_mine_t = k_planes_all_t[split_planes.i_start : split_planes.i_stop]
+            k_planes = k_planes_all[split_planes.i_start : split_planes.i_stop]
 
-        L = lattice.Rbasis[:, i_dir].norm().item()
-        area = lattice.volume / L
-        k_planes = i_planes * (2.0 * np.pi / L)
+        # Evaluate long-range real-space kernel and transform each plane:
+        n_planes_mine = len(k_planes)
         rho_max = ws.circum_radius(i_dir)
         n_k_keep = 1 + S[k_dir] // 2
 
-        # Evaluate long-range real-space kernel (and stress components if needed):
         if n_planes_mine > 0:
             cbar = _Cbar(
                 k_planes,
                 sigma,
                 rho_max,
                 rho0=self.rho0,
-                compute_deriv_k=lattice.compute_stress,
+                compute_deriv_k=need_stress,
             )
-            if lattice.compute_stress:
+            cbar_scr = (
+                _Cbar(
+                    k_planes,
+                    float(np.sqrt(0.5) / omega),
+                    rho_max,
+                    rho0=self.rho0,
+                    compute_deriv_k=need_stress,
+                )
+                if omega
+                else None
+            )
+            if need_stress:
                 val, val_rho_by_rho = cbar.value_and_deriv_by_rho(rho)
                 minus_val_k = cbar.minus_deriv_k(rho)
+                if cbar_scr is not None:
+                    v_s, dv_s = cbar_scr.value_and_deriv_by_rho(rho)
+                    val = val - v_s
+                    val_rho_by_rho = val_rho_by_rho - dv_s
+                    minus_val_k = minus_val_k - cbar_scr.minus_deriv_k(rho)
             else:
                 val = cbar.value(rho)
-            term = area * val  # shape (n_planes_mine, S[j_dir], S[k_dir])
+                if cbar_scr is not None:
+                    val = val - cbar_scr.value(rho)
+            term = area * val
 
-            if lattice.compute_stress:
-                k_planes_t = torch.from_numpy(k_planes).to(rc.device)[:, None, None]
+            if need_stress:
+                k_planes_t = k_planes_mine_t[:, None, None]
                 axis_hat = lattice.Rbasis[:, i_dir] / L
                 axis_hat_outer = torch.outer(axis_hat, axis_hat)
                 zz_coeff = area * (minus_val_k * k_planes_t - val)
@@ -98,18 +158,18 @@ class KernelWire:
                 stress_real.diagonal(dim1=0, dim2=1).add_(term[..., None])
                 planes_real = torch.cat((term[None], stress_real.flatten(0, 1)), dim=0)
             else:
-                planes_real = term[None]  # (1, n_planes_mine, S[j_dir], S[k_dir])
+                planes_real = term[None]
 
             planes_tilde = torch.fft.rfft2(planes_real, norm="forward").real
         else:
-            n_arr = 10 if lattice.compute_stress else 1
+            n_arr = 10 if need_stress else 1
             planes_tilde = torch.empty(
                 (n_arr, 0, S[j_dir], n_k_keep),
                 device=rc.device,
                 dtype=torch.double,
             )
 
-        # Gather planes across MPI if i_dir != 2:
+        # Gather planes across MPI if not split natively along axis 2:
         if (split_planes is not None) and grid.is_split:
             planes_tilde = all_gather_padded(
                 planes_tilde.swapaxes(0, 1),
@@ -117,11 +177,22 @@ class KernelWire:
                 group=grid.group,
             ).swapaxes(0, 1)
 
-        # Map 2D planes onto grid's local half-reciprocal mesh:
-        iG = grid.get_mesh("H")
-        i_plane_idx = iG[..., i_dir].abs()
-        if grid.is_split and i_dir == 2:
-            i_plane_idx = i_plane_idx - i_start
+        # Map 2D planes onto grid's local reciprocal mesh:
+        iG = grid.get_mesh("G" if is_complex else "H")
+        k_ref_t = (
+            k_planes_mine_t
+            if ((split_planes is None) and grid.is_split and i_dir == 2)
+            else k_planes_all_t
+        )
+        k_local = (
+            (iG[..., i_dir].to(torch.double) + dk_axis) * (2.0 * np.pi / L)
+        ).abs()
+        i_plane_idx = (
+            torch.zeros(iG.shape[:-1], dtype=torch.int64, device=rc.device)
+            if (k_ref_t.numel() == 0)
+            else torch.argmin((k_local[..., None] - k_ref_t).abs(), dim=-1)
+        )
+
         ik = iG[..., k_dir]
         ij = iG[..., j_dir]
         flip = ik < 0
@@ -130,60 +201,75 @@ class KernelWire:
         ij = torch.where(ij < 0, ij + S[j_dir], ij)
 
         mapped = planes_tilde[:, i_plane_idx, ij, ik]
-        self._kernel = mapped[0]
-        if lattice.compute_stress:
-            self._stress_kernel = mapped[1:].unflatten(0, (3, 3))
+        kernel = mapped[0]
+        stress_kernel = mapped[1:].unflatten(0, (3, 3)) if need_stress else None
 
         # Add analytical short-range part in reciprocal space:
-        G = iG.to(torch.double) @ lattice.Gbasis.T
-        minus_sigmaG_sq = (-0.5 * sigma**2) * G.square().sum(dim=-1)
-        self._kernel += (2 * np.pi * sigma**2) * special.expm1_by_x(minus_sigmaG_sq)
-        if lattice.compute_stress:
+        minus_sigmaG_sq = (-0.5 * sigma**2) * q_vec.square().sum(dim=-1)
+        kernel = kernel + (2 * np.pi * sigma**2) * special.expm1_by_x(minus_sigmaG_sq)
+        if stress_kernel is not None:
             prime = (2 * np.pi * sigma**4) * special.expm1_by_x_prime(minus_sigmaG_sq)
-            self._stress_kernel += torch.einsum("..., ...a, ...b -> ab...", prime, G, G)
-
-    def __call__(self, rho: FieldH) -> FieldH:
-        assert self.grid is rho.grid
-        return rho.convolve(self._kernel)
-
-    def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
-        return rho1 ^ rho2.convolve(self._stress_kernel)
+            stress_kernel = stress_kernel + torch.einsum(
+                "..., ...a, ...b -> ab...", prime, q_vec, q_vec
+            )
+        return kernel, stress_kernel
 
 
-class KernelCylindrical:
+class KernelCylindrical(KernelCached):
     """Coulomb interactions between fields with 1D periodicity: analytic version."""
 
-    grid: Grid  #: Grid associated with fields for coulomb interaction
     i_dir: int  #: Periodic direction (cylinder axis)
-    radius: float  #: Cylinder radius
-    rho0: float  #: Reference radius used in the log-divergent part of the kernel
-    _kernel: torch.Tensor  #: Coulomb kernel
-    G0_correction: float  #: G=0 correction to kernel for ion width
+    _radius_override: float  #: Explicit radius if non-zero
 
     def __init__(self, grid: Grid, i_dir: int, radius: float = 0.0) -> None:
-        self.grid = grid
         self.i_dir = i_dir
-        self.G0_correction = 0.0
-
+        self._radius_override = float(radius)
+        super().__init__(grid)
         Rc_max = grid.lattice.wigner_seitz_cell.in_radius(i_dir)
-        if radius:
-            if not (0.0 < radius <= Rc_max):
+        if self._radius_override:
+            if not (0.0 < self._radius_override <= Rc_max):
                 raise ValueError(
-                    f"Cylindrical truncation radius {radius:g} must be in "
+                    f"Cylindrical truncation radius {self._radius_override:g} must be in "
                     f"(0, {Rc_max:g}] bohrs (2D Wigner-Seitz cell in-radius)."
                 )
-            self.radius = radius
             method = "specified"
         else:
-            self.radius = Rc_max
             method = "from Wigner-Seitz cell"
+        self._sync_cache()
         log.info(
             f"Cylindrical truncated kernel with radius {self.radius:.5} ({method})"
         )
-        self.rho0 = self.radius
 
+    @property
+    def radius(self) -> float:
+        """Effective cylindrical truncation radius for current lattice."""
+        if self._radius_override:
+            return self._radius_override
+        return self.grid.lattice.wigner_seitz_cell.in_radius(self.i_dir)
+
+    @property
+    def rho0(self) -> float:
+        """Reference radius used in log-divergent part of Ewald match."""
+        return self.radius
+
+    def _compute(
+        self,
+        *,
+        is_complex: bool,
+        dk_tensor: torch.Tensor | None,
+        omega: float,
+        need_stress: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if omega:
+            raise NotImplementedError(
+                "Screened cylindrical kernel; use KernelWire (analytic=False)"
+            )
+        # Compute cylindrical truncated kernel from Bessel functions:
         Rc = self.radius
-        Gsq, G_axis, G_plane, _, _ = self._get_G_components()
+        Gbasis = self.grid.lattice.Gbasis
+        Gsq, G_axis, G_plane, q_axis, q_plane = self._get_G_components(
+            dk_tensor, is_complex
+        )
         Gsq_inv = torch.where(Gsq == 0.0, 0.0, 1.0 / Gsq)
         Vc0 = (4 * np.pi) * Gsq_inv
         RG_plane = Rc * G_plane
@@ -196,39 +282,22 @@ class KernelCylindrical:
 
         Vc_nz_axis = Vc0 * (1.0 + (RG_plane * J1) * K0 - J0 * (K1 * RG_axis))
         Vc_zero_axis = Vc0 * (1.0 - J0)
-        self._kernel = torch.where(
+        Vc = torch.where(
             G_axis > 0.0,
             Vc_nz_axis,
             torch.where(G_plane > 0.0, Vc_zero_axis, np.pi * (Rc**2)),
         )
+        if not need_stress:
+            return Vc, None
 
-    def __call__(self, rho: FieldH) -> FieldH:
-        assert self.grid is rho.grid
-        return rho.convolve(self._kernel)
-
-    def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
-        Rc = self.radius
-        Gbasis = self.grid.lattice.Gbasis
-        Gsq, G_axis, G_plane, iG_axis, iG_plane = self._get_G_components()
-        Gsq_inv = torch.where(Gsq == 0.0, 0.0, 1.0 / Gsq)
+        # Compute cylindrical kernel stress derivatives in plane and axis components:
         G_axis_sq_inv = torch.where(G_axis > 0.0, 1.0 / G_axis.square(), 0.0)
         G_plane_sq_inv = torch.where(G_plane > 0.0, 1.0 / G_plane.square(), 0.0)
-        Vc0 = (4 * np.pi) * Gsq_inv
-
-        RG_plane = Rc * G_plane
-        RG_axis = Rc * G_axis
-        RG_axis_safe = torch.where(G_axis > 0.0, RG_axis, 1.0)
-        J0 = rc.from_np(j0(rc.to_np(RG_plane)))
-        J1 = rc.from_np(j1(rc.to_np(RG_plane)))
-        K0 = rc.from_np(k0(rc.to_np(RG_axis_safe)))
-        K1 = rc.from_np(k1(rc.to_np(RG_axis_safe)))
-
         J0_prime = -J1
         xJ1_prime = J0 * RG_plane
         K0_prime = -K1
         xK1_prime = -K0 * RG_axis
 
-        Vc = self._kernel
         minus_Vc_Gplane_by_Gplane_nz = 2.0 * Vc * Gsq_inv - (
             RG_plane * G_plane_sq_inv
         ) * Vc0 * (xJ1_prime * K0 - J0_prime * (K1 * RG_axis))
@@ -252,24 +321,30 @@ class KernelCylindrical:
         )
 
         kernel = torch.einsum(
-            "..., ...a, ...b -> ab...", minus_Vc_Gplane_by_Gplane, iG_plane, iG_plane
+            "..., ...a, ...b -> ab...", minus_Vc_Gplane_by_Gplane, q_plane, q_plane
         )
-        kernel[self.i_dir, self.i_dir] = minus_Vc_Gaxis_by_Gaxis * iG_axis.square()
+        kernel[self.i_dir, self.i_dir] = minus_Vc_Gaxis_by_Gaxis * q_axis.square()
         stress_kernel = torch.einsum("ab..., ca, db -> cd...", kernel, Gbasis, Gbasis)
-        return rho1 ^ rho2.convolve(stress_kernel)
+        return Vc, stress_kernel
 
     def _get_G_components(
-        self,
+        self, dk_tensor: torch.Tensor | None, is_complex: bool
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Calculate Gsq, G_axis, G_plane, iG_axis, and iG_plane."""
+        """Calculate Gsq, G_axis, G_plane, q_axis, and q_plane."""
         Gbasis = self.grid.lattice.Gbasis
-        iG = self.grid.get_mesh("H").to(torch.double)
-        iG_axis = iG[..., self.i_dir].clone()
-        iG[..., self.i_dir] = 0.0  # iG is now iG_plane
-        G_axis = iG_axis.abs() * Gbasis[:, self.i_dir].norm()
-        G_plane = (iG @ Gbasis.T).norm(dim=-1)
+        iG = self.grid.get_mesh("G" if is_complex else "H").to(torch.double)
+        q_in = (iG + dk_tensor) if (dk_tensor is not None) else iG
+        if dk_tensor is not None:
+            for d in range(3):
+                if d != self.i_dir:
+                    assert abs(float(dk_tensor[d].item())) < 1.0e-8
+        q_axis = q_in[..., self.i_dir].clone()
+        q_plane = q_in.clone()
+        q_plane[..., self.i_dir] = 0.0
+        G_axis = q_axis.abs() * Gbasis[:, self.i_dir].norm()
+        G_plane = (q_plane @ Gbasis.T).norm(dim=-1)
         Gsq = G_axis.square() + G_plane.square()
-        return Gsq, G_axis, G_plane, iG_axis, iG
+        return Gsq, G_axis, G_plane, q_axis, q_plane
 
 
 class EwaldWire:

@@ -7,37 +7,38 @@ from qimpy import log, rc
 from qimpy.math import abs_squared
 from qimpy.math.special import TWO_BY_SQRT_PI
 from qimpy.lattice import Lattice
-from qimpy.grid import Grid, FieldH, coulomb
+from qimpy.grid import Grid, coulomb
+from ._cached import KernelCached, screened_periodic_kernel
 
 
-class KernelPeriodic:
+class KernelPeriodic(KernelCached):
     """Coulomb interactions between fields in a periodic geometry."""
 
-    grid: Grid  #: Grid associated with fields for coulomb interaction
-    _kernel: torch.Tensor  #: Cached coulomb kernel
-    G0_correction: float  #: G=0 correction to kernel for ion width
+    def __init__(self, grid: Grid, ion_width: float = 0.0) -> None:
+        super().__init__(grid, G0_correction=4 * np.pi * (-0.5 * (ion_width**2)))
 
-    def __init__(self, grid: Grid, ion_width: float) -> None:
-        self.grid = grid
-        G = self.grid.get_mesh("H").to(torch.double) @ self.grid.lattice.Gbasis.T
-        Gsq = G.square().sum(dim=-1)
-        self._kernel = torch.where(Gsq == 0.0, 0.0, (4 * np.pi) / Gsq)
-        self.G0_correction = 4 * np.pi * (-0.5 * (ion_width**2))
+    def _compute(
+        self,
+        *,
+        is_complex: bool,
+        dk_tensor: torch.Tensor | None,
+        omega: float,
+        need_stress: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        q_vec = self._get_q_vectors(dk_tensor, is_complex)
+        if omega:
+            return screened_periodic_kernel(q_vec, omega, need_stress)
 
-    def __call__(self, rho: FieldH) -> FieldH:
-        """Apply coulomb operator on charge density `rho`."""
-        assert self.grid is rho.grid
-        return rho.convolve(self._kernel)
-
-    def stress(self, rho1: FieldH, rho2: FieldH) -> torch.Tensor:
-        """Return stress due to Coulomb interaction between `rho1` and `rho2`.
-        The result has dimensions of energy, appropriate for adding to `lattice.grad`.
-        """
-        G = self.grid.get_mesh("H").to(torch.double) @ self.grid.lattice.Gbasis.T
-        Gsq = G.square().sum(dim=-1)
-        stress_prefac = torch.where(Gsq == 0.0, 0.0, (8 * np.pi) / Gsq.square())
-        stress_kernel = torch.einsum("..., ...a, ...b -> ab...", stress_prefac, G, G)
-        return rho1 ^ rho2.convolve(stress_kernel)
+        q_sq = q_vec.square().sum(dim=-1)
+        q_sq_inv = torch.where(q_sq == 0.0, 0.0, 1.0 / q_sq)
+        kernel = (4 * np.pi) * q_sq_inv
+        if not need_stress:
+            return kernel, None
+        stress_prefac = (8 * np.pi) * q_sq_inv.square()
+        stress_kernel = torch.einsum(
+            "..., ...a, ...b -> ab...", stress_prefac, q_vec, q_vec
+        )
+        return kernel, stress_kernel
 
 
 class EwaldPeriodic:

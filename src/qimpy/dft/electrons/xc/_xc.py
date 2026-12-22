@@ -69,6 +69,8 @@ class XC(TreeNode):
 
         plus_U
             :yaml:`Optional DFT+U correction.`
+        exact_exchange
+            :yaml:`Optional exact exchange contribution.`
         """
         super().__init__()
         log.info("\nInitializing XC:")

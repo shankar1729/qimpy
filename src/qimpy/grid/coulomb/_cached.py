@@ -2,10 +2,29 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import NamedTuple
 
+import numpy as np
 import torch
 
 from qimpy import rc
 from qimpy.grid import FieldH, Grid
+from qimpy.math import special
+
+
+def screened_periodic_kernel(
+    q_vec: torch.Tensor, omega: float, need_stress: bool
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Evaluate closed-form erfc-screened Coulomb kernel `4*pi*(1 - exp(-q^2/(4*omega^2)))/q^2`."""
+    q_sq = q_vec.square().sum(dim=-1)
+    a = 0.25 / (omega * omega)
+    minus_a_qsq = (-a) * q_sq
+    kernel = (4.0 * np.pi * a) * special.expm1_by_x(minus_a_qsq)
+    if not need_stress:
+        return kernel, None
+    stress_prefac = (8.0 * np.pi * (a * a)) * special.expm1_by_x_prime(minus_a_qsq)
+    stress_kernel = torch.einsum(
+        "..., ...a, ...b -> ab...", stress_prefac, q_vec, q_vec
+    )
+    return kernel, stress_kernel
 
 
 class KernelCacheKey(NamedTuple):
@@ -65,6 +84,21 @@ class KernelCached:
         if dk_tensor is not None:
             iG = iG + dk_tensor
         return iG @ self.grid.lattice.Gbasis.T
+
+    def _get_q0_mask(
+        self, dk_tensor: torch.Tensor | None, is_complex: bool
+    ) -> torch.Tensor | None:
+        """Return local mask locating `iG + delta_k == 0`, or `None` if absent."""
+        if dk_tensor is None:
+            iG_target = torch.zeros(3, dtype=torch.int64, device=rc.device)
+        else:
+            iG_target_f = -dk_tensor.round()
+            if (dk_tensor + iG_target_f).abs().max().item() >= 1.0e-8:
+                return None
+            iG_target = iG_target_f.to(torch.int64)
+        iG = self.grid.get_mesh("G" if is_complex else "H")
+        mask = (iG == iG_target).all(dim=-1)
+        return mask if bool(mask.any()) else None
 
     def get_kernel(
         self,
