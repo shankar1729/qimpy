@@ -38,7 +38,7 @@ class EMField(TreeNode):
         self.constant_params = dict(grad_phi=cast_tensor(grad_phi))
 
         # Initialize v*drho/dx calculator:
-        self.advect = torch.jit.script(Advect(cent_diff_deriv=False))
+        self.advect = rc.compile(Advect(cent_diff_deriv=False))
         assert self.ab_initio.k_adj is not None
 
     def _save_checkpoint(

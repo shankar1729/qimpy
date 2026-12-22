@@ -1,5 +1,4 @@
 from __future__ import annotations
-import os
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -71,14 +70,7 @@ class Geometry(TreeNode):
         self.is_spatial = neighbors.shape[1] > 0  # else, pure dynamics
         self.neighbors = rc.from_np(neighbors)
         self.reconstruct = rc.from_np(reconstruct)
-        if compile:
-            mode = os.environ.get("QIMPY_COMPILE_MODE", "max-autotune")
-            if mode == "jit-script":
-                self._face_limiter = torch.jit.script(_face_limiter)
-            else:
-                self._face_limiter = torch.compile(_face_limiter, mode=mode)
-        else:
-            self._face_limiter = _face_limiter  # eager mode
+        self._face_limiter = rc.compile(_face_limiter) if compile else _face_limiter
 
         # Get properties of local faces and their mapping to cells:
         face_weights, face_map = self.mesh.get_face_weights()

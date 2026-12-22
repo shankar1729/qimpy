@@ -6,6 +6,7 @@ __all__ = ["x_pbe", "c_pbe"]
 import numpy as np
 import torch
 
+from qimpy import rc
 from .functional import Functional
 from .lda import get_rs, _C_PW, SpinInterpolate1, SpinInterpolate3
 
@@ -17,7 +18,7 @@ def x_pbe(sol: bool, scale_factor: float = 1.0) -> Functional:
         has_exchange=True,
         needs_sigma=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(SpinScaled(_X_PBE, sol)),
+        _apply=rc.compile(SpinScaled(_X_PBE, sol)),
     )
 
 
@@ -28,8 +29,8 @@ def c_pbe(sol: bool, scale_factor: float = 1.0) -> Functional:
         has_correlation=True,
         needs_sigma=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(SpinUnpolarized(_C_PBE, SpinInterpolate1, sol)),
-        _apply_spin=torch.jit.script(SpinPolarized(_C_PBE, SpinInterpolate3, sol)),
+        _apply=rc.compile(SpinUnpolarized(_C_PBE, SpinInterpolate1, sol)),
+        _apply_spin=rc.compile(SpinPolarized(_C_PBE, SpinInterpolate3, sol)),
     )
 
 

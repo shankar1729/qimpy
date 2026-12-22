@@ -6,6 +6,7 @@ __all__ = ["ke_tf", "x_slater", "c_pz", "c_pw", "c_vwn", "xc_teter"]
 import numpy as np
 import torch
 
+from qimpy import rc
 from .functional import Functional
 
 
@@ -15,7 +16,7 @@ def ke_tf(scale_factor: float = 1.0) -> Functional:
         name="Thomas-Fermi LDA KE",
         has_kinetic=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(_ke_tf),
+        _apply=rc.compile(_ke_tf),
     )
 
 
@@ -25,7 +26,7 @@ def x_slater(scale_factor: float = 1.0) -> Functional:
         name="Slater LDA exchange",
         has_exchange=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(_x_slater),
+        _apply=rc.compile(_x_slater),
     )
 
 
@@ -35,8 +36,8 @@ def c_pz(scale_factor: float = 1.0) -> Functional:
         name="Perdew-Zunger LDA correlation",
         has_correlation=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(SpinUnpolarized(SpinInterpolate1, _C_PZ)),
-        _apply_spin=torch.jit.script(SpinPolarized(SpinInterpolate2, _C_PZ)),
+        _apply=rc.compile(SpinUnpolarized(SpinInterpolate1, _C_PZ)),
+        _apply_spin=rc.compile(SpinPolarized(SpinInterpolate2, _C_PZ)),
     )
 
 
@@ -54,10 +55,8 @@ def c_pw(high_precision: bool, scale_factor: float = 1.0) -> Functional:
         name="Perdew-Zunger LDA correlation",
         has_correlation=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(
-            SpinUnpolarized(SpinInterpolate1, _C_PW, high_precision)
-        ),
-        _apply_spin=torch.jit.script(
+        _apply=rc.compile(SpinUnpolarized(SpinInterpolate1, _C_PW, high_precision)),
+        _apply_spin=rc.compile(
             SpinPolarized(SpinInterpolate3, _C_PW, stiffness_scale, high_precision)
         ),
     )
@@ -69,8 +68,8 @@ def c_vwn(scale_factor: float = 1.0) -> Functional:
         name="Vosko-Wilk-Nusair LDA correlation",
         has_correlation=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(SpinUnpolarized(SpinInterpolate1, _C_VWN)),
-        _apply_spin=torch.jit.script(SpinPolarized(SpinInterpolate3, _C_VWN)),
+        _apply=rc.compile(SpinUnpolarized(SpinInterpolate1, _C_VWN)),
+        _apply_spin=rc.compile(SpinPolarized(SpinInterpolate3, _C_VWN)),
     )
 
 
@@ -81,8 +80,8 @@ def xc_teter(scale_factor: float = 1.0) -> Functional:
         has_exchange=True,
         has_correlation=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(SpinUnpolarized(_XC_TeterUnpolarized)),
-        _apply_spin=torch.jit.script(SpinPolarized(_XC_TeterPolarized)),
+        _apply=rc.compile(SpinUnpolarized(_XC_TeterUnpolarized)),
+        _apply_spin=rc.compile(SpinPolarized(_XC_TeterPolarized)),
     )
 
 

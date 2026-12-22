@@ -9,7 +9,8 @@ variables MASTER_ADDR and MASTER_PORT. None of these environment variables are r
 `init` uses MPI to determine a consistent address/port for the backend set-up.
 """
 
-from typing import NamedTuple
+from typing import Any, Callable, NamedTuple, TypeVar
+from functools import partial
 from itertools import groupby
 from operator import itemgetter
 import warnings
@@ -39,6 +40,7 @@ __all__ = (
     "free",
     "clock",
     "report_end",
+    "compile",
 )
 
 comm: MPI.Comm = MPI.COMM_WORLD  #: Global communicator for QimPy
@@ -49,6 +51,33 @@ cpu: torch.device = torch.device("cpu")  #: CPU torch device
 device: torch.device = cpu  #: Preferred torch device for calculation (CPU / GPU)
 use_accelerator: bool = False  #: Whether `device` is an accelerator (GPU-like)
 t_start: float = time.time()  #: Start time used for `clock` (set by `init`)
+
+# Set torch compile/jit mode, controllable by QIMPY_COMPILE_MODE:
+T = TypeVar("T")
+
+
+def _compile_eager(fn: T) -> T:
+    return fn
+
+
+_compile_mode = os.environ.get("QIMPY_COMPILE_MODE", "eager").lower()
+_compile: Callable[[Any], Any]
+if _compile_mode in ("", "none", "eager", "0", "false"):
+    _compile = _compile_eager
+elif _compile_mode == "jit-script":
+    _compile = torch.jit.script
+else:
+    _compile = partial(torch.compile, mode=_compile_mode)
+
+
+def compile(fn: T) -> T:
+    """Compile a callable or `torch.nn.Module` according to `QIMPY_COMPILE_MODE`.
+    Supported values: `"eager"` (default; also `""`, `"none"`, `"0"`, `"false"`),
+    `"jit-script"` (`torch.jit.script`), or any `torch.compile` mode name
+    (e.g., `"default"`, `"reduce-overhead"`, `"max-autotune"`).
+    """
+    return _compile(fn)
+
 
 # Set reasonable pre-init defaults for torch:
 torch.set_default_dtype(torch.double)

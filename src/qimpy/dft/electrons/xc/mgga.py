@@ -6,6 +6,7 @@ __all__ = ["x_tpss", "c_tpss", "x_scan", "c_scan"]
 import numpy as np
 import torch
 
+from qimpy import rc
 from .functional import Functional
 from .lda import get_rs, _C_PW, SpinInterpolate3
 from .gga import PW91_H0, get_e_slater
@@ -19,7 +20,7 @@ def x_tpss(rev: bool, scale_factor: float = 1.0) -> Functional:
         needs_sigma=True,
         needs_tau=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(SpinScaled(_X_TPSS, rev)),
+        _apply=rc.compile(SpinScaled(_X_TPSS, rev)),
     )
 
 
@@ -31,10 +32,8 @@ def c_tpss(rev: bool, scale_factor: float = 1.0) -> Functional:
         needs_sigma=True,
         needs_tau=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(SpinUnpolarized(_C_TPSS, SpinInterpolate3, rev, False)),
-        _apply_spin=torch.jit.script(
-            SpinPolarized(_C_TPSS, SpinInterpolate3, rev, True)
-        ),
+        _apply=rc.compile(SpinUnpolarized(_C_TPSS, SpinInterpolate3, rev, False)),
+        _apply_spin=rc.compile(SpinPolarized(_C_TPSS, SpinInterpolate3, rev, True)),
     )
 
 
@@ -50,7 +49,7 @@ def x_scan(variant: str = "r2scan", scale_factor: float = 1.0) -> Functional:
         needs_sigma=True,
         needs_tau=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(SpinScaled(_X_SCAN, variant)),
+        _apply=rc.compile(SpinScaled(_X_SCAN, variant)),
     )
 
 
@@ -63,8 +62,8 @@ def c_scan(variant: str = "r2scan", scale_factor: float = 1.0) -> Functional:
         needs_sigma=True,
         needs_tau=True,
         scale_factor=scale_factor,
-        _apply=torch.jit.script(_C_SCAN(variant, False)),
-        _apply_spin=torch.jit.script(_C_SCAN(variant, True)),
+        _apply=rc.compile(_C_SCAN(variant, False)),
+        _apply_spin=rc.compile(_C_SCAN(variant, True)),
     )
 
 
