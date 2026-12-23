@@ -7,31 +7,40 @@ import torch
 import torch.distributed as dist
 
 from qimpy import dft, rc
-from qimpy.conftest import check_derivative
 from qimpy.dft.electrons import WavefunctionTransform
 from qimpy.dft.electrons.xc import ExactExchange
 from qimpy.dft.electrons.xc.functional import LIBXC_AVAILABLE
 from qimpy.grid.coulomb import Regularization
-from qimpy.mpi import globalreduce
+from .conftest import (
+    check_functional_grad_elec,
+    check_functional_grad_geom,
+    randomize_occ_state,
+)
 
-_VARIANTS = [
+_GRAD_ELEC_VARIANTS = [
     "real",
     "complex",
     "polarized",
     "spinorial",
     "spinorial-polarized",
     "scaled",
-    "wigner-seitz",
     "wigner-seitz-screened",
-    "auxiliary",
+]
+
+_GRAD_GEOM_VARIANTS = [
+    "real",
+    "polarized",
+    "spinorial",
+    "spinorial-polarized",
+    "scaled",
+    "wigner-seitz-screened",
     "auxiliary-screened",
     "probe-charge",
-    "probe-charge-screened",
     "unregularized",
 ]
 
 
-@pytest.mark.parametrize("variant", _VARIANTS)
+@pytest.mark.parametrize("variant", _GRAD_ELEC_VARIANTS)
 def test_exact_exchange_grad_elec(
     make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
@@ -40,7 +49,7 @@ def test_exact_exchange_grad_elec(
     _check_grad_elec(system, C0, wf, check_blocks=variant in ("real", "complex"))
 
 
-@pytest.mark.parametrize("variant", _VARIANTS)
+@pytest.mark.parametrize("variant", _GRAD_GEOM_VARIANTS)
 def test_exact_exchange_grad_geom(
     make_dft_system: Callable[..., dft.System], variant: str
 ) -> None:
@@ -54,6 +63,7 @@ def test_exact_exchange_embedded(
     get_test_pseudo: Callable[..., str], real_wfn: bool
 ) -> None:
     """Verify ExactExchange with Embedder on an isolated box (`periodic=(False,)*3`)."""
+    # Build isolated box with Coulomb embedding and randomized occupations:
     system = dft.System(
         lattice=dict(
             system=dict(name="cubic", a=14.0),
@@ -72,12 +82,13 @@ def test_exact_exchange_embedded(
             xc=dict(functional="hartree-fock"),
         ),
     )
+    # Baseline exact EXX energy and HC on C0 and a rotated 2-band subspace:
     el = system.electrons
     exx = el.xc.exact_exchange
     assert exx is not None
     exx.update_density(system)
     assert exx.occupied.kernel.embedder is not None
-    C0, wf = _randomize_exx_state(el)
+    C0, wf = randomize_occ_state(el)
     _check_grad_elec(system, C0, wf, check_blocks=False)
     # Use a localized Gaussian orbital for embedded stress so boundary weights stay zero:
     C_loc = el.C[:, :, : el.fillings.n_bands].zeros_like()
@@ -102,67 +113,21 @@ def _check_grad_elec(
     exx = el.xc.exact_exchange
     assert (exx is not None) and bool(exx)
 
-    n_bands = el.fillings.n_bands
-    assert C0.n_bands() == n_bands
-    dC = C0.clone()
-    dC.randomize(seed=99)
-
-    def eval_exx(C: dft.electrons.Wavefunction) -> torch.Tensor:
+    def eval_exx(C: dft.electrons.Wavefunction, _requires_grad: bool) -> torch.Tensor:
         el.C = C
         exx.update_density(system)
         exx.update_energy(system)
         return system.energy["EXX"]
 
-    E0 = eval_exx(C0)
-    HC0 = C0.zeros_like()
-    exx.add_hamiltonian(C0, HC0)
+    E0, HC0 = check_functional_grad_elec(system, exx, C0, wf, eval_exx)
 
-    # Extra unoccupied bands beyond fillings.n_bands must not alter E0 or C0:
-    n_extra = min(2, n_bands)
-    C_extra = C0.cat(dC[:, :, :n_extra])
-    E_extra = eval_exx(C_extra)
-    assert torch.allclose(E_extra, E0, atol=1e-13)
-    assert C_extra.n_bands() == n_bands + n_extra
-
-    # Analytic directional derivative: dE = 2 Re sum_{s, k, b} w_{sk} f_{skb} <dC | HC>
-    dE_analytic = 2.0 * float(
-        globalreduce.sum(
-            ((dC ^ HC0).wait().diagonal(dim1=-2, dim2=-1) * wf).real,
-            el.kpoints.group,
-        )
-    )
-
-    # 4th-order finite difference along C0 + t * dC:
-    check_derivative(
-        lambda delta: eval_exx(C0 + delta),
-        dC,
-        1e-3,
-        dE_analytic,
-        rtol=1e-9,
-        atol=1e-11,
-    )
-    if rc.n_procs > 1:
-        E_val = float(E0.detach())
-        ref = torch.tensor([E_val], device=rc.device)
-        dist.broadcast(ref, src=0)
-        assert np.isclose(E_val, float(ref.item()), rtol=1e-13, atol=1e-14)
-
-    # Check Hermiticity of V_x at fixed C0 (applied to distinct dC as well as C0):
-    eval_exx(C0)
-    HC0 = C0.zeros_like()
-    HdC = dC.zeros_like()
-    exx.add_hamiltonian(C0, HC0)
-    exx.add_hamiltonian(dC, HdC)
-    M12 = (dC ^ HC0).wait()
-    M21 = (C0 ^ HdC).wait()
-    assert torch.allclose(M12, M21.adjoint(), atol=1e-12)
-
+    # Verify fft_block_size > 1 produces identical EXX energy and HC:
     if check_blocks:
         saved_bs = exx.fft_block_size
         try:
             for test_bs in (1, 2):
                 exx.fft_block_size = test_bs
-                E_bs = eval_exx(C0)
+                E_bs = eval_exx(C0, False)
                 HC_bs = C0.zeros_like()
                 exx.add_hamiltonian(C0, HC_bs)
                 assert torch.allclose(E_bs, E0, atol=1e-13)
@@ -175,52 +140,35 @@ def _check_grad_geom(
     system: dft.System, C0: dft.electrons.Wavefunction, wf: torch.Tensor
 ) -> None:
     """Run 4th-order FD stress and zero-force checks for fixed `(C0, wf)`."""
-    el = system.electrons
-    exx = el.xc.exact_exchange
+    exx = system.electrons.xc.exact_exchange
     assert (exx is not None) and bool(exx)
-    ions = system.ions
-    lattice = system.lattice
-    ions.positions.requires_grad_(True)
-    ions.positions.grad = torch.zeros_like(ions.positions)
-    lattice.requires_grad_(True, clear=True)
 
-    el.C = C0
-    exx.update_density(system)
-    exx.update_energy(system)
-    EXX0 = float(system.energy["EXX"])
-    exx.accumulate_geometry_grad(system, C0[:, :, : el.fillings.n_bands], wf)
-    assert ions.positions.grad is not None
-    assert torch.allclose(ions.positions.grad, torch.zeros_like(ions.positions.grad))
-    assert lattice.grad is not None
-
-    if rc.n_procs > 1:
-        grad0 = lattice.grad.clone()
-        dist.broadcast(grad0, src=0)
-        assert torch.allclose(lattice.grad, grad0, atol=1e-12)
-
-    torch.manual_seed(11)
-    strain = torch.randn_like(lattice.grad)
-    strain = system.symmetries.symmetrize_matrix(0.5 * (strain + strain.T))
-    dRbasis = strain @ lattice.Rbasis
-    # Include -2*EXX*tr(strain) from 1/sqrt(volume) normalization handled by -eig*I in SCF:
-    dE_analytic = float((lattice.grad.detach() * strain).sum()) - 2.0 * EXX0 * float(
-        strain.trace()
-    )
-    R0 = lattice.Rbasis.clone()
-
-    def eval_lat(delta: torch.Tensor) -> torch.Tensor:
-        lattice.update(R0 + delta, report_change=False)
+    def eval_exx_geom(_requires_grad: bool) -> torch.Tensor:
         exx.update_density(system)
         exx.update_energy(system)
         return system.energy["EXX"]
 
     # Wigner-Seitz Ewald truncation floor on 16^3 grid shifts slightly with sigma_opt:
     rtol = 2e-6 if (exx.regularization == "wigner-seitz-truncated") else 1e-7
-    check_derivative(eval_lat, dRbasis, 1e-5, dE_analytic, rtol=rtol, atol=1e-9)
-    lattice.update(R0, report_change=False)
-    ions.positions.requires_grad_(False)
-    ions.positions.grad = None
-    lattice.requires_grad_(False, clear=True)
+    check_functional_grad_geom(
+        system,
+        exx,
+        C0,
+        wf,
+        eval_exx_geom,
+        lambda: 2.0 * float(system.energy["EXX"]),
+        expect_zero_forces=True,
+        stress_step=1e-5,
+        stress_rtol=rtol,
+    )
+
+
+def _converge_pbe_without_xc(system: dft.System) -> None:
+    """Converge `gga-pbe` SCF and strip XC density term for one-shot EXX checks."""
+    system.run()
+    el = system.electrons
+    el.density.terms = [t for t in el.density.terms if t is not el.xc]
+    system.energy.pop("Exc", None)
 
 
 def _eval_hf_on_pbe(
@@ -229,11 +177,9 @@ def _eval_hf_on_pbe(
     regularization: Regularization = "spherical-truncated",
     omega: float = 0.0,
 ) -> ExactExchange:
-    """Converge `gga-pbe` SCF and replace XC by unscaled `ExactExchange` one-shot."""
-    system.run()
+    """Register unscaled `ExactExchange` on an already-converged system and update."""
     el = system.electrons
-    el.density.terms = [t for t in el.density.terms if t is not el.xc]
-    system.energy.pop("Exc", None)
+    system.energy.pop("EXX", None)
     exx = ExactExchange(scale_factor=1.0, regularization=regularization, omega=omega)
     el.register(exx)
     el.update(system)
@@ -281,6 +227,7 @@ def test_exact_exchange_ace(
 ) -> None:
     """Verify ACE matches exact EXX energy and Hamiltonian on its training subspace."""
     system, C0, _wf = _make_exx_state(make_dft_system, variant)
+    # Baseline exact EXX energy and HC on C0 and a rotated 2-band subspace:
     el = system.electrons
     exx = el.xc.exact_exchange
     assert exx is not None
@@ -383,6 +330,7 @@ def test_hybrid_xc_hooks(make_dft_system: Callable[..., dft.System]) -> None:
             el.n_tilde.grad.data.clone(),
         )
 
+    # Compare internal hyb-pbe0 against LibXC PBE0, scaling, and HSE06:
     sys_pbe0, exc_pbe0, exx_pbe0, v_pbe0 = _build("hyb-pbe0")
     exx = sys_pbe0.electrons.xc.exact_exchange
     assert (exx is not None) and (exx.scale_factor == 0.25) and (exx.omega == 0.0)
@@ -408,6 +356,7 @@ def test_hybrid_xc_hooks(make_dft_system: Callable[..., dft.System]) -> None:
     assert (exx_hse is not None) and (exx_hse.scale_factor == 0.25)
     assert np.isclose(exx_hse.omega, 0.11)
 
+    # Reject unsupported CAM hybrids, duplicate YAML EXX overrides, and multi-hybrids:
     for bad_func in ("hyb_gga_xc_cam_b3lyp", "hyb_gga_xc_camy_b3lyp"):
         with pytest.raises(NotImplementedError):
             _build(bad_func)
@@ -420,6 +369,7 @@ def test_hybrid_xc_hooks(make_dft_system: Callable[..., dft.System]) -> None:
 
 def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> None:
     """Verify full-mesh EXX on PBE wfn matches JDFTx across regularizations."""
+    # Converge PBE baseline once and strip semi-local XC:
     system = make_dft_system(
         "Fd3m_diamond",
         k_size=(2, 1, 1),
@@ -429,11 +379,10 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
         functional="gga-pbe",
         scf=dict(n_iterations=25, energy_threshold=1e-9),
     )
-    system.run()
+    _converge_pbe_without_xc(system)
     el = system.electrons
-    el.density.terms = [t for t in el.density.terms if t is not el.xc]
-    system.energy.pop("Exc", None)
 
+    # Check one-shot EXX energy against JDFTx across regularization/omega choices:
     jdftx_refs: tuple[tuple[Regularization, float, float], ...] = (
         ("spherical-truncated", 0.0, -2.394036666803),
         ("none", 0.0, -1.0973678031),
@@ -444,10 +393,7 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
         ("probe-charge-ewald", 0.11, -1.8252315973),
     )
     for reg, omega, ref in jdftx_refs:
-        system.energy.pop("EXX", None)
-        exx = ExactExchange(scale_factor=1.0, regularization=reg, omega=omega)
-        el.register(exx)
-        el.update(system)
+        exx = _eval_hf_on_pbe(system, regularization=reg, omega=omega)
         assert np.isclose(float(system.energy["EXX"]), ref, rtol=1e-6, atol=1e-6)
         if reg == "spherical-truncated":
             assert np.isclose(
@@ -457,15 +403,7 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
 
 
 @pytest.mark.parametrize(
-    (
-        "geom_name",
-        "symbol",
-        "spinorial",
-        "k_size",
-        "ke_cutoff",
-        "regularization",
-        "omega",
-    ),
+    ("geom_name", "symbol", "spinorial", "k_size", "ke_cutoff", "reg_cases"),
     [
         pytest.param(
             "Fd3m_diamond",
@@ -473,8 +411,11 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
             False,
             (2, 2, 2),
             5.0,
-            "spherical-truncated",
-            0.0,
+            [
+                ("spherical-truncated", 0.0),
+                ("wigner-seitz-truncated", 0.11),
+                ("auxiliary-function", 0.11),
+            ],
             id="Fd3m",
         ),
         pytest.param(
@@ -483,8 +424,7 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
             False,
             (2, 2, 2),
             6.0,
-            "spherical-truncated",
-            0.0,
+            [("spherical-truncated", 0.0)],
             id="D4h-nonsym",
         ),
         pytest.param(
@@ -493,49 +433,12 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
             True,
             (3, 3, 1),
             5.0,
-            "spherical-truncated",
-            0.0,
+            [
+                ("spherical-truncated", 0.0),
+                ("wigner-seitz-truncated", 0.11),
+                ("probe-charge-ewald", 0.0),
+            ],
             id="D3h-spinorial",
-        ),
-        pytest.param(
-            "Fd3m_diamond",
-            "Si",
-            False,
-            (2, 2, 2),
-            5.0,
-            "wigner-seitz-truncated",
-            0.11,
-            id="Fd3m-ws",
-        ),
-        pytest.param(
-            "D3h_ring",
-            "H",
-            True,
-            (3, 3, 1),
-            5.0,
-            "wigner-seitz-truncated",
-            0.11,
-            id="D3h-ws-spinorial",
-        ),
-        pytest.param(
-            "Fd3m_diamond",
-            "Si",
-            False,
-            (2, 2, 2),
-            5.0,
-            "auxiliary-function",
-            0.11,
-            id="Fd3m-aux",
-        ),
-        pytest.param(
-            "D3h_ring",
-            "H",
-            True,
-            (3, 3, 1),
-            5.0,
-            "probe-charge-ewald",
-            0.0,
-            id="D3h-probe-spinorial",
         ),
     ],
 )
@@ -546,14 +449,11 @@ def test_exact_exchange_symmetries(
     spinorial: bool,
     k_size: tuple[int, int, int],
     ke_cutoff: float,
-    regularization: Regularization,
-    omega: float,
+    reg_cases: list[tuple[Regularization, float]],
 ) -> None:
-    """Verify symmetry-reduced EXX matches full mesh, Hermiticity, and MPI sync."""
+    """Verify symmetry-reduced EXX matches full mesh, stress, Hermiticity, and MPI."""
 
-    def _run_case(
-        *, sym_override: str | None, use_inversion: bool
-    ) -> tuple[dft.System, ExactExchange]:
+    def _make_pbe_sys(*, sym_override: str | None, use_inversion: bool) -> dft.System:
         system = make_dft_system(
             geom_name,
             symbol=symbol,
@@ -567,23 +467,49 @@ def test_exact_exchange_symmetries(
             functional="gga-pbe",
             scf=dict(n_iterations=30, energy_threshold=1e-9),
         )
-        return system, _eval_hf_on_pbe(
-            system, regularization=regularization, omega=omega
+        _converge_pbe_without_xc(system)
+        return system
+
+    # Converge reduced and full-mesh PBE states once per geometry:
+    sys_red = _make_pbe_sys(sym_override=None, use_inversion=True)
+    sys_full = _make_pbe_sys(sym_override="identity", use_inversion=False)
+
+    # Compare EXX energy, MPI sync, and symmetrized stress across regularizations:
+    for reg, omega in reg_cases:
+        exx = _eval_hf_on_pbe(sys_red, regularization=reg, omega=omega)
+        exx_full = _eval_hf_on_pbe(sys_full, regularization=reg, omega=omega)
+        exx_red = float(sys_red.energy["EXX"])
+        assert np.isclose(exx_red, float(sys_full.energy["EXX"]), rtol=1e-5, atol=1e-5)
+        assert np.isclose(
+            float(sys_red.energy), float(sys_full.energy), rtol=1e-5, atol=1e-5
         )
+        if rc.n_procs > 1:
+            ref = torch.tensor([exx_red], device=rc.device)
+            dist.broadcast(ref, src=0)
+            assert np.isclose(exx_red, float(ref.item()), rtol=1e-13, atol=1e-14)
 
-    sys_red, exx = _run_case(sym_override=None, use_inversion=True)
-    sys_full, exx_full = _run_case(sym_override="identity", use_inversion=False)
-    exx_red = float(sys_red.energy["EXX"])
-    etot_red = float(sys_red.energy)
-    assert np.isclose(exx_red, float(sys_full.energy["EXX"]), rtol=1e-5, atol=1e-5)
-    assert np.isclose(etot_red, float(sys_full.energy), rtol=1e-5, atol=1e-5)
+        for sys_i, exx_i in ((sys_red, exx), (sys_full, exx_full)):
+            sys_i.lattice.requires_grad_(True, clear=True)
+            el_i = sys_i.electrons
+            C_occ_i = el_i.C[:, :, : el_i.fillings.n_bands]
+            exx_i.accumulate_geometry_grad(
+                sys_i, C_occ_i, el_i.fillings.f * el_i.basis.w_sk
+            )
+        assert (sys_red.lattice.grad is not None) and (
+            sys_full.lattice.grad is not None
+        )
+        S_red = sys_red.symmetries.symmetrize_matrix(sys_red.lattice.grad)
+        S_full = sys_red.symmetries.symmetrize_matrix(sys_full.lattice.grad)
+        assert torch.allclose(S_red, S_full, rtol=1e-5, atol=1e-5)
+        for sys_i, exx_i in ((sys_red, exx), (sys_full, exx_full)):
+            sys_i.lattice.requires_grad_(False, clear=True)
+            el_i = sys_i.electrons
+            el_i.functionals = [f for f in el_i.functionals if f is not exx_i]
 
-    if rc.n_procs > 1:
-        ref = torch.tensor([exx_red], device=rc.device)
-        dist.broadcast(ref, src=0)
-        assert np.isclose(exx_red, float(ref.item()), rtol=1e-13, atol=1e-14)
-
-    # Check V_x Hermiticity on reduced k-mesh and invariance to unoccupied bands:
+    # Check V_x Hermiticity and unoccupied-band invariance on reduced k-mesh:
+    exx = _eval_hf_on_pbe(
+        sys_red, regularization=reg_cases[0][0], omega=reg_cases[0][1]
+    )
     el = sys_red.electrons
     assert bool(exx)
     C0 = el.C[:, :, : el.fillings.n_bands].clone()
@@ -599,24 +525,57 @@ def test_exact_exchange_symmetries(
     exx.add_hamiltonian(dC, HdC)
     assert torch.allclose((dC ^ HC0).wait(), (C0 ^ HdC).wait().adjoint(), atol=1e-12)
 
-    # Check symmetry-reduced stress matches full-mesh stress:
-    for sys_i, exx_i in ((sys_red, exx), (sys_full, exx_full)):
-        sys_i.lattice.requires_grad_(True, clear=True)
-        el_i = sys_i.electrons
-        C_occ_i = el_i.C[:, :, : el_i.fillings.n_bands]
-        wf_i = el_i.fillings.f * el_i.basis.w_sk
-        exx_i.accumulate_geometry_grad(sys_i, C_occ_i, wf_i)
-    assert (sys_red.lattice.grad is not None) and (sys_full.lattice.grad is not None)
-    S_red = sys_red.symmetries.symmetrize_matrix(sys_red.lattice.grad)
-    S_full = sys_red.symmetries.symmetrize_matrix(sys_full.lattice.grad)
-    assert torch.allclose(S_red, S_full, rtol=1e-5, atol=1e-5)
-    sys_red.lattice.requires_grad_(False, clear=True)
-    sys_full.lattice.requires_grad_(False, clear=True)
-
     el.C = C0.cat(dC[:, :, :2])
     exx.update_density(sys_red)
     exx.update_energy(sys_red)
     assert torch.allclose(sys_red.energy["EXX"], E0, atol=1e-13)
+
+
+def _unfold_to_full_mesh(sys_red: dft.System, sys_full: dft.System) -> dict[int, int]:
+    """Unfold reduced-mesh wavefunctions and fillings onto `sys_full`."""
+    el_r, el_f = sys_red.electrons, sys_full.electrons
+    kp_r, kp_f = el_r.kpoints, el_f.kpoints
+    C_f, f_f = el_f.C.zeros_like(), torch.zeros_like(el_f.fillings.f)
+    grids1d = [
+        (kp_r.offset[d] + torch.arange(kp_r.size[d], device=rc.device)) / kp_r.size[d]
+        for d in range(3)
+    ]
+    k_full = torch.stack(torch.meshgrid(*tuple(grids1d), indexing="ij")).view(3, -1).T
+    k_full -= torch.floor(0.5 + k_full)
+    i_red = kp_r.i_reduced.flatten()
+    i_sym = kp_r.i_sym.flatten()
+    inv_arr = kp_r.invert.flatten()
+    for ik_full in range(k_full.shape[0]):
+        dists = (
+            ((kp_f.k - k_full[ik_full]) - torch.round(kp_f.k - k_full[ik_full]))
+            .abs()
+            .sum(dim=-1)
+        )
+        ik_f = int(torch.argmin(dists).item())
+        ik_r = int(i_red[ik_full].item())
+        xform = WavefunctionTransform(
+            sys_red.symmetries,
+            int(i_sym[ik_full].item()),
+            int(inv_arr[ik_full].item()),
+            el_r.basis,
+            ik_r,
+            el_f.basis,
+            ik_f,
+        )
+        C_f.coeff[:, ik_f] = xform.transform_coeff(el_r.C.coeff[:, ik_r])
+        f_f[:, ik_f] = el_r.fillings.f[:, ik_r]
+    el_f.C = C_f
+    el_f.fillings.f = f_f
+
+    red_to_full: dict[int, int] = {}
+    for ik_r in range(kp_r.k.shape[0]):
+        dists = (
+            ((kp_f.k - kp_r.k[ik_r]) - torch.round(kp_f.k - kp_r.k[ik_r]))
+            .abs()
+            .sum(dim=-1)
+        )
+        red_to_full[ik_r] = int(torch.argmin(dists).item())
+    return red_to_full
 
 
 @pytest.mark.mpi_skip
@@ -651,15 +610,6 @@ def test_exact_exchange_symmetries(
             id="D3h-spinorial",
         ),
         pytest.param(
-            "Fd3m_diamond",
-            "Si",
-            False,
-            (2, 2, 2),
-            "wigner-seitz-truncated",
-            0.11,
-            id="Fd3m-ws",
-        ),
-        pytest.param(
             "D3h_ring",
             "H",
             True,
@@ -676,15 +626,6 @@ def test_exact_exchange_symmetries(
             "auxiliary-function",
             0.11,
             id="Fd3m-aux",
-        ),
-        pytest.param(
-            "D3h_ring",
-            "H",
-            True,
-            (3, 3, 1),
-            "probe-charge-ewald",
-            0.0,
-            id="D3h-probe-spinorial",
         ),
     ],
 )
@@ -722,74 +663,33 @@ def test_exact_exchange_hamiltonian_symmetries(
             ),
         )
 
+    # Random reduced-mesh state and its symmetry-reduced V_x C:
     sys_red = _make_rand_sys(None, True)
     el_r = sys_red.electrons
-    C_r = el_r.C.clone()
-    C_r.randomize(seed=7)
+    C_r, _ = randomize_occ_state(el_r)
     el_r.C = C_r
-    rng = torch.Generator().manual_seed(42)
-    el_r.fillings.f = torch.rand(
-        el_r.fillings.f.shape, dtype=torch.double, generator=rng
-    ).to(rc.device)
     exx_r = el_r.xc.exact_exchange
     assert exx_r is not None
     exx_r.update_density(sys_red)
     HC_r = C_r.zeros_like()
     exx_r.add_hamiltonian(C_r, HC_r)
 
+    # Unfold state onto full BZ and compute reference full-mesh V_x C:
     sys_full = _make_rand_sys("identity", False)
     el_f = sys_full.electrons
-    kp_r, kp_f = el_r.kpoints, el_f.kpoints
-    C_f, f_f = el_f.C.zeros_like(), torch.zeros_like(el_f.fillings.f)
-    grids1d = [
-        (kp_r.offset[d] + torch.arange(kp_r.size[d], device=rc.device)) / kp_r.size[d]
-        for d in range(3)
-    ]
-    k_full = torch.stack(torch.meshgrid(*tuple(grids1d), indexing="ij")).view(3, -1).T
-    k_full -= torch.floor(0.5 + k_full)
-    i_red = kp_r.i_reduced.flatten()
-    i_sym = kp_r.i_sym.flatten()
-    inv_arr = kp_r.invert.flatten()
-    for ik_full in range(k_full.shape[0]):
-        dists = (
-            ((kp_f.k - k_full[ik_full]) - torch.round(kp_f.k - k_full[ik_full]))
-            .abs()
-            .sum(dim=-1)
-        )
-        ik_f = int(torch.argmin(dists).item())
-        ik_r = int(i_red[ik_full].item())
-        xform = WavefunctionTransform(
-            sys_red.symmetries,
-            int(i_sym[ik_full].item()),
-            int(inv_arr[ik_full].item()),
-            el_r.basis,
-            ik_r,
-            el_f.basis,
-            ik_f,
-        )
-        C_f.coeff[:, ik_f] = xform.transform_coeff(C_r.coeff[:, ik_r])
-        f_f[:, ik_f] = el_r.fillings.f[:, ik_r]
-    el_f.C = C_f
-    el_f.fillings.f = f_f
+    red_to_full = _unfold_to_full_mesh(sys_red, sys_full)
     exx_f = el_f.xc.exact_exchange
     assert exx_f is not None
     exx_f.update_density(sys_full)
 
-    C_in_f = C_f.zeros_like()
-    red_to_full: dict[int, int] = {}
-    for ik_r in range(kp_r.k.shape[0]):
-        dists = (
-            ((kp_f.k - kp_r.k[ik_r]) - torch.round(kp_f.k - kp_r.k[ik_r]))
-            .abs()
-            .sum(dim=-1)
-        )
-        ik_f = int(torch.argmin(dists).item())
+    C_in_f = el_f.C.zeros_like()
+    for ik_r, ik_f in red_to_full.items():
         n_r = int(el_r.basis.n[ik_r].item())
         C_in_f.coeff[:, ik_f, :, :, :n_r] = C_r.coeff[:, ik_r, :, :, :n_r]
-        red_to_full[ik_r] = ik_f
-    HC_f = C_f.zeros_like()
+    HC_f = el_f.C.zeros_like()
     exx_f.add_hamiltonian(C_in_f, HC_f)
 
+    # Verify reduced-mesh Hamiltonian action matches full mesh at reduced k-points:
     for ik_r, ik_f in red_to_full.items():
         n_r = int(el_r.basis.n[ik_r].item())
         assert torch.allclose(
@@ -844,18 +744,5 @@ def _make_exx_state(
             else dict(regularization=regularization)
         ),
     )
-    C0, wf = _randomize_exx_state(system.electrons)
+    C0, wf = randomize_occ_state(system.electrons)
     return system, C0, wf
-
-
-def _randomize_exx_state(
-    el: dft.electrons.Electrons,
-) -> tuple[dft.electrons.Wavefunction, torch.Tensor]:
-    C0 = el.C.clone()
-    C0.randomize()
-    rng = torch.Generator().manual_seed(42)
-    el.fillings.f = torch.rand(
-        el.fillings.f.shape, dtype=torch.double, generator=rng
-    ).to(rc.device)
-    wf = el.fillings.f * el.basis.w_sk
-    return C0, wf

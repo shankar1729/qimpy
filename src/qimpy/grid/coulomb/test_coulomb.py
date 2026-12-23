@@ -2,16 +2,20 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 import torch
-import torch.distributed as dist
 
 from qimpy import rc
-from qimpy.conftest import check_derivative
 from qimpy.io import log_config
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
-from qimpy.grid import Grid, FieldR, FieldH
+from qimpy.grid import Grid, FieldR
 from . import Coulomb
 from ._coulomb import KernelEmbed
+from .conftest import (
+    check_coulomb_mpi,
+    check_kernel_ewald_consistency,
+    check_kernel_stress,
+    wrapped_gaussian,
+)
 
 
 def _embed_test_lattice(periodic: tuple[bool, bool, bool]) -> Lattice:
@@ -39,13 +43,7 @@ def _embed_test_lattice(periodic: tuple[bool, bool, bool]) -> Lattice:
 
 def _embed_gaussian(grid: Grid, pos: torch.Tensor, w: float = 0.35) -> torch.Tensor:
     """Return a localized normalized Gaussian on `grid` centered at fractional `pos`."""
-    lattice = grid.lattice
-    x = grid.get_mesh("R") / torch.tensor(
-        grid.shape, dtype=torch.double, device=rc.device
-    )
-    r = lattice.wigner_seitz_cell.wrap((x - pos) @ lattice.Rbasis.T)
-    norm = (2 * np.pi * w**2) ** 1.5
-    return torch.exp(-0.5 * r.square().sum(dim=-1) / w**2) / norm
+    return wrapped_gaussian(grid, pos, w)
 
 
 @pytest.mark.mpi_skip
@@ -61,20 +59,12 @@ def test_embed_kernel_ewald_consistency(periodic: tuple[bool, bool, bool]) -> No
     grid = Grid(
         lattice=lattice, symmetries=Symmetries(lattice=lattice), shape=shape, group=None
     )
-    p1 = torch.tensor([-0.12, 0.02, -0.08], dtype=torch.double, device=rc.device)
-    p2 = torch.tensor([0.14, -0.05, 0.10], dtype=torch.double, device=rc.device)
-    w = 0.35
-    rho_neutral = ~(
-        FieldR(grid, data=_embed_gaussian(grid, p1, w) - _embed_gaussian(grid, p2, w))
-    )
     coul = Coulomb(grid=grid, embed=True)
     assert isinstance(coul.kernel, KernelEmbed)
     assert coul.kernel.G0_correction == 0.0
-    E_kernel = 0.5 * float(rho_neutral ^ coul.kernel(rho_neutral))
-    pos2 = torch.stack((p1, p2))
-    Z2 = torch.tensor([1.0, -1.0], dtype=torch.double, device=rc.device)
-    E_ew = float(coul.ewald(pos2, Z2)) + 1.0 / (np.sqrt(np.pi) * w)
-    assert abs(E_kernel - E_ew) < 1e-7
+    check_kernel_ewald_consistency(
+        grid, [-0.12, 0.02, -0.08], [0.14, -0.05, 0.10], 0.35, [coul], tol=1e-7
+    )
 
 
 @pytest.mark.mpi_skip
@@ -95,35 +85,13 @@ def test_embed_kernel_stress(periodic: tuple[bool, bool, bool]) -> None:
     rho1 = ~(FieldR(grid, data=_embed_gaussian(grid, p1, w=0.5)))
     rho2 = ~(FieldR(grid, data=_embed_gaussian(grid, p2, w=0.5)))
     coul = Coulomb(grid=grid, embed=True)
-    stress = coul.kernel.stress(rho1, rho2)
-
-    rng = torch.Generator(device=rc.device).manual_seed(123)
-    strain = torch.randn((3, 3), generator=rng, dtype=torch.double, device=rc.device)
-    strain = 0.5 * (strain + strain.T)
-    for i in range(3):
-        for j in range(3):
-            if periodic[i] != periodic[j]:
-                strain[i, j] = 0.0
-
-    dE_a = float((stress * strain).sum())
-    dR = strain @ lattice.Rbasis
-
-    def eval_stress(delta: torch.Tensor) -> float:
-        lat_s = Lattice(Rbasis=lattice.Rbasis + delta, periodic=periodic)
-        g_s = Grid(
-            lattice=lat_s,
-            symmetries=Symmetries(lattice=lat_s),
-            shape=shape,
-            group=None,
-        )
-        c_s = Coulomb(grid=g_s, embed=True)
-        return (
-            float(FieldH(g_s, data=rho1.data) ^ c_s.kernel(FieldH(g_s, data=rho2.data)))
-            / lat_s.volume
-            * lattice.volume
-        )
-
-    check_derivative(eval_stress, dR, 1e-5, dE_a, rtol=1e-8, atol=0.0)
+    check_kernel_stress(
+        grid,
+        coul.kernel.stress(rho1, rho2),
+        rho1,
+        rho2,
+        lambda g_s, f1, f2: float(f1 ^ Coulomb(grid=g_s, embed=True).kernel(f2)),
+    )
 
 
 @pytest.mark.mpi
@@ -134,22 +102,7 @@ def test_embed_kernel_stress(periodic: tuple[bool, bool, bool]) -> None:
 )
 def test_embed_mpi(periodic: tuple[bool, bool, bool]) -> None:
     """Verify MPI-distributed KernelEmbed matches sequential version."""
-    lattice = _embed_test_lattice(periodic)
-    sym = Symmetries(lattice=lattice)
-    energies: list[float] = []
-    stresses: list[torch.Tensor] = []
-    for group in (None, dist.group.WORLD):
-        grid = Grid(lattice=lattice, symmetries=sym, shape=(12, 12, 12), group=group)
-        rho = FieldH(grid, shape_batch=(2,))
-        rho.randomize(seed=1)
-        rho1, rho2 = rho
-        coul = Coulomb(grid=grid, embed=True)
-        energies.append(float(rho1 ^ coul.kernel(rho2)))
-        stresses.append(coul.kernel.stress(rho1, rho2))
-    E_seq, E_par = energies
-    S_seq, S_par = stresses
-    assert abs(E_seq - E_par) < 1e-12 * abs(E_seq)
-    assert float((S_seq - S_par).abs().max()) < 1e-12 * float(S_seq.abs().max())
+    check_coulomb_mpi(_embed_test_lattice(periodic), shape=(12, 12, 12), embed=True)
 
 
 def plot_nyquist():

@@ -45,9 +45,11 @@ def test_derivatives_grad_geom(
     system_name: str, check_stress: bool, check_forces: bool, request
 ) -> None:
     """Check SCF forces and stresses against 2nd-order finite differences."""
+    # Relax electrons and snapshot geometry at baseline:
     system: System = request.getfixturevalue(system_name)
     lattice = system.lattice
     ions = system.ions
+    # Check lattice stresses against 2nd-order central differences:
     if check_stress:
         lattice.compute_stress = True
     system.run()
@@ -64,6 +66,7 @@ def test_derivatives_grad_geom(
         system.electrons.update(system)
         return float(system.energy)
 
+    # Check ionic forces against 2nd-order central differences:
     if check_forces:
         torch.manual_seed(0)
         dr = (
@@ -80,9 +83,11 @@ def test_derivatives_grad_geom(
 
         dE_analytic = -float((ions.forces * dr).sum())
         _check_central_diff(step_pos, DELTA, dE_analytic, f"{system_name} forces")
-        if check_stress:
-            ions.positions.copy_(pos0)
+        # Check lattice stresses against 2nd-order central differences:
+    if check_stress:
+        ions.positions.copy_(pos0)
 
+    # Check lattice stresses against 2nd-order central differences:
     if check_stress:
         assert lattice.grad is not None
         torch.manual_seed(0)

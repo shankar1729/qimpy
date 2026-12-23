@@ -58,6 +58,7 @@ def test_lowdin_symmetries(
         generator=rng,
     ).to(rc.device)
 
+    # Compute raw (IBZ) vs symmetry-reduced Lowdin Q and M:
     lowdin = Lowdin(C)
     Q_raw, M_raw = lowdin.analyze(f, spin_polarized)
     Q_sym, M_sym = lowdin.analyze(f, spin_polarized, sym)
@@ -67,6 +68,7 @@ def test_lowdin_symmetries(
     assert torch.allclose(Q_sym[sym.position_map], Q_sym[None], atol=1e-13)
     assert torch.allclose(Q_sym.mean(), Q_raw.mean(), atol=1e-13)
 
+    # Verify polarization/spinor magnetic moments obey pseudovector symmetry:
     if not spin_polarized:
         assert M_sym is None
     elif spinorial:
@@ -92,6 +94,7 @@ def test_lowdin_rho_symmetrization_equiv() -> None:
     rot_spin = rot_cart * torch.linalg.det(rot_cart).view(-1, 1, 1)
 
     rng = torch.Generator().manual_seed(11)
+    # Compare collinear and relativistic orbital configurations:
     pqn_configs = [
         (torch.tensor([0, 1, 2], device=rc.device), None),
         (
@@ -145,6 +148,7 @@ def test_lowdin_rho_symmetrization_equiv() -> None:
                 )
                 i_start += block_len
 
+        # Compare Pauli observables between both paths:
         obs_from_rho = torch.einsum("iab, dba -> id", Rho_sym, pauli).real
         assert torch.allclose(obs_from_rho[:, 0], N_sym, atol=1e-12)
         assert torch.allclose(obs_from_rho[:, 1:], M_sym, atol=1e-12)

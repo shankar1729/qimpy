@@ -12,6 +12,7 @@ from qimpy.lattice import Kmesh
 
 def test_single_k_basis(make_dft_system: Callable[..., dft.System]) -> None:
     """Verify `Basis.single_k` caching, auxiliary groups, and index match."""
+    # Build multi-k system and compare single_k cached bases against full Basis:
     system = make_dft_system(
         "Fd3m_diamond",
         k_size=(2, 2, 2),
@@ -92,6 +93,7 @@ def test_wavefunction_transform(
         ke_cutoff=4.5,
         scf=dict(n_iterations=8),
     )
+    # Initialize reduced- and full-BZ systems and align their Kohn-Sham potentials:
     sys_red = make_dft_system(geom_name, use_inversion=True, **common)
     sys_red.run()
     sys_full = make_dft_system(
@@ -110,6 +112,7 @@ def test_wavefunction_transform(
         sys_full, FieldH(sys_full.grid, data=el_red.n_tilde.grad.data.clone())
     )
 
+    # Prepare reduced-kpoint kinetic energies and Hamiltonian reference:
     kmesh = el_red.kpoints
     assert isinstance(kmesh, Kmesh)
     i_reduced = kmesh.i_reduced.flatten()
@@ -122,6 +125,7 @@ def test_wavefunction_transform(
     H_red = (el_red.C ^ el_red.hamiltonian(el_red.C)).wait()
     n_bands = el_red.C.n_bands()
     eye = torch.eye(n_bands, dtype=torch.cdouble, device=rc.device)[None, None]
+    # Verify transform across every k-point in the full BZ:
     for ik_full in range(el_full.kpoints.k.shape[0]):
         ik_red = int(i_reduced[ik_full].item())
         i_sym = int(i_sym_arr[ik_full].item())
@@ -185,6 +189,7 @@ def test_wavefunction_transform_band_split(
     make_dft_system: Callable[..., dft.System],
 ) -> None:
     """Verify `WavefunctionTransform` works in `band_division` across MPI ranks."""
+    # Construct a band-split wavefunction and target rotated k-point:
     system = make_dft_system(
         "D4h_nonsymmorphic",
         symbol="H",
@@ -211,6 +216,7 @@ def test_wavefunction_transform_band_split(
     k_dst = k_dst - torch.floor(0.5 + k_dst)
     basis_dst = basis.single_k(k_dst)
 
+    # Compare kinetic energy after symmetry transform on local band slice:
     ke_src = el.C.band_ke()
     b_div = C_split.band_division
     b_slice = slice(None) if b_div is None else slice(b_div.i_start, b_div.i_stop)

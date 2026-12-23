@@ -3,7 +3,6 @@ import pytest
 import torch
 
 from qimpy import rc
-from qimpy.conftest import check_derivative
 from qimpy.lattice import Lattice, WignerSeitz
 from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid, FieldC, FieldG, FieldR
@@ -12,6 +11,7 @@ from ._isolated import KernelIsolated, KernelSpherical
 from ._periodic import KernelPeriodic
 from ._slab import KernelSlab
 from ._wire import KernelCylindrical, KernelWire
+from .conftest import check_kernel_stress
 
 
 def _direct_spherical(
@@ -48,6 +48,7 @@ def test_exchange_kernel_spherical() -> None:
     )
     assert isinstance(exx_k.kernel, KernelSpherical)
 
+    # Compare numeric kernel against analytic spherical-truncation formula:
     dk = torch.tensor([0.25, -0.3, 0.1], dtype=torch.double, device=rc.device)
     for is_complex, dk_val in ((False, None), (True, dk)):
         mesh = grid.get_mesh("G" if is_complex else "H").to(torch.double)
@@ -65,6 +66,7 @@ def test_exchange_kernel_spherical() -> None:
     )
     assert torch.allclose(got_new, ref_new, rtol=1e-12, atol=1e-12)
 
+    # Reject invalid regularization or unsupported non-3D combinations:
     with pytest.raises(ValueError):
         ExchangeKernel(grid=grid, regularization="unknown")  # type: ignore[arg-type]
 
@@ -133,6 +135,7 @@ def test_exchange_kernel_embed(
     assert exx_k.embedder is not None
     assert exx_k.embedder.grid_large.shape == (20, 20, 20)
 
+    # Verify kernel Hermiticity on embedded grid for both FieldR and FieldC:
     FieldSpace = FieldC if is_complex else FieldR
     n1 = FieldSpace(grid, shape_batch=(2, 2))
     n2 = FieldSpace(grid, shape_batch=(2, 2))
@@ -280,12 +283,14 @@ def test_exchange_kernel_wigner_seitz_stress(
         shape=shape,
         group=None,
     )
+    # Verify kernel Hermiticity on embedded grid for both FieldR and FieldC:
     FieldSpace = FieldC if is_complex else FieldR
     n1 = FieldSpace(grid)
     n2 = FieldSpace(grid)
     n1.randomize(seed=3)
     n2.randomize(seed=5)
 
+    # Analytical stress from stress kernel:
     exx_k = ExchangeKernel(
         grid=grid, k_size=k_size, regularization="wigner-seitz-truncated", omega=omega
     )
@@ -300,38 +305,26 @@ def test_exchange_kernel_wigner_seitz_stress(
     )
     stress = (n1 ^ n2.convolve(stress_kernel)).real
 
-    rng = torch.Generator(device=rc.device).manual_seed(123)
-    strain = torch.randn((3, 3), generator=rng, dtype=torch.double, device=rc.device)
-    strain = 0.5 * (strain + strain.T)
-    dE_a = float((stress * strain).sum())
-    dR = strain @ lattice.Rbasis
-
-    def eval_stress(delta: torch.Tensor) -> float:
-        lat_s = Lattice(Rbasis=lattice.Rbasis + delta, periodic=(True, True, True))
-        g_s = Grid(
-            lattice=lat_s,
-            symmetries=Symmetries(lattice=lat_s, override="identity"),
-            shape=shape,
-            group=None,
-        )
+    # Compare against 4th-order finite difference under lattice strain:
+    def eval_pair(g_s: Grid, f1: FieldR | FieldC, f2: FieldR | FieldC) -> float:
         exx_s = ExchangeKernel(
             grid=g_s,
             k_size=k_size,
             regularization="wigner-seitz-truncated",
             omega=omega,
         )
-        return (
-            float(
-                (
-                    FieldSpace(g_s, data=n1.data)
-                    ^ exx_s(FieldSpace(g_s, data=n2.data), delta_k)
-                ).real
-            )
-            / lat_s.volume
-            * lattice.volume
-        )
+        return float((f1 ^ exx_s(f2, delta_k)).real)
 
-    check_derivative(eval_stress, dR, 1e-6, dE_a, rtol=1e-7, atol=0.0)
+    check_kernel_stress(
+        grid,
+        stress,
+        n1,
+        n2,
+        eval_pair,
+        step=1e-6,
+        rtol=1e-7,
+        sym_override="identity",
+    )
 
 
 @pytest.mark.mpi_skip
@@ -348,6 +341,7 @@ def test_wigner_seitz_boundary_symmetrization() -> None:
         dtype=torch.double,
         device=rc.device,
     )
+    # Check boundary-image counts, equal weights, and equal distances:
     _, bdy_idx, r_bdy, w_bdy = ws.wrap_symmetrized(pts)
     assert bdy_idx is not None and r_bdy is not None and w_bdy is not None
     assert bdy_idx.tolist() == [1, 2, 3]
@@ -419,6 +413,7 @@ def test_exchange_kernel_q0fix_geometry(
         shape=(8, 8, 8),
         group=None,
     )
+    # Check kernel selection, Hermiticity, and positive G=0 probe-charge weight:
     regs: tuple[Regularization, ...] = (
         ("none",) if analytic else ("none", "auxiliary-function", "probe-charge-ewald")
     )
@@ -452,8 +447,8 @@ def test_exchange_kernel_q0fix_geometry(
                 K0 = exx_k.get_kernel(is_complex=False, delta_k=None, omega=0.0)
                 assert float(K0[0, 0, 0]) > 0.0
 
+    # Exact cubic 3D Madelung check for ProbeChargeEwald and lattice-update reset:
     if periodic == (True, True, True):
-        # Exact cubic 3D Madelung check for ProbeChargeEwald and cache reset:
         a_sc = 5.0
         lat_sc = Lattice(
             Rbasis=a_sc * torch.eye(3, dtype=torch.double, device=rc.device),
@@ -538,6 +533,7 @@ def test_exchange_kernel_q0fix_stress(
     analytic: bool,
 ) -> None:
     """Verify q0fix ExchangeKernel stress (including V0 derivatives) against FD."""
+    # Geometry-specific triclinic/non-orthogonal lattice and grid:
     n_p = sum(periodic)
     if n_p == 3:
         Rbasis = torch.tensor(
@@ -568,12 +564,14 @@ def test_exchange_kernel_q0fix_stress(
         shape=shape,
         group=None,
     )
+    # Verify kernel Hermiticity on embedded grid for both FieldR and FieldC:
     FieldSpace = FieldC if is_complex else FieldR
     n1 = FieldSpace(grid)
     n2 = FieldSpace(grid)
     n1.randomize(seed=3)
     n2.randomize(seed=5)
 
+    # Analytical stress from stress kernel:
     radius = 4.0 if analytic else 0.0
     exx_k = ExchangeKernel(
         grid=grid,
@@ -589,32 +587,8 @@ def test_exchange_kernel_q0fix_stress(
     stress_k = exx_k.get_stress_kernel(is_complex=is_complex, delta_k=dk_t, omega=omega)
     stress = (n1 ^ n2.convolve(stress_k)).real
 
-    rng = torch.Generator(device=rc.device).manual_seed(123)
-    strain = torch.randn((3, 3), generator=rng, dtype=torch.double, device=rc.device)
-    strain = 0.5 * (strain + strain.T)
-    if n_p == 2:
-        i_dir = 2
-        z_hat = Rbasis[:, i_dir] / Rbasis[:, i_dir].norm()
-        z_proj = torch.outer(z_hat, z_hat)
-        plane_proj = torch.eye(3, dtype=torch.double, device=rc.device) - z_proj
-        strain = plane_proj @ strain @ plane_proj + z_proj @ strain @ z_proj
-    elif n_p == 1:
-        i_dir = 2
-        for d in range(3):
-            if d != i_dir:
-                strain[i_dir, d] = strain[d, i_dir] = 0.0
-
-    dE_a = float((stress * strain).sum())
-    dR = strain @ Rbasis
-
-    def eval_stress(delta: torch.Tensor) -> float:
-        lat_s = Lattice(Rbasis=Rbasis + delta, periodic=periodic)
-        g_s = Grid(
-            lattice=lat_s,
-            symmetries=Symmetries(lattice=lat_s, override="identity"),
-            shape=shape,
-            group=None,
-        )
+    # Compare against 4th-order finite difference under orthogonality-preserving strain:
+    def eval_pair(g_s: Grid, f1: FieldR | FieldC, f2: FieldR | FieldC) -> float:
         exx_s = ExchangeKernel(
             grid=g_s,
             k_size=k_size,
@@ -623,11 +597,15 @@ def test_exchange_kernel_q0fix_stress(
             analytic=analytic,
             radius=radius,
         )
-        val = float(
-            (
-                FieldSpace(g_s, data=n1.data) ^ exx_s(FieldSpace(g_s, data=n2.data), dk)
-            ).real
-        )
-        return val / lat_s.volume * lattice.volume
+        return float((f1 ^ exx_s(f2, dk)).real)
 
-    check_derivative(eval_stress, dR, 1e-5, dE_a, rtol=1e-7, atol=0.0)
+    check_kernel_stress(
+        grid,
+        stress,
+        n1,
+        n2,
+        eval_pair,
+        step=1e-5,
+        rtol=1e-7,
+        sym_override="identity",
+    )

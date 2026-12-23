@@ -31,6 +31,7 @@ def test_scf_variable_ops() -> None:
     m1 = [torch.tensor([[[[1.0 + 0.5j]]]], device=rc.device)]
     m2 = [torch.tensor([[[[2.0 - 1.0j]]]], device=rc.device)]
 
+    # Test linear combination (+, -, *) on mixed n, tau, and rho_atom:
     v1 = Variable(n=n1.clone(), tau=t1.clone(), rho_atom=[m1[0].clone()])
     v2 = Variable(n=n2.clone(), tau=t2.clone(), rho_atom=[m2[0].clone()])
     v_sum = 2.0 * v1 - 0.5 * v2
@@ -40,6 +41,7 @@ def test_scf_variable_ops() -> None:
     assert v_sum.rho_atom is not None
     assert torch.allclose(v_sum.rho_atom[0], 2.0 * m1[0] - 0.5 * m2[0])
 
+    # Test inner product (vdot) and in-place operations with optional fields omitted:
     expected_dot = (
         n1.vdot(n2) + t1.vdot(t2) + torch.vdot(m1[0].flatten(), m2[0].flatten()).real
     )
@@ -61,6 +63,7 @@ def test_scf_kinetic_mixing(
     make_dft_system: Callable[..., dft.System], mix_density: bool
 ) -> None:
     """Verify meta-GGA SCF convergence with and without kinetic mixing."""
+    # Compare SCF total energy with and without kinetic density mixing:
     energies = []
     for scale_kinetic in (0.5, 0.0):
         system = make_dft_system(
@@ -96,6 +99,7 @@ def test_scf_atomic_mixing(
     make_dft_system: Callable[..., dft.System], mix_density: bool
 ) -> None:
     """Verify DFT+U SCF convergence with and without atomic matrix mixing."""
+    # Compare SCF total energy with and without atomic density-matrix mixing:
     energies = []
     for scale_atomic in (0.5, 0.0):
         system = make_dft_system(
@@ -152,6 +156,7 @@ def test_scf_unconverged_consistent(
             mix_density=mix_density,
         ),
     )
+    # Run too few SCF iterations to converge, then snapshot energy and potential:
     system.electrons.run(system)
 
     E_after_scf = float(system.energy)

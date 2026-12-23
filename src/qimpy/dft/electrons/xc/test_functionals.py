@@ -87,6 +87,7 @@ def _make_inputs(
 @pytest.mark.parametrize("fn, spin_polarized", _FUNC_PARAMS)
 def test_functional_gradients(fn: Functional, spin_polarized: bool) -> None:
     """Verify internal XC autograd potentials match 4th-order finite differences."""
+    # Analytic autograd energy and potentials:
     n, sigma, lap, tau = _make_inputs(spin_polarized, seed=7)
     n_in, sigma_in, tau_in = n.clone(), sigma.clone(), tau.clone()
     fn(n_in, sigma_in, lap, tau_in, True)
@@ -110,6 +111,7 @@ def test_functional_gradients(fn: Functional, spin_polarized: bool) -> None:
     if fn.needs_tau:
         dE_analytic += float((tau_in.grad * dtau).sum())
 
+    # Check directional derivative against 4th-order finite differences:
     check_derivative(
         lambda t: fn(n + t * dn, sigma + t * dsig, lap, tau + t * dtau, False),
         1.0,
@@ -128,10 +130,12 @@ def test_functional_vs_libxc(
 ) -> None:
     """Verify internal XC energies and potentials match Libxc when available."""
 
+    # Evaluate internal functional and gradients:
     n, sigma, lap, tau = _make_inputs(spin_polarized, seed=13)
     nq, sq, tq = n.clone(), sigma.clone(), tau.clone()
     Eq = float(fn(nq, sq, lap, tq, True).detach())
 
+    # Evaluate matching LibXC functional on identical inputs:
     lx = pylibxc.LibXCFunctional(
         lx_name, "polarized" if spin_polarized else "unpolarized"
     )
@@ -142,6 +146,7 @@ def test_functional_vs_libxc(
         inp["tau"] = tau.detach().cpu().flatten(1).T.contiguous().numpy()
     out = lx.compute(inp, do_exc=True, do_vxc=True)
 
+    # Verify energy and all partial derivatives match:
     n_tot = n.sum(0).detach().cpu().flatten().numpy()
     Elx = float(np.sum(out["zk"][:, 0] * n_tot))
     assert np.isclose(Eq, Elx, rtol=1e-11, atol=1e-12)
@@ -226,6 +231,7 @@ def test_xc_tau_clamp(
         spin_polarized=spin_polarized,
         functional=functional,
     )
+    # Construct constant n with a sharp negative-tau half-space (MPI-safe along x):
     grid = system.grid
     n_densities = 2 if spin_polarized else 1
     n_r = FieldR(grid, shape_batch=(n_densities,))
@@ -239,6 +245,7 @@ def test_xc_tau_clamp(
     if nx > 1:
         tau_r.data[0, : nx // 2] = -0.02
 
+    # Verify finite energy and zeroed vtau on the clamped negative-tau region:
     n_tilde = ~n_r
     tau_tilde = ~tau_r
     n_tilde.requires_grad_(True, clear=True)

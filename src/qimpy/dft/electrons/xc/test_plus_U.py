@@ -4,11 +4,13 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 import torch
-import torch.distributed as dist
 
-from qimpy import dft, rc
-from qimpy.conftest import check_derivative
-from qimpy.mpi import globalreduce
+from qimpy import dft
+from .conftest import (
+    check_functional_grad_elec,
+    check_functional_grad_geom,
+    randomize_occ_state,
+)
 
 _VARIANTS = [
     "real",
@@ -37,60 +39,14 @@ def test_plus_U_grad_elec(
     plus_U = el.xc.plus_U
     assert plus_U is not None
 
-    n_bands = el.fillings.n_bands
-    assert C0.n_bands() == n_bands
-    dC = el.C.clone()
-    dC.randomize(seed=99)
-
-    def eval_U(
-        C: dft.electrons.Wavefunction, *, requires_grad: bool = False
-    ) -> torch.Tensor:
+    # Check electronic FD derivatives, unoccupied invariance, MPI sync, Hermiticity:
+    def eval_U(C: dft.electrons.Wavefunction, requires_grad: bool) -> torch.Tensor:
         el.C = C
         plus_U.update_density(system)
         plus_U.update_potential(system, requires_grad=requires_grad)
         return system.energy["U"]
 
-    E0 = eval_U(C0, requires_grad=True)
-    HC0 = C0.zeros_like()
-    plus_U.add_hamiltonian(C0, HC0)
-    # Also verify extra unoccupied bands do not alter E0 and C0 is not mutated:
-    C_extra = C0.cat(dC[:, :, :2])
-    E_extra = eval_U(C_extra)
-    assert torch.allclose(E_extra, E0, atol=1e-13)
-    assert C_extra.n_bands() == n_bands + 2
-
-    # Analytic directional derivative: dE = 2 Re sum_{s, k, b} w_{sk} f_{skb} <dC | HC>
-    dE_analytic = 2.0 * float(
-        globalreduce.sum(
-            ((dC ^ HC0).wait().diagonal(dim1=-2, dim2=-1) * wf).real,
-            el.kpoints.group,
-        )
-    )
-
-    # 4th-order finite difference along C0 + t * dC:
-    check_derivative(
-        lambda delta: eval_U(C0 + delta),
-        dC,
-        1e-3,
-        dE_analytic,
-        rtol=1e-9,
-        atol=1e-11,
-    )
-    if rc.n_procs > 1:
-        E_val = float(E0.detach())
-        ref = torch.tensor([E_val], device=rc.device)
-        dist.broadcast(ref, src=0)
-        assert np.isclose(E_val, float(ref.item()), rtol=1e-13, atol=1e-14)
-
-    # Check Hermiticity of H_U at fixed potential (evaluated at C0):
-    eval_U(C0, requires_grad=True)
-    HC0 = C0.zeros_like()
-    HdC = dC.zeros_like()
-    plus_U.add_hamiltonian(C0, HC0)
-    plus_U.add_hamiltonian(dC, HdC)
-    M12 = (dC ^ HC0).wait()
-    M21 = (C0 ^ HdC).wait()
-    assert torch.allclose(M12, M21.adjoint(), atol=1e-12)
+    check_functional_grad_elec(system, plus_U, C0, wf, eval_U)
 
     # Check rho_atom is Hermitian and equivalent atoms satisfy symmetry invariants:
     D_s = system.symmetries.get_spherical_matrices(
@@ -119,68 +75,29 @@ def test_plus_U_grad_geom(
     plus_U = el.xc.plus_U
     assert plus_U is not None
 
-    ions = system.ions
-    lattice = system.lattice
-    ions.positions.requires_grad_(True)
-    ions.positions.grad = torch.zeros_like(ions.positions)
-    lattice.requires_grad_(True, clear=True)
-
-    el.C = C0
-    plus_U.update_density(system)
-    plus_U.update_potential(system)
-    plus_U.accumulate_geometry_grad(system, C0[:, :, : el.fillings.n_bands], wf)
-    assert ions.positions.grad is not None
-    assert lattice.grad is not None
-    tr_U_rho = sum(
-        plus_U._w_spin * float(torch.einsum("samM, saMm ->", U_r, r).real.detach())
-        for r, U_r in zip(plus_U.rho_atom, plus_U.U_rho)
-    )
-
-    if rc.n_procs > 1:
-        for grad in (ions.positions.grad, lattice.grad):
-            grad0 = grad.clone()
-            dist.broadcast(grad0, src=0)
-            assert torch.allclose(grad, grad0, atol=1e-12)
-
-    # Forces vs 4th-order FD:
-    torch.manual_seed(7)
-    dx = torch.randn_like(ions.positions)
-    dE_f_analytic = float((ions.positions.grad.detach() * dx).sum())
-    pos0 = ions.positions.clone()
-
-    def eval_pos(delta: torch.Tensor) -> torch.Tensor:
-        ions.positions.data.copy_(pos0 + delta)
+    # Check fixed-wavefunction forces and stress against 4th-order FD:
+    def eval_U_geom(requires_grad: bool) -> torch.Tensor:
         plus_U._beta_version = -1
         plus_U.update_density(system)
-        plus_U.update_potential(system, requires_grad=False)
+        plus_U.update_potential(system, requires_grad=requires_grad)
         return system.energy["U"]
 
-    check_derivative(eval_pos, dx, 1e-4, dE_f_analytic, rtol=1e-7, atol=1e-9)
-    ions.positions.data.copy_(pos0)
+    def get_tr_U_rho() -> float:
+        return sum(
+            plus_U._w_spin * float(torch.einsum("samM, saMm ->", U_r, r).real.detach())
+            for r, U_r in zip(plus_U.rho_atom, plus_U.U_rho)
+        )
+
+    check_functional_grad_geom(
+        system,
+        plus_U,
+        C0,
+        wf,
+        eval_U_geom,
+        get_tr_U_rho,
+        stress_step=1e-4,
+    )
     plus_U._beta_version = -1
-
-    # Stress vs 4th-order FD (include 1/sqrt(volume) term handled by eig*I in SCF):
-    torch.manual_seed(11)
-    strain = torch.randn_like(lattice.grad)
-    strain = system.symmetries.symmetrize_matrix(0.5 * (strain + strain.T))
-    dRbasis = strain @ lattice.Rbasis
-    dE_s_analytic = float((lattice.grad.detach() * strain).sum()) - tr_U_rho * float(
-        strain.trace()
-    )
-    R0 = lattice.Rbasis.clone()
-
-    def eval_lat(delta: torch.Tensor) -> torch.Tensor:
-        lattice.update(R0 + delta, report_change=False)
-        plus_U._beta_version = -1
-        plus_U.update_density(system)
-        plus_U.update_potential(system, requires_grad=False)
-        return system.energy["U"]
-
-    check_derivative(eval_lat, dRbasis, 1e-4, dE_s_analytic, rtol=1e-7, atol=1e-9)
-    lattice.update(R0, report_change=False)
-    ions.positions.requires_grad_(False)
-    ions.positions.grad = None
-    lattice.requires_grad_(False, clear=True)
 
 
 @pytest.mark.mpi_skip
@@ -230,6 +147,7 @@ def test_plus_U_ibz_vs_full_bz(
         el.diagonalize()
         el.update(sys)
 
+    # Compare IBZ vs full-BZ +U energy and atomic density matrices:
     E_ibz = float(sys_ibz.energy["U"])
     E_full = float(sys_full.energy["U"])
     assert abs(E_ibz) > 1e-4
@@ -297,12 +215,4 @@ def _make_plus_U_state(
         plus_U={"Si s": 0.1, "Si p": 0.15},
     )
     assert system.ions.has_ultrasoft == ultrasoft
-    el = system.electrons
-    C0 = el.C.clone()
-    C0.randomize()
-    rng = torch.Generator().manual_seed(42)
-    el.fillings.f = torch.rand(
-        el.fillings.f.shape, dtype=torch.double, generator=rng
-    ).to(rc.device)
-    wf = el.fillings.f * el.basis.w_sk
-    return system, C0, wf
+    return (system, *randomize_occ_state(system.electrons))
