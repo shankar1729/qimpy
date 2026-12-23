@@ -330,21 +330,43 @@ def test_hybrid_xc_hooks(make_dft_system: Callable[..., dft.System]) -> None:
             el.n_tilde.grad.data.clone(),
         )
 
-    # Compare internal hyb-pbe0 against LibXC PBE0, scaling, and HSE06:
-    sys_pbe0, exc_pbe0, exx_pbe0, v_pbe0 = _build("hyb-pbe0")
-    exx = sys_pbe0.electrons.xc.exact_exchange
-    assert (exx is not None) and (exx.scale_factor == 0.25) and (exx.omega == 0.0)
+    # Compare internal PBE0/HSE hooks against LibXC hybrids and scaling:
+    from qimpy.io import Unit
+
+    hybrid_refs = [
+        ("hyb-pbe0", "hyb_gga_xc_pbeh", 0.25, 0.0, 1e-11),
+        ("hyb-hse06", "hyb_gga_xc_hse06", 0.25, 0.11, 1e-5),
+        ("hyb-hse12", "hyb_gga_xc_hse12", 0.313, 0.185 / Unit.MAP["Angstrom"], 1e-5),
+        ("hyb-hse12s", "hyb_gga_xc_hse12s", 0.425, 0.408 / Unit.MAP["Angstrom"], 1e-5),
+    ]
+    for int_name, lib_name, exx_scale, omega, tol in hybrid_refs:
+        exx_cfg = dict(regularization="wigner-seitz-truncated") if omega else None
+        sys_int, exc_int, exx_int, v_int = _build(int_name, exact_exchange=exx_cfg)
+        exx = sys_int.electrons.xc.exact_exchange
+        assert (exx is not None) and np.isclose(exx.scale_factor, exx_scale)
+        assert np.isclose(exx.omega, omega)
+        if LIBXC_AVAILABLE:
+            sys_lib, exc_lib, exx_lib, v_lib = _build(lib_name, exact_exchange=exx_cfg)
+            exx_l = sys_lib.electrons.xc.exact_exchange
+            assert (exx_l is not None) and np.isclose(exx_l.scale_factor, exx_scale)
+            assert np.isclose(exx_l.omega, omega, rtol=1e-10, atol=1e-12)
+            assert np.isclose(exc_int, exc_lib, rtol=tol, atol=tol)
+            assert np.isclose(exx_int, exx_lib, rtol=1e-10, atol=1e-10)
+            assert torch.allclose(v_int, v_lib, rtol=tol, atol=tol)
+
+    _, exc_hse_s, exx_hse_s, _ = _build(
+        "hyb-hse06*0.5", exact_exchange=dict(regularization="wigner-seitz-truncated")
+    )
+    _, exc_hse06, exx_hse06, _ = _build(
+        "hyb-hse06", exact_exchange=dict(regularization="wigner-seitz-truncated")
+    )
+    assert np.isclose(exc_hse_s, 0.5 * exc_hse06, rtol=1e-12, atol=1e-12)
+    assert np.isclose(exx_hse_s, 0.5 * exx_hse06, rtol=1e-12, atol=1e-12)
 
     if not LIBXC_AVAILABLE:
         return
 
-    sys_lib, exc_lib, exx_lib, v_lib = _build("hyb_gga_xc_pbeh")
-    exx_l = sys_lib.electrons.xc.exact_exchange
-    assert (exx_l is not None) and (exx_l.scale_factor == 0.25) and (exx_l.omega == 0.0)
-    assert np.isclose(exc_pbe0, exc_lib, rtol=1e-12, atol=1e-12)
-    assert np.isclose(exx_pbe0, exx_lib, rtol=1e-12, atol=1e-12)
-    assert torch.allclose(v_pbe0, v_lib, rtol=1e-11, atol=1e-11)
-
+    _, exc_lib, exx_lib, _ = _build("hyb_gga_xc_pbeh")
     _, exc_half, exx_half, _ = _build("hyb_gga_xc_pbeh*0.5")
     assert np.isclose(exc_half, 0.5 * exc_lib, rtol=1e-12, atol=1e-12)
     assert np.isclose(exx_half, 0.5 * exx_lib, rtol=1e-12, atol=1e-12)

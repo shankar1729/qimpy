@@ -26,6 +26,9 @@ _INTERNAL_FUNCTIONALS: list[tuple[str, Functional, str | None]] = [
     ("xc_teter", lda.xc_teter(), None),
     ("x_pbe", gga.x_pbe(False), "XC_GGA_X_PBE"),
     ("x_pbesol", gga.x_pbe(True), "XC_GGA_X_PBE_SOL"),
+    ("x_wpbe_0", gga.x_wpbe(0.0), "XC_GGA_X_WPBEH"),
+    ("x_wpbe", gga.x_wpbe(0.11), "XC_GGA_X_WPBEH"),
+    ("x_wpbe_hse12s", gga.x_wpbe(0.21590430204842398), "XC_GGA_X_WPBEH"),
     ("c_pbe", gga.c_pbe(False), "XC_GGA_C_PBE"),
     ("c_pbesol", gga.c_pbe(True), "XC_GGA_C_PBE_SOL"),
     ("x_tpss", mgga.x_tpss(False), "XC_MGGA_X_TPSS"),
@@ -47,11 +50,17 @@ _FUNC_PARAMS = [
 ]
 
 _LIBXC_PARAMS = [
-    pytest.param(fn, lx_name, pol, id=f"{name}-{'pol' if pol else 'unpol'}")
+    pytest.param(name, fn, lx_name, pol, id=f"{name}-{'pol' if pol else 'unpol'}")
     for name, fn, lx_name in _INTERNAL_FUNCTIONALS
     if lx_name is not None
     for pol in (False, True)
 ]
+
+_LIBXC_EXT_PARAMS = {
+    "x_wpbe_0": [0.0],
+    "x_wpbe": [0.11],
+    "x_wpbe_hse12s": [0.21590430204842398],
+}
 
 
 def _make_inputs(
@@ -124,9 +133,9 @@ def test_functional_gradients(fn: Functional, spin_polarized: bool) -> None:
 
 @pytest.mark.mpi_skip
 @pytest.mark.skipif(not LIBXC_AVAILABLE, reason="pylibxc not available")
-@pytest.mark.parametrize("fn, lx_name, spin_polarized", _LIBXC_PARAMS)
+@pytest.mark.parametrize("name, fn, lx_name, spin_polarized", _LIBXC_PARAMS)
 def test_functional_vs_libxc(
-    fn: Functional, lx_name: str, spin_polarized: bool
+    name: str, fn: Functional, lx_name: str, spin_polarized: bool
 ) -> None:
     """Verify internal XC energies and potentials match Libxc when available."""
 
@@ -139,6 +148,8 @@ def test_functional_vs_libxc(
     lx = pylibxc.LibXCFunctional(
         lx_name, "polarized" if spin_polarized else "unpolarized"
     )
+    if (ext_params := _LIBXC_EXT_PARAMS.get(name)) is not None:
+        lx.set_ext_params(ext_params)
     inp = {"rho": n.detach().cpu().flatten(1).T.contiguous().numpy()}
     if fn.needs_sigma:
         inp["sigma"] = sigma.detach().cpu().flatten(1).T.contiguous().numpy()
@@ -147,28 +158,34 @@ def test_functional_vs_libxc(
     out = lx.compute(inp, do_exc=True, do_vxc=True)
 
     # Verify energy and all partial derivatives match:
+    # (wPBE quadrature matches exact hole integral to ~1e-7; LibXC small-s omega=0
+    # series differs in vsigma by ~2e-6)
+    rtol = 1e-5 if lx_name == "XC_GGA_X_WPBEH" else 1e-11
+    atol = (
+        3e-6 if name == "x_wpbe_0" else (1e-6 if lx_name == "XC_GGA_X_WPBEH" else 1e-12)
+    )
     n_tot = n.sum(0).detach().cpu().flatten().numpy()
     Elx = float(np.sum(out["zk"][:, 0] * n_tot))
-    assert np.isclose(Eq, Elx, rtol=1e-11, atol=1e-12)
+    assert np.isclose(Eq, Elx, rtol=rtol, atol=atol)
     assert np.allclose(
         nq.grad.detach().cpu().numpy(),
         out["vrho"].T.reshape(n.shape),
-        rtol=1e-11,
-        atol=1e-12,
+        rtol=rtol,
+        atol=atol,
     )
     if fn.needs_sigma:
         assert np.allclose(
             sq.grad.detach().cpu().numpy(),
             out["vsigma"].T.reshape(sigma.shape),
-            rtol=1e-11,
-            atol=1e-12,
+            rtol=rtol,
+            atol=atol,
         )
     if fn.needs_tau:
         assert np.allclose(
             tq.grad.detach().cpu().numpy(),
             out["vtau"].T.reshape(tau.shape),
-            rtol=1e-11,
-            atol=1e-12,
+            rtol=rtol,
+            atol=atol,
         )
 
 

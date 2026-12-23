@@ -6,7 +6,7 @@ import torch.distributed as dist
 
 from qimpy import log, rc, TreeNode, dft
 from qimpy.profiler import StopWatch
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath, CheckpointContext, Unit
 from qimpy.grid import FieldH, FieldR
 from qimpy.dft.ions import Ions
 from qimpy.symmetries import Symmetries
@@ -99,8 +99,11 @@ class XC(TreeNode):
             if key == "hartree_fock":
                 a_xx, omega_xx = combine_exx(a_xx, omega_xx, scale_factor, 0.0)
                 continue
-            if key == "hyb_pbe0":
-                a_xx, omega_xx = combine_exx(a_xx, omega_xx, 0.25 * scale_factor, 0.0)
+            if key in _INTERNAL_HYBRIDS:
+                a_hyb, omega_hyb = _INTERNAL_HYBRIDS[key]
+                a_xx, omega_xx = combine_exx(
+                    a_xx, omega_xx, a_hyb * scale_factor, omega_hyb
+                )
             for func in _get_functionals(func_name, scale_factor):
                 if isinstance(func, Functional):
                     self._functionals.append(func)
@@ -348,6 +351,13 @@ class XC(TreeNode):
             system.lattice.grad += torch.eye(3, device=rc.device) * system.energy["Exc"]
 
 
+_INTERNAL_HYBRIDS: dict[str, tuple[float, float]] = {
+    "hyb_pbe0": (0.25, 0.0),
+    "hyb_hse06": (0.25, 0.11),
+    "hyb_hse12": (0.313, 0.185 / Unit.MAP["Angstrom"]),
+    "hyb_hse12s": (0.425, 0.408 / Unit.MAP["Angstrom"]),
+}
+
 INTERNAL_FUNCTIONAL_NAMES = {
     "lda_pz",
     "lda_pw",
@@ -361,8 +371,8 @@ INTERNAL_FUNCTIONAL_NAMES = {
     "mgga_scan",
     "mgga_rscan",
     "mgga_r2scan",
-    "hyb_pbe0",
     "hartree_fock",
+    *_INTERNAL_HYBRIDS,
 }
 
 
@@ -431,11 +441,19 @@ def _get_functionals(name: str, scale_factor: float) -> list[Functional | str]:
                 mgga.x_scan(variant=variant, scale_factor=scale_factor),
                 mgga.c_scan(variant=variant, scale_factor=scale_factor),
             ]
-        elif key == "hyb_pbe0":
-            return [
-                gga.x_pbe(scale_factor=0.75 * scale_factor, sol=False),
-                gga.c_pbe(scale_factor=scale_factor, sol=False),
-            ]
+        elif key in _INTERNAL_HYBRIDS:
+            a_hyb, omega_hyb = _INTERNAL_HYBRIDS[key]
+            x_terms = (
+                [
+                    gga.x_wpbe(omega=0.0, scale_factor=scale_factor),
+                    gga.x_wpbe(omega=omega_hyb, scale_factor=-a_hyb * scale_factor),
+                ]
+                if omega_hyb
+                else [
+                    gga.x_pbe(scale_factor=(1.0 - a_hyb) * scale_factor, sol=False),
+                ]
+            )
+            return [*x_terms, gga.c_pbe(scale_factor=scale_factor, sol=False)]
     else:
         # Check LibXC functionals:
         libxc_names = get_libxc_functional_names()
