@@ -340,13 +340,12 @@ def test_hybrid_xc_hooks(make_dft_system: Callable[..., dft.System]) -> None:
         ("hyb-hse12s", "hyb_gga_xc_hse12s", 0.425, 0.408 / Unit.MAP["Angstrom"], 1e-5),
     ]
     for int_name, lib_name, exx_scale, omega, tol in hybrid_refs:
-        exx_cfg = dict(regularization="wigner-seitz-truncated") if omega else None
-        sys_int, exc_int, exx_int, v_int = _build(int_name, exact_exchange=exx_cfg)
+        sys_int, exc_int, exx_int, v_int = _build(int_name)
         exx = sys_int.electrons.xc.exact_exchange
         assert (exx is not None) and np.isclose(exx.scale_factor, exx_scale)
         assert np.isclose(exx.omega, omega)
         if LIBXC_AVAILABLE:
-            sys_lib, exc_lib, exx_lib, v_lib = _build(lib_name, exact_exchange=exx_cfg)
+            sys_lib, exc_lib, exx_lib, v_lib = _build(lib_name)
             exx_l = sys_lib.electrons.xc.exact_exchange
             assert (exx_l is not None) and np.isclose(exx_l.scale_factor, exx_scale)
             assert np.isclose(exx_l.omega, omega, rtol=1e-10, atol=1e-12)
@@ -354,12 +353,8 @@ def test_hybrid_xc_hooks(make_dft_system: Callable[..., dft.System]) -> None:
             assert np.isclose(exx_int, exx_lib, rtol=1e-10, atol=1e-10)
             assert torch.allclose(v_int, v_lib, rtol=tol, atol=tol)
 
-    _, exc_hse_s, exx_hse_s, _ = _build(
-        "hyb-hse06*0.5", exact_exchange=dict(regularization="wigner-seitz-truncated")
-    )
-    _, exc_hse06, exx_hse06, _ = _build(
-        "hyb-hse06", exact_exchange=dict(regularization="wigner-seitz-truncated")
-    )
+    _, exc_hse_s, exx_hse_s, _ = _build("hyb-hse06*0.5")
+    _, exc_hse06, exx_hse06, _ = _build("hyb-hse06")
     assert np.isclose(exc_hse_s, 0.5 * exc_hse06, rtol=1e-12, atol=1e-12)
     assert np.isclose(exx_hse_s, 0.5 * exx_hse06, rtol=1e-12, atol=1e-12)
 
@@ -371,17 +366,17 @@ def test_hybrid_xc_hooks(make_dft_system: Callable[..., dft.System]) -> None:
     assert np.isclose(exc_half, 0.5 * exc_lib, rtol=1e-12, atol=1e-12)
     assert np.isclose(exx_half, 0.5 * exx_lib, rtol=1e-12, atol=1e-12)
 
-    sys_hse, _, _, _ = _build(
-        "hyb_gga_xc_hse06", exact_exchange=dict(regularization="wigner-seitz-truncated")
-    )
+    sys_hse, _, _, _ = _build("hyb_gga_xc_hse06")
     exx_hse = sys_hse.electrons.xc.exact_exchange
     assert (exx_hse is not None) and (exx_hse.scale_factor == 0.25)
     assert np.isclose(exx_hse.omega, 0.11)
 
-    # Reject unsupported CAM hybrids, duplicate YAML EXX overrides, and multi-hybrids:
+    # Reject unsupported CAM hybrids, screened spherical, duplicate overrides, multi-hybrids:
     for bad_func in ("hyb_gga_xc_cam_b3lyp", "hyb_gga_xc_camy_b3lyp"):
         with pytest.raises(NotImplementedError):
             _build(bad_func)
+    with pytest.raises(NotImplementedError, match="wigner-seitz-truncated"):
+        _build("hyb-hse06", exact_exchange=dict(regularization="spherical-truncated"))
     for bad_cfg in (dict(omega=0.2), dict(scale_factor=0.5)):
         with pytest.raises(TypeError):
             _build("hyb_gga_xc_hse06", exact_exchange=bad_cfg)

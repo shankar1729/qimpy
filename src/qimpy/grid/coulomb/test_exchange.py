@@ -66,9 +66,11 @@ def test_exchange_kernel_spherical() -> None:
     )
     assert torch.allclose(got_new, ref_new, rtol=1e-12, atol=1e-12)
 
-    # Reject invalid regularization or unsupported non-3D combinations:
+    # Reject invalid regularization, screened spherical, or unsupported non-3D cases:
     with pytest.raises(ValueError):
         ExchangeKernel(grid=grid, regularization="unknown")  # type: ignore[arg-type]
+    with pytest.raises(NotImplementedError, match="wigner-seitz-truncated"):
+        exx_k.get_kernel(omega=0.11)
 
     lat_iso = Lattice(
         Rbasis=torch.diag(

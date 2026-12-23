@@ -18,8 +18,8 @@ from ._slab import EwaldSlab, KernelSlab
 from ._wire import EwaldWire, KernelCylindrical, KernelWire
 
 Regularization = Literal[
-    "spherical-truncated",
     "wigner-seitz-truncated",
+    "spherical-truncated",
     "auxiliary-function",
     "probe-charge-ewald",
     "none",
@@ -50,7 +50,7 @@ class ExchangeKernel:
         *,
         grid: Grid,
         k_size: Sequence[int] = (1, 1, 1),
-        regularization: Regularization = "spherical-truncated",
+        regularization: Regularization = "wigner-seitz-truncated",
         omega: float = 0.0,
         embed: bool = False,
         analytic: bool = False,

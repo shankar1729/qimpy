@@ -35,7 +35,7 @@ class ExactExchange(TreeNode):
         scale_factor: float = 0.0,
         f_cut: float = 1.0e-6,
         fft_block_size: int = 0,
-        regularization: Regularization = "spherical-truncated",
+        regularization: Regularization = "wigner-seitz-truncated",
         omega: float = 0.0,
         use_ace: bool = True,
         checkpoint_in: CheckpointPath = CheckpointPath(),
@@ -434,7 +434,7 @@ class Occupied:
         system: dft.System,
         prev_occupied: Occupied | None = None,
         *,
-        regularization: Regularization = "spherical-truncated",
+        regularization: Regularization = "wigner-seitz-truncated",
         omega: float = 0.0,
     ) -> None:
         """Initialize from `system`, re-using `prev_occupied` wherever possible."""

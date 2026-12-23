@@ -230,7 +230,10 @@ class KernelSpherical(KernelCached):
         need_stress: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if omega:
-            raise NotImplementedError("Screened spherical exchange kernel")
+            raise NotImplementedError(
+                "Screened spherical-truncated exchange kernel is not implemented; "
+                "use 'wigner-seitz-truncated' instead."
+            )
         radius = self.radius
         q_vec = self._get_q_vectors(dk_tensor, is_complex)
         q = q_vec.norm(dim=-1)
