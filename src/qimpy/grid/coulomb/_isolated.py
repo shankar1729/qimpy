@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections.abc import Sequence
+from typing import NamedTuple
 import math
 
 import numpy as np
@@ -19,9 +20,11 @@ class KernelIsolated(KernelCached):
     _ws_super: WignerSeitz
     _r_in_super: float
     _sigma_opt: float
+    _m_fft_cache: dict[float, tuple[torch.Tensor, torch.Tensor | None]]
 
     def __init__(self, grid: Grid, *, k_size: Sequence[int] = (1, 1, 1)) -> None:
         self.k_size = (int(k_size[0]), int(k_size[1]), int(k_size[2]))
+        self._m_fft_cache = {}
         super().__init__(grid)
         self._sync_cache()
         log.info(
@@ -41,6 +44,7 @@ class KernelIsolated(KernelCached):
         self._ws_super = ws_super
         self._r_in_super = r_in_super
         self._sigma_opt = float(np.sqrt(r_in_super / Gnyq))
+        self._m_fft_cache.clear()
 
     def _compute(
         self,
@@ -51,11 +55,6 @@ class KernelIsolated(KernelCached):
         need_stress: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         assert is_complex or (dk_tensor is None)
-        grid = self.grid
-        lattice = grid.lattice
-        Rbasis = lattice.Rbasis
-        volume = lattice.volume
-
         sigma = self._sigma_opt
         eta = np.sqrt(0.5) / sigma
         skip_real = bool(omega and (omega >= eta) and (omega * self._r_in_super > 6.5))
@@ -66,91 +65,39 @@ class KernelIsolated(KernelCached):
         kernel_real_tilde: torch.Tensor | None = None
         stress_tilde: torch.Tensor | None = None
         if not skip_real:
-            FieldSpace = FieldC if is_complex else FieldR
-            dtype_r = torch.cdouble if (dk_tensor is not None) else torch.double
-            grid_shape_t = torch.tensor(
-                grid.shape, dtype=torch.double, device=rc.device
-            )
-            x_unit = (grid.get_mesh("R") / grid_shape_t).reshape(-1, 3)
-            n_unit = x_unit.shape[0]
-            m_axes = [
-                torch.arange(nk, dtype=torch.double, device=rc.device)
-                for nk in self.k_size
-            ]
-            m_all = torch.stack(torch.meshgrid(*m_axes, indexing="ij"), dim=-1).reshape(
-                -1, 3
-            )
-            q_cart = (dk_tensor @ lattice.Gbasis.T) if (dk_tensor is not None) else None
-
-            k_unit = torch.zeros(n_unit, dtype=dtype_r, device=rc.device)
-            s_unit = (
-                torch.zeros((n_unit, 3, 3), dtype=dtype_r, device=rc.device)
-                if need_stress
-                else None
-            )
-            chunk_m = max(1, 2_000_000 // max(1, n_unit))
-            for i_start in range(0, m_all.shape[0], chunk_m):
-                m_chunk = m_all[i_start : i_start + chunk_m]
-                r_shifted = (x_unit[:, None, :] + m_chunk[None, :, :]) @ Rbasis.T
-                r_ws, bdy_idx, r_bdy, w_bdy = self._ws_super.wrap_symmetrized(r_shifted)
-                r = r_ws.norm(dim=-1)
-                val = eta * special.erf_by_x(eta * r)
-                if omega:
-                    val = val - omega * special.erf_by_x(omega * r)
-                val *= volume
-                if q_cart is not None:
-                    phase = torch.exp((-1j) * (r_ws @ q_cart))
-                    term = val * phase
-                else:
-                    phase = None
-                    term = val
-
-                if (bdy_idx is not None) and (q_cart is not None):
-                    assert (r_bdy is not None) and (w_bdy is not None)
-                    phase_b = torch.exp((-1j) * (r_bdy @ q_cart))
-                    val_b = val.reshape(-1)[bdy_idx]
-                    term_flat = term.reshape(-1).clone()
-                    term_flat[bdy_idx] = val_b * (w_bdy * phase_b).sum(dim=-1)
-                    term = term_flat.view_as(term)
-                else:
-                    phase_b = None
-                k_unit += term.sum(dim=-1)
-
-                if need_stress:
-                    assert s_unit is not None
-                    prime = (eta**3) * special.erf_by_x_prime_by_x(eta * r)
-                    if omega:
-                        prime = prime - (omega**3) * special.erf_by_x_prime_by_x(
-                            omega * r
-                        )
-                    prime *= volume
-                    s_term = torch.einsum("..., ...a, ...b -> ...ab", prime, r_ws, r_ws)
-                    if phase is not None:
-                        s_term = s_term * phase[..., None, None]
-                    if bdy_idx is not None:
-                        assert (r_bdy is not None) and (w_bdy is not None)
-                        w_p = (w_bdy * phase_b) if (phase_b is not None) else w_bdy
-                        prime_b = prime.reshape(-1)[bdy_idx]
-                        r_bdy_w = r_bdy.to(w_p.dtype)
-                        rr_b = prime_b[:, None, None] * torch.einsum(
-                            "ns, nsa, nsb -> nab", w_p, r_bdy_w, r_bdy_w
-                        )
-                        s_flat = s_term.reshape(-1, 3, 3).clone()
-                        s_flat[bdy_idx] = rr_b
-                        s_term = s_flat.view_as(s_term)
-                    s_unit += s_term.sum(dim=1)
-
-            k_data = k_unit.view(grid.shapeR_mine)
-            if is_complex and (not k_data.is_complex()):
-                k_data = k_data.to(torch.cdouble)
-            kernel_real_tilde = (~FieldSpace(grid, data=k_data)).data.real
-            if need_stress:
-                assert s_unit is not None
-                s_data = s_unit.view(*grid.shapeR_mine, 3, 3).movedim((-2, -1), (0, 1))
-                if is_complex and (not s_data.is_complex()):
-                    s_data = s_data.to(torch.cdouble)
-                stress_tilde = (~FieldSpace(grid, data=s_data)).data.real
-                stress_tilde.diagonal(dim1=0, dim2=1).add_(kernel_real_tilde[..., None])
+            if dk_tensor is None:
+                d_index = (0, 0, 0)
+                is_commensurate = True
+            else:
+                k_size_t = torch.tensor(
+                    self.k_size, dtype=torch.double, device=rc.device
+                )
+                d_float = dk_tensor * k_size_t
+                d_round = d_float.round()
+                is_commensurate = bool((d_float - d_round).abs().max().item() < 1.0e-8)
+                d_index = (
+                    int(d_round[0].item()) % self.k_size[0],
+                    int(d_round[1].item()) % self.k_size[1],
+                    int(d_round[2].item()) % self.k_size[2],
+                )
+            if is_commensurate:
+                kernel_real_tilde, stress_tilde = self._compute_real_commensurate(
+                    is_complex=is_complex,
+                    dk_tensor=dk_tensor,
+                    d_index=d_index,
+                    eta=eta,
+                    omega=omega,
+                    need_stress=need_stress,
+                )
+            else:
+                assert dk_tensor is not None
+                kernel_real_tilde, stress_tilde = self._compute_real_direct(
+                    is_complex=is_complex,
+                    dk_tensor=dk_tensor,
+                    eta=eta,
+                    omega=omega,
+                    need_stress=need_stress,
+                )
 
         # Reciprocal space part:
         q_vec = self._get_q_vectors(dk_tensor, is_complex)
@@ -173,6 +120,226 @@ class KernelIsolated(KernelCached):
             else stress_recip
         )
         return kernel, stress_kernel
+
+    def _compute_real_commensurate(
+        self,
+        *,
+        is_complex: bool,
+        dk_tensor: torch.Tensor | None,
+        d_index: tuple[int, int, int],
+        eta: float,
+        omega: float,
+        need_stress: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Compute real-space Ewald kernel (and stress) for commensurate `delta_k`."""
+        grid = self.grid
+        FieldSpace = FieldC if is_complex else FieldR
+        k_m_fft, s_m_fft = self._get_m_fft(omega, eta, need_stress)
+        k_data = _eval_m_fft(k_m_fft, d_index, self.k_size)
+        if dk_tensor is not None:
+            grid_shape_t = torch.tensor(
+                grid.shape, dtype=torch.double, device=rc.device
+            )
+            x_unit = grid.get_mesh("R") / grid_shape_t
+            phase_x = torch.exp((-2j * np.pi) * (x_unit @ dk_tensor))
+            k_data = k_data * phase_x
+        else:
+            phase_x = None
+            k_data = k_data.real
+        if is_complex and (not k_data.is_complex()):
+            k_data = k_data.to(torch.cdouble)
+        kernel_real_tilde = (~FieldSpace(grid, data=k_data)).data.real
+
+        if not need_stress:
+            return kernel_real_tilde, None
+
+        assert s_m_fft is not None
+        s_packed = _eval_m_fft(s_m_fft, d_index, self.k_size)
+        if phase_x is not None:
+            s_packed = s_packed * phase_x[..., None]
+        else:
+            s_packed = s_packed.real
+        unpack = torch.tensor(_SYMM_UNPACK, device=rc.device)
+        s_data = s_packed.movedim(-1, 0)[unpack]
+        if is_complex and (not s_data.is_complex()):
+            s_data = s_data.to(torch.cdouble)
+        stress_tilde = (~FieldSpace(grid, data=s_data)).data.real
+        stress_tilde.diagonal(dim1=0, dim2=1).add_(kernel_real_tilde[..., None])
+        return kernel_real_tilde, stress_tilde
+
+    def _get_m_fft(
+        self, omega: float, eta: float, need_stress: bool
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return (and cache) `rfftn` over supercell indices `m` for commensurate `delta_k`."""
+        cached = self._m_fft_cache.get(omega)
+        if (cached is not None) and ((not need_stress) or (cached[1] is not None)):
+            return cached
+
+        grid = self.grid
+        x_unit, m_all = _supercell_mesh(grid, self.k_size)
+        n_unit, n_k = x_unit.shape[0], m_all.shape[0]
+        k_real = (
+            torch.empty((n_unit, n_k), dtype=torch.double, device=rc.device)
+            if (cached is None)
+            else None
+        )
+        s_real = (
+            torch.empty((n_unit, 6, n_k), dtype=torch.double, device=rc.device)
+            if need_stress
+            else None
+        )
+        chunk_m = max(1, 2_000_000 // max(1, n_unit))
+        for i_start in range(0, n_k, chunk_m):
+            m_chunk = m_all[i_start : i_start + chunk_m]
+            chunk = self._eval_real_chunk(
+                x_unit,
+                m_chunk,
+                eta,
+                omega,
+                need_k=(k_real is not None),
+                need_stress=need_stress,
+            )
+            if k_real is not None:
+                assert chunk.val is not None
+                k_real[:, i_start : i_start + len(m_chunk)] = chunk.val
+            if s_real is not None:
+                assert chunk.prime is not None
+                r_ws_flat = chunk.r_ws.reshape(-1, 3)
+                rr_flat = r_ws_flat[:, _SYMM_I] * r_ws_flat[:, _SYMM_J]
+                if chunk.bdy_idx is not None:
+                    assert (chunk.r_bdy is not None) and (chunk.w_bdy is not None)
+                    rr_bdy = chunk.r_bdy[:, :, _SYMM_I] * chunk.r_bdy[:, :, _SYMM_J]
+                    rr_flat[chunk.bdy_idx] = (chunk.w_bdy[:, :, None] * rr_bdy).sum(
+                        dim=1
+                    )
+                s_chunk = (chunk.prime.reshape(-1, 1) * rr_flat).view(
+                    n_unit, len(m_chunk), 6
+                )
+                s_real[:, :, i_start : i_start + len(m_chunk)] = s_chunk.movedim(1, 2)
+
+        if k_real is not None:
+            k_m_fft = torch.fft.rfftn(
+                k_real.view(*grid.shapeR_mine, *self.k_size), dim=(-3, -2, -1)
+            )
+            del k_real
+        else:
+            assert cached is not None
+            k_m_fft = cached[0]
+        if s_real is not None:
+            s_m_fft = torch.fft.rfftn(
+                s_real.view(*grid.shapeR_mine, 6, *self.k_size), dim=(-3, -2, -1)
+            )
+            del s_real
+        else:
+            s_m_fft = None if (cached is None) else cached[1]
+        self._m_fft_cache[omega] = (k_m_fft, s_m_fft)
+        return k_m_fft, s_m_fft
+
+    def _compute_real_direct(
+        self,
+        *,
+        is_complex: bool,
+        dk_tensor: torch.Tensor,
+        eta: float,
+        omega: float,
+        need_stress: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Compute real-space Ewald kernel directly for non-commensurate `delta_k`."""
+        grid = self.grid
+        FieldSpace = FieldC if is_complex else FieldR
+        x_unit, m_all = _supercell_mesh(grid, self.k_size)
+        n_unit = x_unit.shape[0]
+        q_cart = dk_tensor @ grid.lattice.Gbasis.T
+
+        k_unit = torch.zeros(n_unit, dtype=torch.cdouble, device=rc.device)
+        s_unit = (
+            torch.zeros((n_unit, 3, 3), dtype=torch.cdouble, device=rc.device)
+            if need_stress
+            else None
+        )
+        chunk_m = max(1, 2_000_000 // max(1, n_unit))
+        for i_start in range(0, m_all.shape[0], chunk_m):
+            m_chunk = m_all[i_start : i_start + chunk_m]
+            chunk = self._eval_real_chunk(
+                x_unit, m_chunk, eta, omega, need_k=True, need_stress=need_stress
+            )
+            assert chunk.val is not None
+            phase = torch.exp((-1j) * (chunk.r_ws @ q_cart))
+            term = chunk.val * phase
+            if chunk.bdy_idx is not None:
+                assert (chunk.r_bdy is not None) and (chunk.w_bdy is not None)
+                phase_b = torch.exp((-1j) * (chunk.r_bdy @ q_cart))
+                val_b = chunk.val.reshape(-1)[chunk.bdy_idx]
+                term_flat = term.reshape(-1).clone()
+                term_flat[chunk.bdy_idx] = val_b * (chunk.w_bdy * phase_b).sum(dim=-1)
+                term = term_flat.view_as(term)
+            else:
+                phase_b = None
+            k_unit += term.sum(dim=-1)
+
+            if need_stress:
+                assert (s_unit is not None) and (chunk.prime is not None)
+                s_term = (
+                    torch.einsum(
+                        "..., ...a, ...b -> ...ab", chunk.prime, chunk.r_ws, chunk.r_ws
+                    )
+                    * phase[..., None, None]
+                )
+                if chunk.bdy_idx is not None:
+                    assert (
+                        (chunk.r_bdy is not None)
+                        and (chunk.w_bdy is not None)
+                        and (phase_b is not None)
+                    )
+                    w_p = chunk.w_bdy * phase_b
+                    prime_b = chunk.prime.reshape(-1)[chunk.bdy_idx]
+                    r_bdy_w = chunk.r_bdy.to(w_p.dtype)
+                    rr_b = prime_b[:, None, None] * torch.einsum(
+                        "ns, nsa, nsb -> nab", w_p, r_bdy_w, r_bdy_w
+                    )
+                    s_flat = s_term.reshape(-1, 3, 3).clone()
+                    s_flat[chunk.bdy_idx] = rr_b
+                    s_term = s_flat.view_as(s_term)
+                s_unit += s_term.sum(dim=1)
+
+        k_data = k_unit.view(grid.shapeR_mine)
+        kernel_real_tilde = (~FieldSpace(grid, data=k_data)).data.real
+        if not need_stress:
+            return kernel_real_tilde, None
+        assert s_unit is not None
+        s_data = s_unit.view(*grid.shapeR_mine, 3, 3).movedim((-2, -1), (0, 1))
+        stress_tilde = (~FieldSpace(grid, data=s_data)).data.real
+        stress_tilde.diagonal(dim1=0, dim2=1).add_(kernel_real_tilde[..., None])
+        return kernel_real_tilde, stress_tilde
+
+    def _eval_real_chunk(
+        self,
+        x_unit: torch.Tensor,
+        m_chunk: torch.Tensor,
+        eta: float,
+        omega: float,
+        *,
+        need_k: bool,
+        need_stress: bool,
+    ) -> _RealChunk:
+        """Evaluate Wigner-Seitz wrapped points and short-range values for one `m` chunk."""
+        lattice = self.grid.lattice
+        r_shifted = (x_unit[:, None, :] + m_chunk[None, :, :]) @ lattice.Rbasis.T
+        r_ws, bdy_idx, r_bdy, w_bdy = self._ws_super.wrap_symmetrized(r_shifted)
+        r = r_ws.norm(dim=-1)
+        val: torch.Tensor | None = None
+        if need_k:
+            val = eta * special.erf_by_x(eta * r)
+            if omega:
+                val = val - omega * special.erf_by_x(omega * r)
+            val *= lattice.volume
+        prime: torch.Tensor | None = None
+        if need_stress:
+            prime = (eta**3) * special.erf_by_x_prime_by_x(eta * r)
+            if omega:
+                prime = prime - (omega**3) * special.erf_by_x_prime_by_x(omega * r)
+            prime *= lattice.volume
+        return _RealChunk(r_ws, bdy_idx, r_bdy, w_bdy, val, prime)
 
 
 class KernelSpherical(KernelCached):
@@ -288,3 +455,43 @@ class EwaldIsolated:
             stress = 0.5 * torch.einsum("ij, ija, ijb -> ab", ZZ_by_r3, r_vec, r_vec)
             lattice.grad -= stress
         return E
+
+
+# ---------- Supercell / Wigner-Seitz real-space helpers ----------
+
+_SYMM_I = (0, 1, 2, 0, 0, 1)
+_SYMM_J = (0, 1, 2, 1, 2, 2)
+_SYMM_UNPACK = ((0, 3, 4), (3, 1, 5), (4, 5, 2))
+
+
+class _RealChunk(NamedTuple):
+    """Wrapped supercell coordinates, boundary ties, and short-range values."""
+
+    r_ws: torch.Tensor
+    bdy_idx: torch.Tensor | None
+    r_bdy: torch.Tensor | None
+    w_bdy: torch.Tensor | None
+    val: torch.Tensor | None
+    prime: torch.Tensor | None
+
+
+def _supercell_mesh(
+    grid: Grid, k_size: tuple[int, int, int]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return unit-cell real-space mesh `(n_unit, 3)` and supercell shifts `(n_k, 3)`."""
+    grid_shape_t = torch.tensor(grid.shape, dtype=torch.double, device=rc.device)
+    x_unit = (grid.get_mesh("R") / grid_shape_t).reshape(-1, 3)
+    m_axes = [torch.arange(nk, dtype=torch.double, device=rc.device) for nk in k_size]
+    m_all = torch.stack(torch.meshgrid(*m_axes, indexing="ij"), dim=-1).reshape(-1, 3)
+    return x_unit, m_all
+
+
+def _eval_m_fft(
+    m_fft: torch.Tensor, d: tuple[int, int, int], k_size: tuple[int, int, int]
+) -> torch.Tensor:
+    """Extract Fourier mode `d` from `rfftn` over the last 3 `k_size` axes."""
+    d0, d1, d2 = d
+    nk0, nk1, nk2 = k_size
+    if d2 <= nk2 // 2:
+        return m_fft[..., d0, d1, d2]
+    return m_fft[..., (-d0) % nk0, (-d1) % nk1, nk2 - d2].conj()

@@ -237,6 +237,49 @@ def test_exchange_kernel_wigner_seitz(omega: float) -> None:
         e_got = float((n1 ^ exx_k(n2, dk_tup)).real)
         assert np.isclose(e_got, e_ref, rtol=1e-12, atol=1e-12)
 
+    # Verify commensurate m-FFT (including conjugate half-rfft and G0 shifts) matches direct path:
+    lattice_3 = Lattice(
+        Rbasis=torch.diag(
+            torch.tensor([6.0, 6.0, 6.0], dtype=torch.double, device=rc.device)
+        ),
+        periodic=(True, True, True),
+    )
+    grid_3 = Grid(
+        lattice=lattice_3,
+        symmetries=Symmetries(lattice=lattice_3, override="identity"),
+        shape=(8, 8, 8),
+        group=None,
+    )
+    ker_3 = KernelIsolated(grid_3, k_size=(3, 3, 4))
+    eta = np.sqrt(0.5) / ker_3._sigma_opt
+    for dk_t in (
+        torch.tensor([2.0 / 3, 2.0 / 3, 0.75], dtype=torch.double, device=rc.device),
+        torch.tensor(
+            [-1.0 / 3, 1.0 + 1.0 / 3, -0.25], dtype=torch.double, device=rc.device
+        ),
+    ):
+        k_cached = ker_3.get_kernel(is_complex=True, delta_k=dk_t, omega=omega)
+        s_cached = ker_3.get_stress_kernel(is_complex=True, delta_k=dk_t, omega=omega)
+        assert k_cached.shape == s_cached.shape[2:]
+        k_d, s_d = ker_3._compute_real_direct(
+            is_complex=True, dk_tensor=dk_t, eta=eta, omega=omega, need_stress=True
+        )
+        k_c, s_c = ker_3._compute_real_commensurate(
+            is_complex=True,
+            dk_tensor=dk_t,
+            d_index=(
+                int((dk_t[0] * 3).round().item()) % 3,
+                int((dk_t[1] * 3).round().item()) % 3,
+                int((dk_t[2] * 4).round().item()) % 4,
+            ),
+            eta=eta,
+            omega=omega,
+            need_stress=True,
+        )
+        assert torch.allclose(k_c, k_d, rtol=1e-12, atol=1e-12)
+        assert (s_c is not None) and (s_d is not None)
+        assert torch.allclose(s_c, s_d, rtol=1e-12, atol=1e-12)
+
     # Updating lattice in place must invalidate cached kernels:
     lattice.update(1.1 * lattice.Rbasis, report_change=False)
     dk = torch.tensor([0.25, -0.15, 0.1], dtype=torch.double, device=rc.device)
@@ -268,9 +311,10 @@ def test_exchange_kernel_wigner_seitz(omega: float) -> None:
     ("is_complex", "delta_k", "omega"),
     [
         (False, None, 0.0),
+        (True, (0.5, 0.0, 0.0), 0.11),
         (True, (0.25, 0.25, 0.0), 0.2),
     ],
-    ids=["FieldR-unscreened", "FieldC-dk-screened"],
+    ids=["FieldR-unscreened", "FieldC-commensurate", "FieldC-dk-screened"],
 )
 def test_exchange_kernel_wigner_seitz_stress(
     is_complex: bool, delta_k: tuple[float, float, float] | None, omega: float

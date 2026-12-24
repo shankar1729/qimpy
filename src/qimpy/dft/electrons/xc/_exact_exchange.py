@@ -13,7 +13,7 @@ from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.lattice import Kmesh
 from qimpy.math import abs_squared, dagger
 from qimpy.mpi import ProcessGrid, get_block_slices, globalreduce
-from qimpy.profiler import stopwatch
+from qimpy.profiler import stopwatch, StopWatch
 from .. import Wavefunction, WavefunctionTransform
 
 
@@ -92,7 +92,6 @@ class ExactExchange(TreeNode):
             return ["f_cut", "fft_block_size", "regularization", "use_ace"]
         return []
 
-    @stopwatch
     def update_ace(self, system: dft.System) -> None:
         """Build ACE projector representation for current `(C, fillings)`."""
         if not self.scale_factor:
@@ -107,6 +106,7 @@ class ExactExchange(TreeNode):
         )
         W = el.C.zeros_like()
         self._apply(el.C, f=None, accumulate_HC=W, scale_factor=-1.0)
+        watch = StopWatch("ExactExchange.ace_build")
         M = (el.C ^ W).wait()
         M = 0.5 * (M + dagger(M))
         eigs, V = torch.linalg.eigh(M)
@@ -115,6 +115,7 @@ class ExactExchange(TreeNode):
         M_inv_sqrt = V @ (inv_sqrt[..., None] * dagger(V))
         self.ace = W @ M_inv_sqrt
         self.ace.constrain()
+        watch.stop()
 
     def clear_ace(self) -> None:
         """Disable cached ACE projector representation."""
@@ -133,7 +134,6 @@ class ExactExchange(TreeNode):
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
         pass
 
-    @stopwatch
     def update_energy(self, system: dft.System) -> None:
         """Compute exact-exchange energy `EXX` from cached `(C_occ, f_occ)` or ACE."""
         if not self.scale_factor:
@@ -141,6 +141,7 @@ class ExactExchange(TreeNode):
         assert hasattr(self, "occupied")
         el = system.electrons
         if (self.ace is not None) and (el.C.basis is self.ace.basis):
+            watch = StopWatch("ExactExchange.ace_energy")
             C_occ = el.C[:, :, : el.fillings.n_bands]
             Z = (self.ace ^ C_occ).wait()
             EXX = (
@@ -151,11 +152,11 @@ class ExactExchange(TreeNode):
                     el.kpoints.group,
                 )
             )
+            watch.stop()
         else:
             EXX, _ = self._apply(self.occupied.C, f=self.occupied.f, accumulate_HC=None)
         system.energy["EXX"] = EXX.detach()
 
-    @stopwatch
     def add_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
         """Apply exact-exchange Hamiltonian to `C`, accumulating into `HC`."""
         if not self.scale_factor:
@@ -165,6 +166,7 @@ class ExactExchange(TreeNode):
         else:
             self._apply(C, f=None, accumulate_HC=HC)
 
+    @stopwatch(name="ExactExchange.ace_hamiltonian")
     def _add_ace_hamiltonian(self, C: Wavefunction, HC: Wavefunction) -> None:
         """Apply frozen ACE projector Hamiltonian `-scale_factor * |zeta><zeta| C`."""
         assert self.ace is not None
@@ -176,7 +178,6 @@ class ExactExchange(TreeNode):
         else:
             HC -= self.scale_factor * (self.ace @ (self.ace ^ C).wait())
 
-    @stopwatch
     def accumulate_geometry_grad(
         self, system: dft.System, C_occ: Wavefunction, wf: torch.Tensor
     ) -> None:
@@ -208,6 +209,7 @@ class ExactExchange(TreeNode):
         Within the implementation below, quantities for the mesh version are suffixed
         by `_occ`, while quantities corresponding to C and f above are unsuffixed.
         """
+        watch = StopWatch(f"ExactExchange.apply{'(stress)' if need_stress else ''}")
         scale_val = self.scale_factor if (scale_factor is None) else scale_factor
         # Parameters corresponding to `C` and `f`:
         basis = C.basis
@@ -317,6 +319,7 @@ class ExactExchange(TreeNode):
             dist.all_reduce(EXX, group=group)
         if lattice_grad is not None:
             dist.all_reduce(lattice_grad, group=group)
+        watch.stop()
         return EXX, lattice_grad
 
     def _apply_block(
@@ -462,6 +465,7 @@ class Occupied:
             return
 
         # Initialize kernel:
+        watch = StopWatch("ExactExchange.occupied_init")
         coulomb = system.coulomb
         self.kernel = ExchangeKernel(
             grid=basis.grid,
@@ -492,3 +496,4 @@ class Occupied:
                     symmetries, i_sym, invert, basis_i, 0, basis_full_i, 0
                 )
                 transforms_i.append(transform)
+        watch.stop()
