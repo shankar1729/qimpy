@@ -227,13 +227,38 @@ class PlusU(TreeNode):
         orb_grad.coeff.index_add_(2, self._orb_sel, O_psi_U_grad.coeff)
         ions.get_atomic_orbitals_grad(orb_grad, with_overlap=True)
 
+    def load_fixed_hamiltonian(self, system: dft.System, cp_H: CheckpointPath) -> None:
+        """Load +U potential matrix `_U_rho` from checkpoint for fixed-H runs."""
+        n_orb_tot = len(self._orb_sel)
+        if not n_orb_tot:
+            self._U_rho = torch.zeros(
+                (self._n_spins, 1, 0, 0), dtype=torch.cdouble, device=rc.device
+            )
+            return
+        cp_U = cp_H.relative("xc").relative("plus_U")
+        if not (cp_U_rho := cp_U.member("U_rho")):
+            raise ValueError(
+                "PlusU fixed_H calculation requires checkpoint with saved 'U_rho'."
+            )
+        U_rho = torch.view_as_complex(cp_U.read("U_rho"))
+        expected_shape = (self._n_spins, n_orb_tot, n_orb_tot)
+        if tuple(U_rho.shape) != expected_shape:
+            raise ValueError(
+                f"PlusU U_rho shape {tuple(U_rho.shape)} in {cp_U_rho.path} "
+                f"does not match expected {expected_shape}."
+            )
+        self._U_rho = U_rho.unsqueeze(1)
+
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
     ) -> list[str]:
         attrs = cp_path.attrs
         for term in self.terms:
             attrs[f"{term.specie} {term.orb_desc}"] = term.UminusJ
-        return list(attrs.keys())
+        saved = list(attrs.keys())
+        if (self._U_rho is not None) and len(self._orb_sel):
+            saved.append(cp_path.write("U_rho", torch.view_as_real(self._U_rho[:, 0])))
+        return saved
 
     def __bool__(self) -> bool:
         return bool(self.terms)

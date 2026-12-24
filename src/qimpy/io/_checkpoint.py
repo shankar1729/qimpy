@@ -89,16 +89,19 @@ class Checkpoint(h5py.File):
             payloads = rc.comm.gather((tuple(offset), rc.to_np(data)), root=0)
             if rc.is_head:
                 for off, arr in payloads:
-                    dset[
-                        tuple(
-                            slice(off[i], off[i] + s) for i, s in enumerate(arr.shape)
-                        )
-                    ] = arr
+                    if arr.size:
+                        dset[
+                            tuple(
+                                slice(off[i], off[i] + s)
+                                for i, s in enumerate(arr.shape)
+                            )
+                        ] = arr
             return
-        index = tuple(
-            slice(offset[i], offset[i] + s_i) for i, s_i in enumerate(data.shape)
-        )
-        dset[index] = rc.to_np(data)
+        if data.numel():
+            index = tuple(
+                slice(offset[i], offset[i] + s_i) for i, s_i in enumerate(data.shape)
+            )
+            dset[index] = rc.to_np(data)
 
     def read_slice(
         self, dset: Any, offset: tuple[int, ...], size: tuple[int, ...]

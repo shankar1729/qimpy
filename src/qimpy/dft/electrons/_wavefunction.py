@@ -211,13 +211,12 @@ class Wavefunction(Gradable["Wavefunction"]):
             path, shape=shape, dtype=self.coeff.dtype
         )
         # Slice to be written from this process:
-        if basis.n_max <= basis.division.i_start:
-            return  # Only padded elements on this process (not written)
-        basis_n_mine = (
-            min(basis.n_max, basis.division.i_stop) - basis.division.i_start
+        basis_n_mine = max(
+            0, min(basis.n_max, basis.division.i_stop) - basis.division.i_start
         )  # size without padding
-        offset = (0, k_division.i_start, 0, 0, basis.division.i_start)
-        checkpoint.write_slice_complex(dset, offset, self.coeff[..., :basis_n_mine])
+        if basis_n_mine or checkpoint.write_from_head:
+            offset = (0, k_division.i_start, 0, 0, basis.division.i_start)
+            checkpoint.write_slice_complex(dset, offset, self.coeff[..., :basis_n_mine])
 
     @property
     def spinorial(self) -> bool:

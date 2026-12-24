@@ -1,11 +1,14 @@
 from __future__ import annotations
 from collections.abc import Callable
+from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 import torch
 
-from qimpy import dft
+from qimpy import dft, rc
+from qimpy.io import Checkpoint, CheckpointContext, CheckpointPath
 from .conftest import (
     check_functional_grad_elec,
     check_functional_grad_geom,
@@ -216,3 +219,85 @@ def _make_plus_U_state(
     )
     assert system.ions.has_ultrasoft == ultrasoft
     return (system, *randomize_occ_state(system.electrons))
+
+
+def _save_cp(system: dft.System, cp_file: str) -> None:
+    with Checkpoint(cp_file, writable=True, rotate=False) as cp:
+        system.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+
+def test_plus_U_band_structure(
+    make_dft_system: Callable[..., dft.System], mpi_tmp_path: Path
+) -> None:
+    """Verify fixed-H Kpath band structure with PlusU matches SCF at Gamma."""
+    cp_file = str(mpi_tmp_path / "plus_U_scf.h5")
+    plus_U = {"Si s": 0.25, "Si p": 0.40}
+    sys_scf = make_dft_system(
+        "D3h_ring",
+        spin_polarized=True,
+        k_size=(2, 2, 2),
+        ke_cutoff=4.0,
+        smearing="Gauss",
+        sigma=0.02,
+        plus_U=plus_U,
+        scf=dict(
+            n_iterations=35,
+            energy_threshold=1e-10,
+            residual_threshold=1e-9,
+            eig_threshold=1e-9,
+        ),
+    )
+    sys_scf.run()
+    _save_cp(sys_scf, cp_file)
+
+    n_bands_scf = sys_scf.electrons.fillings.n_bands
+    sys_bs = make_dft_system(
+        "D3h_ring",
+        spin_polarized=True,
+        ke_cutoff=4.0,
+        n_bands=n_bands_scf + 2,
+        smearing="Gauss",
+        sigma=0.02,
+        plus_U=plus_U,
+        fixed_H=cp_file,
+        k_path=dict(dk=0.5, points=[[0.0, 0.0, 0.0, "G"], [0.5, 0.5, 0.0, "M"]]),
+        davidson=dict(n_iterations=40, eig_threshold=1e-9),
+    )
+    sys_bs.run()
+
+    # Check Gamma (ik=0) matches SCF eigenvalues (k-point 0 is [0,0,0] on both):
+    if (
+        sys_scf.electrons.kpoints.division.i_start == 0
+        and sys_bs.electrons.kpoints.division.i_start == 0
+    ):
+        eig_gamma_scf = sys_scf.electrons.eig[:, 0, :n_bands_scf]
+        eig_gamma_bs = sys_bs.electrons.eig[:, 0, :n_bands_scf]
+        assert torch.allclose(eig_gamma_bs, eig_gamma_scf, atol=1e-6)
+    assert np.isfinite(float(sys_bs.energy))
+
+    # Reject checkpoint missing U_rho (local serial h5py copy on head to avoid mpio):
+    cp_no_u = str(mpi_tmp_path / "plus_U_missing.h5")
+    if rc.is_head:
+        with h5py.File(cp_file, "r") as cp_in, h5py.File(cp_no_u, "w") as cp_out:
+            for key in cp_in:
+                cp_in.copy(key, cp_out)
+            for k_attr, v_attr in cp_in.attrs.items():
+                cp_out.attrs[k_attr] = v_attr
+            del cp_out["electrons/xc/plus_U/U_rho"]
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+    sys_bad = make_dft_system(
+        "D3h_ring",
+        spin_polarized=True,
+        ke_cutoff=4.0,
+        n_bands=n_bands_scf,
+        smearing="Gauss",
+        sigma=0.02,
+        plus_U=plus_U,
+        fixed_H=cp_no_u,
+        k_path=dict(dk=0.5, points=[[0.0, 0.0, 0.0, "G"], [0.5, 0.5, 0.0, "M"]]),
+    )
+    with pytest.raises(ValueError, match="U_rho"):
+        sys_bad.run()

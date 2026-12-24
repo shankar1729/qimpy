@@ -361,14 +361,16 @@ class Electrons(TreeNode):
         self.density.tau_tilde = value
 
     def initialize_fixed_hamiltonian(self, system: dft.System) -> None:
-        """Load density/potential from checkpoint for fixed-H calculation"""
+        """Load converged state across functionals from checkpoint for fixed-H runs."""
         assert self.fixed_H
-        cp_H = CheckpointPath(checkpoint=Checkpoint(self.fixed_H), path="/electrons")
-        self.density.load_fixed_hamiltonian(system, cp_H)
-        # Use mu from checkpoint for fillings:
-        self.fillings.mu = cp_H.relative("fillings").attrs["mu"]
-        self.fillings.mu_constrain = True  # make sure it's not updated
-        log.info(f"  Set mu: {self.fillings.mu}  constrained: True")
+        with Checkpoint(self.fixed_H) as cp:
+            cp_H = CheckpointPath(checkpoint=cp, path="/electrons")
+            for functional in self.functionals:
+                functional.load_fixed_hamiltonian(system, cp_H)
+            # Use mu from checkpoint for fillings:
+            self.fillings.mu = cp_H.relative("fillings").attrs["mu"]
+            self.fillings.mu_constrain = True  # make sure it's not updated
+            log.info(f"  Set mu: {self.fillings.mu}  constrained: True")
 
     def register(self, functional: Functional) -> None:
         """Register an electronic energy functional."""

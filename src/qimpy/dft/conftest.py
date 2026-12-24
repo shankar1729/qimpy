@@ -81,6 +81,18 @@ def get_test_pseudo(test_pseudo_dir: Path) -> Callable[..., str]:
 
 
 @pytest.fixture
+def mpi_tmp_path(tmp_path: Path) -> Iterator[Path]:
+    """Return a single `tmp_path` shared across all MPI ranks."""
+    shared_str = str(tmp_path) if rc.is_head else ""
+    if rc.n_procs > 1:
+        shared_str = rc.comm.bcast(shared_str, root=0)
+        rc.comm.Barrier()
+    yield Path(shared_str)
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+
+@pytest.fixture
 def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System]:
     """Return helper building parameterizable DFT `System` objects for tests."""
 
@@ -110,6 +122,10 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         plus_U: dict[str, float] | None = None,
         exact_exchange: dict[str, Any] | None = None,
         scf: dict[str, Any] | None = None,
+        davidson: dict[str, Any] | None = None,
+        k_path: dict[str, Any] | None = None,
+        fixed_H: str = "",
+        save_wavefunction: bool = True,
         process_grid_shape: tuple[int, int, int] | None = None,
     ) -> System:
         geom = CrystalGeometry.build(name, a=a, c=c, delta=delta)
@@ -135,11 +151,19 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         if spin_polarized:
             fillings_cfg["M"] = m_init if fillings_M is None else fillings_M
         electrons_cfg: dict[str, Any] = dict(
-            k_mesh=dict(size=k_size, use_inversion=use_inversion),
             basis=dict(ke_cutoff=ke_cutoff, real_wavefunctions=real_wavefunctions),
             spinorial=spinorial,
             spin_polarized=spin_polarized,
+            save_wavefunction=save_wavefunction,
         )
+        if k_path is not None:
+            electrons_cfg["k_path"] = k_path
+        else:
+            electrons_cfg["k_mesh"] = dict(size=k_size, use_inversion=use_inversion)
+        if fixed_H:
+            electrons_cfg["fixed_H"] = fixed_H
+        if davidson is not None:
+            electrons_cfg["davidson"] = davidson
         if fillings_cfg:
             electrons_cfg["fillings"] = fillings_cfg
         if lcao_iterations is not None:

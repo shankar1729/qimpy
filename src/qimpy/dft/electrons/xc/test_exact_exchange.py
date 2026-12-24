@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from qimpy.dft.electrons import WavefunctionTransform
 from qimpy.dft.electrons.xc import ExactExchange
 from qimpy.dft.electrons.xc.functional import LIBXC_AVAILABLE
 from qimpy.grid.coulomb import Regularization
+from qimpy.io import Checkpoint, CheckpointContext, CheckpointPath
 from .conftest import (
     check_functional_grad_elec,
     check_functional_grad_geom,
@@ -790,3 +792,105 @@ def _make_exx_state(
     )
     C0, wf = randomize_occ_state(system.electrons)
     return system, C0, wf
+
+
+def _collect_k_eigs(
+    system: dft.System, n_bands: int
+) -> dict[tuple[float, float, float], np.ndarray]:
+    """Gather `{k_mod1: eigs}` across MPI ranks for `n_bands`."""
+    el = system.electrons
+    k_div = el.kpoints.division
+    local_k = rc.to_np(el.kpoints.k[k_div.i_start : k_div.i_stop])
+    local_eig = rc.to_np(el.eig[:, :, :n_bands])
+    pairs = (
+        rc.comm.allgather((local_k, local_eig))
+        if rc.n_procs > 1
+        else [(local_k, local_eig)]
+    )
+    result: dict[tuple[float, float, float], np.ndarray] = {}
+    for k_arr, eig_arr in pairs:
+        for ik, k_vec in enumerate(k_arr):
+            k_wrapped = k_vec - np.floor(0.5 + k_vec)
+            key_t = tuple((np.round(k_wrapped, 8) + 0.0).tolist())
+            assert len(key_t) == 3
+            result[key_t] = eig_arr[:, ik]
+    return result
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["sym-pbe0", "gamma-real-hse06"],
+)
+def test_exact_exchange_band_structure(
+    make_dft_system: Callable[..., dft.System], mpi_tmp_path: Path, case: str
+) -> None:
+    """Verify fixed-H Kpath band structure with EXX matches SCF eigenvalues."""
+    real_scf = case == "gamma-real-hse06"
+    functional = "hyb-hse06" if real_scf else "hyb-pbe0"
+    k_size = (1, 1, 1) if real_scf else (2, 1, 1)
+    cp_file = str(mpi_tmp_path / f"exx_{case}.h5")
+
+    sys_scf = make_dft_system(
+        "Fd3m_diamond",
+        k_size=k_size,
+        use_inversion=not real_scf,
+        real_wavefunctions=real_scf,
+        ke_cutoff=4.0,
+        functional=functional,
+        scf=dict(energy_threshold=1e-9, residual_threshold=1e-8, eig_threshold=1e-8),
+    )
+    sys_scf.run()
+    with Checkpoint(cp_file, writable=True, rotate=False) as cp:
+        sys_scf.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+    n_bands_scf = sys_scf.electrons.fillings.n_bands
+    # Include both on-mesh points (Gamma / X) and an off-mesh non-commensurate point:
+    end_k = [0.25, 0.0, 0.0, "Kmid"] if real_scf else [0.5, 0.0, 0.0, "X"]
+    sys_bs = make_dft_system(
+        "Fd3m_diamond",
+        ke_cutoff=4.0,
+        n_bands=n_bands_scf + 2,
+        functional=functional,
+        fixed_H=cp_file,
+        k_path=dict(dk=0.25, points=[[0.0, 0.0, 0.0, "G"], end_k]),
+        davidson=dict(n_iterations=40, eig_threshold=1e-9),
+    )
+    sys_bs.run()
+
+    scf_eigs = _collect_k_eigs(sys_scf, n_bands_scf)
+    bs_eigs = _collect_k_eigs(sys_bs, n_bands_scf)
+    for k_key, eig_ref in scf_eigs.items():
+        if k_key in bs_eigs:
+            assert np.allclose(bs_eigs[k_key], eig_ref, rtol=1e-6, atol=1e-6)
+    for eig_vals in bs_eigs.values():
+        assert np.all(np.isfinite(eig_vals))
+        assert np.all(np.diff(eig_vals, axis=-1) >= -1e-10)
+
+    # Reject SCF checkpoint saved without wavefunctions:
+    if case == "sym-pbe0":
+        cp_no_c = str(mpi_tmp_path / "exx_no_C.h5")
+        sys_noc = make_dft_system(
+            "Fd3m_diamond",
+            k_size=(2, 1, 1),
+            ke_cutoff=4.0,
+            functional="hyb-pbe0",
+            save_wavefunction=False,
+            scf=dict(n_iterations=2),
+        )
+        sys_noc.run()
+        with Checkpoint(cp_no_c, writable=True, rotate=False) as cp:
+            sys_noc.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+        if rc.n_procs > 1:
+            rc.comm.Barrier()
+        sys_bad = make_dft_system(
+            "Fd3m_diamond",
+            ke_cutoff=4.0,
+            n_bands=n_bands_scf,
+            functional="hyb-pbe0",
+            fixed_H=cp_no_c,
+            k_path=dict(dk=0.5, points=[[0.0, 0.0, 0.0, "G"], [0.5, 0.0, 0.0, "X"]]),
+        )
+        with pytest.raises(ValueError, match="save_wavefunction"):
+            sys_bad.run()

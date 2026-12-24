@@ -14,7 +14,7 @@ from qimpy.lattice import Kmesh
 from qimpy.math import abs_squared, dagger
 from qimpy.mpi import ProcessGrid, get_block_slices, globalreduce
 from qimpy.profiler import stopwatch, StopWatch
-from .. import Wavefunction, WavefunctionTransform
+from .. import Basis, Wavefunction, WavefunctionTransform
 
 
 class ExactExchange(TreeNode):
@@ -121,6 +121,85 @@ class ExactExchange(TreeNode):
         """Disable cached ACE projector representation."""
         self.ace = None
 
+    def load_fixed_hamiltonian(self, system: dft.System, cp_H: CheckpointPath) -> None:
+        """Load SCF `(C_occ, fillings)` on `Kmesh` from checkpoint for fixed-H runs."""
+        if not self.scale_factor:
+            return
+        self.clear_ace()
+        if not (cp_C := cp_H.member("C")):
+            raise ValueError(
+                "ExactExchange fixed_H calculation requires checkpoint with saved "
+                "wavefunctions 'C' (save_wavefunction=True)."
+            )
+        cp_kp = cp_H.relative("kpoints")
+        if cp_kp.attrs.get("variant_name") != "k-mesh":
+            raise ValueError(
+                "ExactExchange fixed_H checkpoint must contain a 'k-mesh' kpoints group."
+            )
+
+        el = system.electrons
+        process_grid_occ = ProcessGrid(
+            "rkb", (int(system.process_grid.shape[0]), -1, -1)
+        )
+        kp_attrs = {
+            k.replace("-", "_"): v
+            for k, v in cp_kp.attrs.items()
+            if k != "variant_name"
+        }
+        if "use_inversion" in kp_attrs:
+            kp_attrs["use_inversion"] = bool(kp_attrs["use_inversion"])
+        kpoints_occ = Kmesh(
+            process_grid=process_grid_occ,
+            symmetries=system.symmetries,
+            lattice=system.lattice,
+            checkpoint_in=cp_kp,
+            **kp_attrs,
+        )
+        cp_basis = cp_H.relative("basis")
+        basis_attrs = {k.replace("-", "_"): v for k, v in cp_basis.attrs.items()}
+        if "real_wavefunctions" in basis_attrs:
+            basis_attrs["real_wavefunctions"] = bool(basis_attrs["real_wavefunctions"])
+        basis_occ = Basis(
+            process_grid=process_grid_occ,
+            lattice=system.lattice,
+            ions=system.ions,
+            symmetries=system.symmetries,
+            kpoints=kpoints_occ,
+            n_spins=el.n_spins,
+            n_spinor=el.n_spinor,
+            grid=el.basis.grid,
+            checkpoint_in=cp_basis,
+            **basis_attrs,
+        )
+        checkpoint, path_C = cp_C
+        assert checkpoint is not None
+        c_shape = checkpoint[path_C].shape
+        if (c_shape[0] != el.n_spins) or (c_shape[3] != el.n_spinor):
+            raise ValueError(
+                f"ExactExchange fixed_H checkpoint C spin/spinor shape "
+                f"{(c_shape[0], c_shape[3])} does not match {(el.n_spins, el.n_spinor)}."
+            )
+        n_bands_occ = int(c_shape[2])
+        C_occ = Wavefunction(basis_occ, n_bands=n_bands_occ)
+        C_occ.read(cp_C)
+
+        cp_f = cp_H.relative("fillings/f")
+        f_dset = checkpoint[cp_f.path]
+        k_div_occ = kpoints_occ.division
+        f_occ = checkpoint.read_slice(
+            f_dset,
+            (0, k_div_occ.i_start, 0),
+            (el.n_spins, k_div_occ.n_mine, n_bands_occ),
+        )
+        self.occupied = Occupied(
+            system,
+            getattr(self, "occupied", None),
+            C_occ=C_occ,
+            f_occ=f_occ,
+            regularization=self.regularization,
+            omega=self.omega,
+        )
+
     def update_density(self, system: dft.System) -> None:
         """Cache occupied state from `system.electrons` for exchange."""
         if self.scale_factor and (self.ace is None):
@@ -217,20 +296,18 @@ class ExactExchange(TreeNode):
         k_div = kpoints.division
         grid = basis.grid
         real_wf = basis.real_wavefunctions
-        FieldSpace = FieldR if real_wf else FieldC
         need_split_basis = (C.band_division is None) and (basis.division.n_procs > 1)
         C_split = C.split_bands().wait() if need_split_basis else C
         HC_split = C_split.zeros_like() if accumulate_HC is not None else None
         n_spin, nk, n_bands, n_spinor, _ = C_split.coeff.shape
         block_size = self._get_fft_block_size(n_spin, grid.shape)
 
-        # Occupied mesh (could be different k-points, but grid and real_wf must agree):
+        # Occupied mesh (could be different k-points/real_wf, but grid must agree):
         assert hasattr(self, "occupied")
         basis_occ = self.occupied.C.basis
         kpoints_occ = basis_occ.kpoints
         k_div_occ = kpoints_occ.division
         assert basis_occ.grid is grid
-        assert basis_occ.real_wavefunctions == real_wf
         coeff_occ = self.occupied.C.coeff.contiguous()
         f_occ = self.occupied.f.contiguous()
         n_bands_occ, _, n_basis_occ = coeff_occ.shape[2:]
@@ -305,7 +382,8 @@ class ExactExchange(TreeNode):
                     )
                     if IHpsi is not None:
                         assert HC_split is not None
-                        Hpsi_data = (~FieldSpace(grid, data=IHpsi)).data.flatten(-3)
+                        FieldSpace_C = FieldR if real_wf else FieldC
+                        Hpsi_data = (~FieldSpace_C(grid, data=IHpsi)).data.flatten(-3)
                         Hcoeff = Hpsi_data[:, :, :, fft_index].transpose(0, 1)
                         HC_split.coeff[:, ik_mine, b_slice] += Hcoeff
 
@@ -338,7 +416,8 @@ class ExactExchange(TreeNode):
         """Apply exact exchange to one real-space `b1` block against `other`."""
         grid = self.occupied.C.basis.grid
         real_wf = not Ipsi.is_complex()
-        FieldSpace = FieldR if real_wf else FieldC
+        real_wf_occ = self.occupied.C.basis.real_wavefunctions
+        FieldSpace = FieldR if (real_wf and real_wf_occ) else FieldC
         coeff_other, f_other, ik_other_start = other
         wk_other = self.occupied.wk_full
         prefac_H = -scale_factor * wk_other
@@ -365,11 +444,18 @@ class ExactExchange(TreeNode):
                     coeff_other[:, ik_other, bp_slice], skip_index=True
                 )
                 Ipsi_p = _band_ifft(
-                    grid, coeff_p.transpose(0, 1), transform.fft_index_dst, real_wf
+                    grid, coeff_p.transpose(0, 1), transform.fft_index_dst, real_wf_occ
                 )
 
                 # Compute pair density and its Coulomb potential:
-                In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_by_V, Ipsi_p.conj())
+                Ipsi_cur = (
+                    Ipsi_by_V.to(Ipsi_p.dtype)
+                    if (Ipsi_p.is_complex() and not Ipsi_by_V.is_complex())
+                    else Ipsi_by_V
+                )
+                if Ipsi_by_V.is_complex() and not Ipsi_p.is_complex():
+                    Ipsi_p = Ipsi_p.to(Ipsi_by_V.dtype)
+                In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_cur, Ipsi_p.conj())
                 n_pair = FieldSpace(grid, data=In)
                 # Collect energy, stress, and Hamiltonian contributions as needed:
                 if (f is not None) or (IHpsi is not None):
@@ -378,11 +464,14 @@ class ExactExchange(TreeNode):
                         E_pair = (n_pair ^ V_pair).real
                         EXX += prefac_E * torch.einsum("sa, sb, abs ->", f, fp, E_pair)
                     if IHpsi is not None:
-                        IHpsi += torch.einsum(
+                        dIHpsi = torch.einsum(
                             "absxyz, bsSxyz -> asSxyz",
                             V_pair.data,
                             Ipsi_p * (prefac_H * fp.T[:, :, None, None, None, None]),
                         )
+                        if not IHpsi.is_complex() and dIHpsi.is_complex():
+                            dIHpsi = dIHpsi.real
+                        IHpsi += dIHpsi
                 if lattice_grad is not None:
                     assert f is not None
                     S_pair = self.occupied.kernel.stress(n_pair, n_pair, delta_k)
@@ -437,23 +526,28 @@ class Occupied:
         system: dft.System,
         prev_occupied: Occupied | None = None,
         *,
+        C_occ: Wavefunction | None = None,
+        f_occ: torch.Tensor | None = None,
         regularization: Regularization = "wigner-seitz-truncated",
         omega: float = 0.0,
     ) -> None:
-        """Initialize from `system`, re-using `prev_occupied` wherever possible."""
+        """Initialize from `system` (or explicit `C_occ`, `f_occ`), re-using `prev_occupied`."""
         el = system.electrons
-        basis = el.basis
+        if C_occ is None:
+            n_bands = el.fillings.n_bands
+            C_occ = el.C[:, :, :n_bands]
+            f_occ = el.fillings.f
+        assert f_occ is not None
+        basis = C_occ.basis
         kpoints = basis.kpoints
         assert isinstance(kpoints, Kmesh)
 
         # Store occupied wavefunctions and factors:
-        n_bands = el.fillings.n_bands
-        C_occ = el.C[:, :, :n_bands]
         C_occ_split = C_occ if C_occ.band_division else C_occ.split_bands().wait()
         b_div = C_occ_split.band_division
         b_slice = slice(None) if b_div is None else slice(b_div.i_start, b_div.i_stop)
         self.C = C_occ_split
-        self.f = el.fillings.f[:, :, b_slice]
+        self.f = f_occ[:, :, b_slice]
         self.w_spin = el.w_spin
         self.wk_full = 1.0 / np.prod(kpoints.size)
         self.group = el.group
@@ -488,9 +582,12 @@ class Occupied:
         for ik, (k_i, transforms_i) in enumerate(zip(kpoints.k, self.transforms)):
             basis_i = basis.single_k(k_i)
             for ik_full in torch.where(i_reduced == ik)[0].tolist():
-                i_sym = int(i_sym_arr[ik_full].item())
-                invert = int(invert_arr[ik_full].item())
                 k_full_i = k_full[ik_full]
+                if basis.real_wavefunctions:
+                    i_sym, invert = symmetries.i_id, 1
+                else:
+                    i_sym = int(i_sym_arr[ik_full].item())
+                    invert = int(invert_arr[ik_full].item())
                 basis_full_i = basis.single_k(k_full_i)
                 transform = WavefunctionTransform(
                     symmetries, i_sym, invert, basis_i, 0, basis_full_i, 0
