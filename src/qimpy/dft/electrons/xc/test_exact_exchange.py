@@ -276,7 +276,7 @@ def test_exact_exchange_ace(
 def test_exact_exchange_scf_consistency(
     make_dft_system: Callable[..., dft.System],
 ) -> None:
-    """Verify SCF with ACE (`use_ace=True`) matches exact EXX SCF (`use_ace=False`)."""
+    """Verify SCF + smeared LCAO with ACE matches exact EXX (`use_ace=False`)."""
     energies = []
     for use_ace in (True, False):
         system = make_dft_system(
@@ -284,6 +284,8 @@ def test_exact_exchange_scf_consistency(
             delta=0.01,
             k_size=(2, 1, 1),
             ke_cutoff=4.0,
+            smearing="Gauss",
+            sigma=0.02,
             functional="hyb-pbe0",
             exact_exchange=dict(use_ace=use_ace),
             scf=dict(
@@ -298,6 +300,31 @@ def test_exact_exchange_scf_consistency(
         assert float(system.energy["EXX"]) < 0.0
         energies.append(float(system.energy))
     assert np.isclose(energies[0], energies[1], rtol=1e-7, atol=1e-7)
+
+    # Verify smeared LCAO uses only 1 initial + 1 update_ace exact `_apply` call:
+    sys_lcao = make_dft_system(
+        "Fd3m_diamond",
+        k_size=(2, 1, 1),
+        ke_cutoff=4.0,
+        smearing="Gauss",
+        sigma=0.05,
+        functional="hyb-pbe0",
+        exact_exchange=dict(use_ace=True),
+    )
+    exx_lcao = sys_lcao.electrons.xc.exact_exchange
+    assert exx_lcao is not None
+    orig_apply = exx_lcao._apply
+    apply_calls = 0
+
+    def counted_apply(*args, **kwargs):
+        nonlocal apply_calls
+        apply_calls += 1
+        return orig_apply(*args, **kwargs)
+
+    exx_lcao._apply = counted_apply  # type: ignore[method-assign]
+    sys_lcao.electrons.initialize_wavefunctions(sys_lcao)
+    assert apply_calls == 2  # 1 initial diagonalization + 1 update_ace
+    assert exx_lcao.ace is None
 
 
 @pytest.mark.mpi_skip

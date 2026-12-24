@@ -75,13 +75,24 @@ class LCAO(Minimize[MatrixArray]):
         if (el.fillings.smearing is None) or el.fixed_H:
             return
 
-        # Subspace optimization:
+        # Subspace optimization (with frozen ACE if active):
         el.deig_max = np.inf  # allow fillings to use these eigenvalues
         self.system = system
         self._rot_prev = torch.eye(V.shape[-1], dtype=V.dtype, device=V.device)[
             None, None
         ]
-        self.minimize()
+        exx = el.xc.exact_exchange
+        use_ace = (exx is not None) and bool(exx) and exx.use_ace
+        if use_ace:
+            assert exx is not None
+            el.fillings.update(system.energy)
+            exx.update_ace(system)
+        try:
+            self.minimize()
+        finally:
+            if use_ace:
+                assert exx is not None
+                exx.clear_ace()
 
     def step(self, direction: MatrixArray, step_size: float) -> None:
         el = self.system.electrons
