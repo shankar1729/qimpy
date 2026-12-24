@@ -13,6 +13,8 @@ from typing import Any, Callable, NamedTuple, TypeVar
 from functools import partial
 from itertools import groupby
 from operator import itemgetter
+import importlib.util
+import shutil
 import warnings
 import socket
 import datetime
@@ -60,21 +62,70 @@ def _compile_eager(fn: T) -> T:
     return fn
 
 
-_compile_mode = os.environ.get("QIMPY_COMPILE_MODE", "eager").lower()
-_compile: Callable[[Any], Any]
-if _compile_mode in ("", "none", "eager", "0", "false"):
-    _compile = _compile_eager
-elif _compile_mode == "jit-script":
-    _compile = torch.jit.script
-else:
-    _compile = partial(torch.compile, mode=_compile_mode)
+_HAS_JIT_SCRIPT = importlib.util.find_spec("torch.jit") is not None and hasattr(
+    getattr(torch, "jit", None), "script"
+)
+
+
+def _compile_jit_script(fn: T) -> T:
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*torch\.jit\.script.*deprecated.*",
+            category=FutureWarning,
+        )
+        return torch.jit.script(fn)
+
+
+def _auto_compile_mode() -> str:
+    """Select default compilation mode based on available hardware/toolchain."""
+    if torch.cuda.is_available():
+        has_triton = importlib.util.find_spec("triton") is not None
+        dev = device if use_accelerator else 0
+        if has_triton and (
+            (torch.version.hip is not None)
+            or (torch.cuda.get_device_capability(dev)[0] >= 7)
+        ):
+            # ROCm or Volta+ NVIDIA GPU with Triton: use torch.compile
+            return "default"
+        # No triton or older GPU: fallback to torch.jit.script if available
+        return "jit-script" if _HAS_JIT_SCRIPT else "eager"
+    if torch.accelerator.is_available():
+        # Non CUDA/ROCm-accelerator: disable compilation
+        return "eager"
+    if shutil.which(os.environ.get("CXX", "c++")) is not None:
+        # CPU with C++ compiler: use torch.compile
+        return "default"
+    # CPU without C++ compiler: disable compilation
+    return "eager"
+
+
+_compile: Callable[[Any], Any] = _compile_eager
+
+
+def _update_compile() -> None:
+    global _compile
+    mode = os.environ.get("QIMPY_COMPILE_MODE", "auto").lower()
+    if mode == "auto":
+        mode = _auto_compile_mode()
+    if mode in ("", "none", "eager", "0", "false"):
+        _compile = _compile_eager
+    elif mode == "jit-script":
+        _compile = _compile_jit_script if _HAS_JIT_SCRIPT else _compile_eager
+    else:
+        _compile = partial(torch.compile, mode=mode, dynamic=True)
+
+
+_update_compile()
 
 
 def compile(fn: T) -> T:
     """Compile a callable or `torch.nn.Module` according to `QIMPY_COMPILE_MODE`.
-    Supported values: `"eager"` (default; also `""`, `"none"`, `"0"`, `"false"`),
-    `"jit-script"` (`torch.jit.script`), or any `torch.compile` mode name
-    (e.g., `"default"`, `"reduce-overhead"`, `"max-autotune"`).
+    Supported values: `"auto"` (default; uses `torch.compile(..., dynamic=True)`
+    on CPU with a C++ compiler or Volta+ CUDA GPUs with Triton, and `torch.jit.script`
+    on older GPUs), `"eager"` (also `""`, `"none"`, `"0"`, `"false"`),
+    `"jit-script"`, or any `torch.compile` mode name (e.g., `"default"`,
+    `"reduce-overhead"`, `"max-autotune"`).
     """
     return _compile(fn)
 
@@ -158,6 +209,7 @@ def init(
         torch.accelerator.set_device_index(gpu_id)
         device = torch.device(gpu_id)
         use_accelerator = True
+    _update_compile()
     # --- count unique GPUs on node using IDs (average over processes on same node)
     gpu_ids_mine = np.array([gpu_id], dtype=int)
     gpu_ids_local = np.zeros(n_procs_node, dtype=int)

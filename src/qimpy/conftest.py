@@ -2,7 +2,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-import warnings
 
 import numpy as np
 import pytest
@@ -13,52 +12,11 @@ from .lattice import Lattice
 from .symmetries import LabeledPositions
 
 
-@pytest.hookimpl(hookwrapper=True)
-def pytest_report_teststatus(report, config):
-    """Add timing to test result if passed."""
-    outcome = yield
-    category, short_letter, verbose_word = outcome.get_result()
-    if category == "passed":
-        verbose_word = f"{verbose_word} in {report.duration:.2f}s"
-        outcome.force_result((category, short_letter, verbose_word))
-
-
 @pytest.fixture(scope="session", autouse=True)
 def init_run_config():
     rc.init()
     yield
     rc.free()
-
-
-@pytest.hookimpl(trylast=True)
-def pytest_collection_modifyitems(config, items):
-    # Modify pytest-mpi to deselect instead of skip mpi/non-mpi tests based on mode:
-    with_mpi = config.getoption("--with-mpi")
-    deselect_mark = "mpi_skip" if with_mpi else "mpi"
-    removed = []
-    kept = []
-    for item in items:
-        if item.get_closest_marker(deselect_mark):
-            removed.append(item)
-        else:
-            # Guard against directory names (e.g. qimpy/mpi/) matching pytest-mpi's keyword check:
-            if not with_mpi and item.get_closest_marker("mpi") is None:
-                item.own_markers = [
-                    m
-                    for m in item.own_markers
-                    if not (
-                        m.name == "skip"
-                        and m.kwargs.get("reason") == "need --with-mpi option to run"
-                    )
-                ]
-            kept.append(item)
-    if removed:
-        config.hook.pytest_deselected(items=removed)
-        items[:] = kept
-
-
-def pytest_configure(config):
-    warnings.filterwarnings("ignore", message=".*Sparse.*")
 
 
 def check_derivative(
