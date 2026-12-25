@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -7,10 +8,11 @@ import torch
 
 from qimpy import dft, rc
 from qimpy.conftest import CrystalGeometry
-from qimpy.dft.electrons._scf import Variable
 from qimpy.grid import FieldH, Grid
+from qimpy.io import Checkpoint, CheckpointContext, CheckpointPath
 from qimpy.lattice import Kmesh, Lattice
 from qimpy.symmetries import Symmetries
+from qimpy.dft.electrons._scf import Variable
 
 
 @pytest.mark.mpi_skip
@@ -212,3 +214,62 @@ def test_fixed_h_kpoints_blocks(
         assert torch.allclose(
             el_blk.eig[:, :, :n_bands], el_scf.eig[:, :, :n_bands], atol=1e-6
         )
+
+
+def test_uspp_mgga_scf_and_fixed_h(
+    make_dft_system: Callable[..., dft.System], mpi_tmp_path: Path
+) -> None:
+    """Verify ultrasoft meta-GGA SCF mixing consistency and fixed-H checkpoint reload."""
+    energies = []
+    sys_ref: dft.System | None = None
+    for mix_density in (True, False):
+        system = make_dft_system(
+            "Fd3m_diamond",
+            ultrasoft=True,
+            k_size=(2, 1, 1),
+            ke_cutoff=6.0,
+            functional="mgga-tpss",
+            save_wavefunction=False,
+            scf=dict(
+                energy_threshold=1e-9,
+                residual_threshold=1e-8,
+                eig_threshold=1e-8,
+                mix_density=mix_density,
+            ),
+        )
+        system.run()
+        energies.append(float(system.energy))
+        sys_ref = system
+    assert np.isclose(energies[0], energies[1], rtol=1e-7, atol=1e-7)
+    assert sys_ref is not None
+
+    cp_file = str(mpi_tmp_path / "uspp_mgga.h5")
+    with Checkpoint(cp_file, writable=True, rotate=False) as cp:
+        sys_ref.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+    n_bands = sys_ref.electrons.fillings.n_bands
+    for fixed_ref in (sys_ref, cp_file):
+        sys_bs = make_dft_system(
+            "Fd3m_diamond",
+            ultrasoft=True,
+            ke_cutoff=6.0,
+            n_bands=n_bands + 1,
+            functional="mgga-tpss",
+            fixed_H=fixed_ref,
+            k_path=dict(dk=0.5, points=[[0.0, 0.0, 0.0, "G"], [0.5, 0.0, 0.0, "X"]]),
+            davidson=dict(n_iterations=40, eig_threshold=1e-9),
+        )
+        sys_bs.run()
+        if (
+            sys_ref.electrons.kpoints.division.i_start == 0
+            and sys_bs.electrons.kpoints.division.i_start == 0
+            and sys_ref.electrons.basis.division.i_proc == 0
+            and sys_bs.electrons.basis.division.i_proc == 0
+        ):
+            assert torch.allclose(
+                sys_bs.electrons.eig[:, 0, :n_bands],
+                sys_ref.electrons.eig[:, 0, :n_bands],
+                atol=1e-5,
+            )

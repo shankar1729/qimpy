@@ -144,8 +144,8 @@ class Nonlocal:
             ions.beta.grad = C_occ.non_spinor @ beta_C_grad.transpose(-2, -1).conj()
 
         if augmentation is not None:
-            # Couples to Density: assumes el.density.n_tilde.grad holds V_ks.
-            augmentation.geometry_grad(el.density.n_tilde.grad)
+            # Couples to Density: assumes el.density.n_aug_grad holds augmentation pot.
+            augmentation.geometry_grad(el.density.n_aug_grad)
 
     def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
         pass

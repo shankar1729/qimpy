@@ -288,12 +288,6 @@ class Electrons(TreeNode):
         # Initialize SCF:
         self.add_child("scf", SCF, scf, checkpoint_in, group=self.group)
 
-        # Check for unsupported feature combinations:
-        if ions.has_ultrasoft and self.xc.need_tau:
-            raise NotImplementedError(
-                "Ultrasoft pseudopotentials with meta-GGA functionals"
-            )
-
     def initialize_functionals(
         self, system: dft.System, cp_el: CheckpointPath = CheckpointPath()
     ) -> None:

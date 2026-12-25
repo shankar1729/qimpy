@@ -228,6 +228,19 @@ def system_Si_mgga_U(make_dft_system: Callable[..., System]) -> System:
 
 
 @pytest.fixture
+def system_Si_uspp_mgga(make_dft_system: Callable[..., System]) -> System:
+    return make_dft_system(
+        "Fd3m_diamond",
+        delta=0.01,
+        ultrasoft=True,
+        spin_polarized=True,
+        ke_cutoff=10.0,
+        functional="mgga-r2scan",
+        scf=dict(energy_threshold=1e-10, residual_threshold=1e-9),
+    )
+
+
+@pytest.fixture
 def system_Si_exx(make_dft_system: Callable[..., System]) -> System:
     return make_dft_system(
         "Fd3m_diamond",
