@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
@@ -11,18 +12,132 @@ from qimpy.io import CheckpointPath
 from qimpy.grid import FieldH, FieldR
 from . import Wavefunction
 
+_N_CUT = 1e-16  # Regularization threshold for orbital-free spin/density denominator
+
+
+@dataclass
+class DensityFields:
+    """Density fields and derivatives prepared on demand for :class:`DensityTerm`s."""
+
+    n_tilde: FieldH
+    n: FieldR | None = None
+    Dn: FieldR | None = None
+    lap: FieldR | None = None
+    tau: FieldR | None = None
+
+
+class SpinBasis:
+    """Transform real-space fields and gradients to/from local collinear spin basis."""
+
+    n_densities: int
+    n_spins: int
+    _Mvec: torch.Tensor
+    _MmagInv: torch.Tensor
+    _Mhat: torch.Tensor
+
+    def __init__(self, n_in: FieldR) -> None:
+        self.n_densities = n_in.data.shape[0]
+        self.n_spins = 1 if self.n_densities == 1 else 2
+        if self.n_densities == 4:
+            self._Mvec = n_in.data[1:]
+            self._MmagInv = 1.0 / self._Mvec.norm(dim=0).clamp(min=_N_CUT)
+            self._Mhat = self._Mvec * self._MmagInv
+
+    def to_spins(self, X_in: FieldR) -> torch.Tensor:
+        """Transform `X_in` from density/magnetization to local spin channels."""
+        x_in = X_in.data
+        if self.n_densities == 1:
+            return x_in
+        x = torch.empty((2,) + x_in.shape[1:], dtype=x_in.dtype, device=x_in.device)
+        if self.n_densities == 4:
+            n_batch = len(x_in.shape) - 4
+            Mhat_view = self._Mhat.view((3,) + (1,) * n_batch + self._Mhat.shape[1:])
+            xM = (x_in[1:] * Mhat_view).sum(dim=0)
+            x[0] = 0.5 * (x_in[0] + xM)
+            x[1] = 0.5 * (x_in[0] - xM)
+        else:  # n_densities == 2:
+            x[0] = 0.5 * (x_in[0] + x_in[1])
+            x[1] = 0.5 * (x_in[0] - x_in[1])
+        return x
+
+    def from_spins(self, x: torch.Tensor) -> torch.Tensor:
+        """Transform scalar local-spin field `x` back to density/magnetization layout."""
+        if self.n_densities == 1:
+            return x
+        out = torch.empty(
+            (self.n_densities,) + x.shape[1:], dtype=x.dtype, device=x.device
+        )
+        out[0] = x[0] + x[1]
+        if self.n_densities == 4:
+            out[1:] = (x[0] - x[1]) * self._Mhat
+        else:  # n_densities == 2:
+            out[1] = x[0] - x[1]
+        return out
+
+    def from_spins_grad(
+        self, X_out_grad: FieldR, x: torch.Tensor, n_in_grad: FieldR
+    ) -> torch.Tensor:
+        """Adjoint of :meth:`from_spins`: gradient wrt `x` and `Mhat` in `n_in_grad`."""
+        g = X_out_grad.data
+        if self.n_densities == 1:
+            return g
+        if self.n_densities == 4:
+            gM = (g[1:] * self._Mhat).sum(dim=0)
+            n_in_grad.data[1:] += (
+                (x[0] - x[1]) * self._MmagInv * (g[1:] - self._Mhat * gM)
+            )
+            return torch.stack((g[0] + gM, g[0] - gM))
+        return torch.stack((g[0] + g[1], g[0] - g[1]))
+
+    def to_spins_grad(
+        self, x_grad: torch.Tensor, X_in: FieldR, n_in_grad: FieldR
+    ) -> None:
+        """Accumulate gradient wrt `X_in` (and `Mhat` in `n_in_grad`) from `x_grad`."""
+        assert X_in.grad is not None
+        if self.n_densities == 1:
+            X_in.grad.data += x_grad
+            return
+        X_in.grad.data[0] += 0.5 * (x_grad[0] + x_grad[1])
+        x_diff_grad = 0.5 * (x_grad[0] - x_grad[1])
+        if self.n_densities == 4:
+            n_batch = len(x_grad.shape) - 4
+            Mhat_view = self._Mhat.view((3,) + (1,) * n_batch + self._Mhat.shape[1:])
+            X_in.grad.data[1:] += x_diff_grad * Mhat_view
+            x_vec = X_in.data[1:]
+            M_grad = (
+                x_diff_grad
+                * self._MmagInv
+                * (x_vec - Mhat_view * (Mhat_view * x_vec).sum(dim=0))
+            )
+            if n_batch:
+                M_grad = M_grad.sum(dim=tuple(range(1, 1 + n_batch)))
+            n_in_grad.data[1:] += M_grad
+        else:  # n_densities == 2:
+            X_in.grad.data[1] += x_diff_grad
+
+
+def _tau_of(n_s: torch.Tensor, Dn_s: torch.Tensor, n_spins: int) -> torch.Tensor:
+    """Orbital-free (TF + vW) kinetic energy density per local spin channel."""
+    n_safe = n_s.clamp(min=_N_CUT)
+    tf_prefac = 0.3 * ((3.0 * (np.pi**2) * n_spins) ** (2.0 / 3.0))
+    tau_tf = tf_prefac * (n_safe ** (5.0 / 3.0))
+    sigma_diag = Dn_s.square().sum(dim=1)
+    tau_vw = torch.where(n_s > _N_CUT, sigma_diag / (8.0 * n_safe), 0.0)
+    return tau_tf + tau_vw
+
 
 class DensityTerm(Protocol):
-    """Energy functional term depending on electron density `n_tilde` (and `tau_tilde`)."""
+    """Energy functional term depending on electron density and derivatives."""
 
+    need_n: bool
+    need_sigma: bool
+    need_lap: bool
     need_tau: bool
 
     def update(
         self,
         system: dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: DensityFields,
         *,
         requires_grad: bool,
     ) -> None:
@@ -32,9 +147,7 @@ class DensityTerm(Protocol):
     def accumulate_geometry_grad(
         self,
         system: dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: DensityFields,
     ) -> None:
         """Accumulate term contributions to lattice and ionic-field gradients."""
         ...
@@ -77,6 +190,21 @@ class Density:
         """Register a grid-density energy term."""
         if term not in self.terms:
             self.terms.append(term)
+
+    @property
+    def need_n(self) -> bool:
+        """Whether any registered density term requires real-space density `n`."""
+        return any(term.need_n for term in self.terms)
+
+    @property
+    def need_sigma(self) -> bool:
+        """Whether any registered density term requires spatial gradient `Dn`."""
+        return any(term.need_sigma for term in self.terms)
+
+    @property
+    def need_lap(self) -> bool:
+        """Whether any registered density term requires Laplacian `lap`."""
+        return any(term.need_lap for term in self.terms)
 
     @property
     def need_tau(self) -> bool:
@@ -143,23 +271,147 @@ class Density:
         if (augmentation := system.ions.augmentation) is not None:
             augmentation.density_grad(self.n_aug_grad)
 
+    def _evaluate_terms(
+        self,
+        system: dft.System,
+        n_tilde: FieldH,
+        tau_tilde: FieldH,
+        *,
+        requires_grad: bool,
+        accumulate_geometry: bool,
+    ) -> FieldH:
+        """Prepare `DensityFields`, evaluate all terms, and propagate gradients back.
+        Returns `n_with_core_tilde` (with accumulated gradient when `requires_grad`)."""
+        n_tilde.requires_grad_(requires_grad, clear=True)
+        tau_tilde.requires_grad_(requires_grad, clear=True)
+        if not accumulate_geometry:
+            self._V_aug_offset = None
+
+        need_sigma = self.need_sigma
+        need_lap = self.need_lap
+        need_tau = self.need_tau
+        has_n_aug = self.n_aug_tilde is not None
+        has_n_core = any(bool(ps.n_core.f.any()) for ps in system.ions.pseudopotentials)
+        need_tau_aug = need_tau and (has_n_aug or has_n_core)
+
+        # Prepare detached shared real-space fields on demand (one IFFT per active channel):
+        with torch.no_grad():
+            n_with_core_tilde = n_tilde + system.ions.n_core_tilde
+            n = (~n_with_core_tilde) if (self.need_n or need_tau_aug) else None
+            Dn = (
+                ~(n_with_core_tilde.gradient(dim=1))
+                if (need_sigma or need_tau_aug)
+                else None
+            )
+            lap = (~(n_with_core_tilde.laplacian())) if need_lap else None
+            tau = (~tau_tilde) if need_tau else None
+
+            if need_tau_aug:
+                assert (n is not None) and (Dn is not None) and (tau is not None)
+                spin_basis = SpinBasis(n)
+                n_val_tilde = (
+                    n_tilde
+                    if (self.n_aug_tilde is None)
+                    else (n_tilde - self.n_aug_tilde)
+                )
+                n_val_in = ~n_val_tilde
+                Dn_val_in = ~(n_val_tilde.gradient(dim=1))
+                n_s = spin_basis.to_spins(n)
+                Dn_s = spin_basis.to_spins(Dn)
+                n_val_s = spin_basis.to_spins(n_val_in)
+                Dn_val_s = spin_basis.to_spins(Dn_val_in)
+
+        n_with_core_tilde.requires_grad_(requires_grad, clear=True)
+        if need_tau_aug:
+            assert tau is not None
+            n_of = n_s.clone().detach().requires_grad_(requires_grad)
+            Dn_of = Dn_s.detach().requires_grad_(requires_grad)
+            n_val_of = n_val_s.clone().detach().requires_grad_(requires_grad)
+            Dn_val_of = Dn_val_s.detach().requires_grad_(requires_grad)
+            tau_of_diff = _tau_of(n_of, Dn_of, spin_basis.n_spins) - _tau_of(
+                n_val_of, Dn_val_of, spin_basis.n_spins
+            )
+            tau.data = tau.data + spin_basis.from_spins(tau_of_diff.detach())
+
+        fields = DensityFields(n_tilde=n_tilde, n=n, Dn=Dn, lap=lap, tau=tau)
+        for field in (n, Dn, lap, tau):
+            if field is not None:
+                field.requires_grad_(requires_grad, clear=True)
+
+        # Evaluate registered density terms:
+        for term in self.terms:
+            if accumulate_geometry:
+                term.accumulate_geometry_grad(system, fields)
+            else:
+                term.update(system, fields, requires_grad=requires_grad)
+
+        if not requires_grad:
+            return n_with_core_tilde
+
+        # Propagate real-space term gradients back to reciprocal space and stress:
+        grid = system.grid
+        if tau is not None:
+            assert tau.grad is not None
+            tau_tilde.grad += ~tau.grad
+            if need_tau_aug:
+                assert (n is not None) and (Dn is not None)
+                assert n.grad is not None and Dn.grad is not None
+                tau_of_grad = spin_basis.from_spins_grad(
+                    tau.grad, tau_of_diff.detach(), n.grad
+                )
+                tau_of_diff.backward(tau_of_grad)
+                assert (
+                    (n_of.grad is not None)
+                    and (Dn_of.grad is not None)
+                    and (n_val_of.grad is not None)
+                    and (Dn_val_of.grad is not None)
+                )
+                spin_basis.to_spins_grad(n_of.grad, n, n.grad)
+                spin_basis.to_spins_grad(Dn_of.grad, Dn, n.grad)
+                n_val_in.requires_grad_(True, clear=True)
+                Dn_val_in.requires_grad_(True, clear=True)
+                spin_basis.to_spins_grad(n_val_of.grad, n_val_in, n.grad)
+                spin_basis.to_spins_grad(Dn_val_of.grad, Dn_val_in, n.grad)
+                V_val_diff = ~(n_val_in.grad) - (~(Dn_val_in.grad)).divergence(dim=1)
+                n_tilde.grad += V_val_diff
+                if has_n_aug and (not accumulate_geometry):
+                    self._V_aug_offset = -V_val_diff
+                if grid.lattice.requires_grad:
+                    grid.lattice.grad -= (
+                        Dn_val_in.grad[:, None, :] ^ Dn_val_in[:, :, None]
+                    ).sum(dim=0)
+
+        if lap is not None:
+            assert lap.grad is not None
+            lap_grad_tilde = ~lap.grad
+            n_with_core_tilde.grad += lap_grad_tilde.laplacian()
+            if grid.lattice.requires_grad:
+                grid.lattice.grad += 2.0 * (
+                    n_with_core_tilde.gradient()[:, None]
+                    ^ lap_grad_tilde.gradient()[None, :]
+                ).sum(dim=2)
+
+        if Dn is not None:
+            assert Dn.grad is not None
+            n_with_core_tilde.grad -= (~Dn.grad).divergence(dim=1)
+            if grid.lattice.requires_grad:
+                grid.lattice.grad -= (Dn.grad[:, None, :] ^ Dn[:, :, None]).sum(dim=0)
+
+        if n is not None:
+            assert n.grad is not None
+            n_with_core_tilde.grad += ~n.grad
+
+        return n_with_core_tilde
+
     def update_potential(self, system: dft.System, requires_grad: bool = True) -> None:
         """Update density-dependent energy terms and electron potentials."""
-        self.n_tilde.requires_grad_(requires_grad, clear=True)
-        self.tau_tilde.requires_grad_(requires_grad, clear=True)
-        self._V_aug_offset = None
-        n_with_core_tilde = self.n_tilde + system.ions.n_core_tilde
-        n_with_core_tilde.requires_grad_(requires_grad, clear=True)
-
-        for term in self.terms:
-            term.update(
-                system,
-                self.n_tilde,
-                self.tau_tilde,
-                n_with_core_tilde,
-                requires_grad=requires_grad,
-            )
-
+        n_with_core_tilde = self._evaluate_terms(
+            system,
+            self.n_tilde,
+            self.tau_tilde,
+            requires_grad=requires_grad,
+            accumulate_geometry=False,
+        )
         if requires_grad:
             self.n_tilde.grad += n_with_core_tilde.grad
             self._propagate_potential_grad(system)
@@ -194,14 +446,14 @@ class Density:
     ) -> None:
         """Accumulate geometry gradients from density terms and `tau_tilde`."""
         n_xc = self.n_tilde.clone()
-        n_xc.requires_grad_(True, clear=True)
-        n_with_core_tilde = self.n_tilde + system.ions.n_core_tilde
-        n_with_core_tilde.requires_grad_(True, clear=True)
         tau_xc = self.tau_tilde.clone()
-        tau_xc.requires_grad_(True, clear=True)
-
-        for term in self.terms:
-            term.accumulate_geometry_grad(system, n_xc, tau_xc, n_with_core_tilde)
+        n_with_core_tilde = self._evaluate_terms(
+            system,
+            n_xc,
+            tau_xc,
+            requires_grad=True,
+            accumulate_geometry=True,
+        )
 
         if system.ions.n_core_tilde.requires_grad:
             system.ions.n_core_tilde.grad += n_with_core_tilde.grad

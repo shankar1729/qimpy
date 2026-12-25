@@ -77,57 +77,55 @@ class Null(TreeNode):
 class FluidTerm:
     """DensityTerm adapter coupling `Fluid` solvation to electron density."""
 
+    need_sigma: bool = False
+    need_lap: bool = False
     need_tau: bool = False
     fluid: Fluid
 
     def __init__(self, fluid: Fluid) -> None:
         self.fluid = fluid
 
+    @property
+    def need_n(self) -> bool:
+        return self.fluid.enabled
+
     def _evaluate(
         self,
         system: qimpy.dft.System,
-        n_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: qimpy.dft.electrons.DensityFields,
         *,
         requires_grad: bool,
     ) -> FieldH:
-        rho_tilde = n_tilde[0] + system.ions.rho_tilde  # total solute charge
+        assert fields.n is not None
+        rho_tilde = fields.n_tilde[0] + system.ions.rho_tilde  # total solute charge
         rho_tilde.requires_grad_(requires_grad, clear=True)
-        self.fluid.model.update(n_with_core_tilde, rho_tilde, system.ions.phi_o_offset)
+        self.fluid.model.update(fields.n, rho_tilde, system.ions.phi_o_offset)
         return rho_tilde
 
     def update(
         self,
         system: qimpy.dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: qimpy.dft.electrons.DensityFields,
         *,
         requires_grad: bool,
     ) -> None:
         if not self.fluid.enabled:
             return
-        rho_tilde = self._evaluate(
-            system, n_tilde, n_with_core_tilde, requires_grad=requires_grad
-        )
+        rho_tilde = self._evaluate(system, fields, requires_grad=requires_grad)
         system.energy["Afluid"] = self.fluid.model.energy.total
         if requires_grad:
-            n_tilde.grad[0] += rho_tilde.grad
+            fields.n_tilde.grad[0] += rho_tilde.grad
 
     def accumulate_geometry_grad(
         self,
         system: qimpy.dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: qimpy.dft.electrons.DensityFields,
     ) -> None:
         if not self.fluid.enabled:
             return
         ions = system.ions
         if not (ions.rho_tilde.requires_grad or ions.n_core_tilde.requires_grad):
             return
-        rho_tilde = self._evaluate(
-            system, n_tilde, n_with_core_tilde, requires_grad=True
-        )
+        rho_tilde = self._evaluate(system, fields, requires_grad=True)
         if ions.rho_tilde.requires_grad:
             ions.rho_tilde.grad += rho_tilde.grad

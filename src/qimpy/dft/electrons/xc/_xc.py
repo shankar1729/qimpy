@@ -7,9 +7,9 @@ import torch.distributed as dist
 from qimpy import log, rc, TreeNode, dft
 from qimpy.profiler import StopWatch
 from qimpy.io import CheckpointPath, CheckpointContext, Unit
-from qimpy.grid import FieldH, FieldR
 from qimpy.dft.ions import Ions
 from qimpy.symmetries import Symmetries
+from .. import DensityFields, SpinBasis
 from .functional import (
     Functional,
     combine_exx,
@@ -29,6 +29,7 @@ class XC(TreeNode):
     _functionals: list[Functional]  #: list of functionals that add up to XC
     plus_U: PlusU | None  #: optional DFT+U correction
     exact_exchange: ExactExchange | None  #: optional exact-exchange contribution
+    need_n: bool  #: whether overall functional needs real-space density
     need_sigma: bool  #: whether overall functional needs gradient
     need_lap: bool  #: whether overall functional needs laplacian
     need_tau: bool  #: whether overall functional needs KE density
@@ -137,6 +138,7 @@ class XC(TreeNode):
         )
 
         # Collect overall needs:
+        self.need_n = bool(self._functionals)
         self.need_sigma = any(func.needs_sigma for func in self._functionals)
         self.need_lap = any(func.needs_lap for func in self._functionals)
         self.need_tau = any(func.needs_tau for func in self._functionals)
@@ -151,117 +153,68 @@ class XC(TreeNode):
     def update(
         self,
         system: dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: DensityFields,
         *,
         requires_grad: bool,
     ) -> None:
-        """Compute exchange-correlation energy and potentials.
-        Evaluates XC on `n_with_core_tilde` (electron + core density) and `tau_tilde`
-        (if `need_tau` is True), updating `system.energy["Exc"]` and accumulating
-        gradients into `n_with_core_tilde.grad` and `tau_tilde.grad` when
-        `requires_grad` is True.
+        """Compute exchange-correlation energy and potentials on real-space `fields`,
+        updating `system.energy["Exc"]` and accumulating gradients when `requires_grad`.
         """
         if not self._functionals:
             system.energy["Exc"] = torch.tensor(0.0, device=rc.device)
             return
-        grid = n_with_core_tilde.grid
+        assert fields.n is not None
+        n_in = fields.n
+        grid = n_in.grid
         watch = StopWatch("xc.prepare")
-        n_in = ~n_with_core_tilde
-        n_densities = n_in.data.shape[0]
 
-        # Initialize local spin basis for vector-spin mode:
-        if n_densities == 4:
-            Mvec = n_in.data[1:]
-            MmagInv = 1.0 / Mvec.norm(dim=0).clamp(min=N_CUT)
-            Mhat = Mvec * MmagInv  # regularized unit vector
-
-        # Get required quantities in local-spin basis:
-        def from_magnetization(X_in: FieldR) -> torch.Tensor:
-            """Transform a density-like quantity `x` from magnetization to up/dn basis.
-            First dimension of `X_in` must be the spin dimension."""
-            x_in = X_in.data
-            if n_densities == 1:
-                return x_in
-            x = torch.empty((2,) + x_in.shape[1:], dtype=x_in.dtype, device=x_in.device)
-            if n_densities == 4:
-                # Broadcast Mhat with any batch dimensions of x_in:
-                n_batch = len(x_in.shape) - 4
-                Mhat_view = Mhat.view((3,) + (1,) * n_batch + Mhat.shape[1:])
-                # Project vector component of x against Mhat:
-                xM = (x_in[1:] * Mhat_view).sum(dim=0)
-                x[0] = 0.5 * (x_in[0] + xM)
-                x[1] = 0.5 * (x_in[0] - xM)
-            else:  # n_densities == 2:
-                x[0] = 0.5 * (x_in[0] + x_in[1])
-                x[1] = 0.5 * (x_in[0] - x_in[1])
-            return x
-
-        n = from_magnetization(n_in)
-        n_spins = n.shape[0]  # always 1 or 2 (local basis in vector case)
-        density = getattr(system.electrons, "density", None)
-        n_aug_tilde = getattr(density, "n_aug_tilde", None)
-        has_n_aug = n_aug_tilde is not None
-        has_n_core = (n_with_core_tilde is not n_tilde) and any(
-            bool(ps.n_core.f.any()) for ps in system.ions.pseudopotentials
-        )
-        need_tau_aug = self.need_tau and (has_n_aug or has_n_core)
-
-        # --- density gradient:
-        if self.need_sigma or need_tau_aug:
-            Dn_in = ~(n_with_core_tilde.gradient(dim=1))
-            Dn = from_magnetization(Dn_in)
-        if self.need_sigma:
-            sigma = torch.empty(
-                (2 * n_spins - 1,) + n.shape[1:], dtype=n.dtype, device=n.device
-            )
-            for s1 in range(n_spins):
-                for s2 in range(s1, n_spins):
-                    sigma[s1 + s2] = (Dn[s1] * Dn[s2]).sum(dim=0)
-        else:
-            sigma = torch.tensor(0.0, device=n.device)
-        # --- laplacian:
-        if self.need_lap:
-            lap_in = ~(n_with_core_tilde.laplacian())
-            lap = from_magnetization(lap_in)
-        else:
-            lap = torch.tensor(0.0, device=n.device)
-        # --- KE density (with orbital-free augmentation for n_aug + n_core):
-        if self.need_tau:
-            tau_in = ~tau_tilde
-            tau = from_magnetization(tau_in)
-            if need_tau_aug:
-                n_val_tilde = (
-                    n_tilde if (n_aug_tilde is None) else (n_tilde - n_aug_tilde)
+        # Transform to local collinear spin channels (detached/cloned to avoid mutating fields):
+        with torch.no_grad():
+            spin_basis = SpinBasis(n_in)
+            n = spin_basis.to_spins(n_in).detach()
+            if spin_basis.n_densities == 1:
+                n = n.clone()
+            n_spins = spin_basis.n_spins
+            if self.need_sigma:
+                assert fields.Dn is not None
+                Dn_in = fields.Dn
+                Dn = spin_basis.to_spins(Dn_in).detach()
+                sigma = torch.empty(
+                    (2 * n_spins - 1,) + n.shape[1:], dtype=n.dtype, device=n.device
                 )
-                n_val_in = ~n_val_tilde
-                n_val = from_magnetization(n_val_in)
-                Dn_val_in = ~(n_val_tilde.gradient(dim=1))
-                Dn_val = from_magnetization(Dn_val_in)
-                n_of = n.clone().detach().requires_grad_(requires_grad)
-                Dn_of = Dn.detach().requires_grad_(requires_grad)
-                n_val_of = n_val.clone().detach().requires_grad_(requires_grad)
-                Dn_val_of = Dn_val.detach().requires_grad_(requires_grad)
-                tau_of_tot = _tau_of(n_of, Dn_of, n_spins)
-                tau_of_val = _tau_of(n_val_of, Dn_val_of, n_spins)
-                tau = tau + (tau_of_tot - tau_of_val).detach()
-        else:
-            tau = torch.tensor(0.0, device=n.device)
+                for s1 in range(n_spins):
+                    for s2 in range(s1, n_spins):
+                        sigma[s1 + s2] = (Dn[s1] * Dn[s2]).sum(dim=0)
+            else:
+                sigma = torch.tensor(0.0, device=n.device)
+            if self.need_lap:
+                assert fields.lap is not None
+                lap_in = fields.lap
+                lap = spin_basis.to_spins(lap_in).detach()
+                if spin_basis.n_densities == 1:
+                    lap = lap.clone()
+            else:
+                lap = torch.tensor(0.0, device=n.device)
+            if self.need_tau:
+                assert fields.tau is not None
+                tau_in = fields.tau
+                tau = spin_basis.to_spins(tau_in).detach()
+                if spin_basis.n_densities == 1:
+                    tau = tau.clone()
+            else:
+                tau = torch.tensor(0.0, device=n.device)
 
-        # Clamp low densities for numerical stability:
-        clamp_sel = torch.where(n < N_CUT)
-        n[clamp_sel] = N_CUT
-        if self.need_tau:
-            clamp_tau_sel = torch.where(tau < TAU_CUT)
-            tau[clamp_tau_sel] = TAU_CUT
+            # Clamp low densities for numerical stability:
+            clamp_sel = torch.where(n < N_CUT)
+            n[clamp_sel] = N_CUT
+            if self.need_tau:
+                clamp_tau_sel = torch.where(tau < TAU_CUT)
+                tau[clamp_tau_sel] = TAU_CUT
         watch.stop()
 
         # Evaluate functionals:
         watch = StopWatch("xc.functional")
-        assert (
-            requires_grad == n_with_core_tilde.requires_grad == tau_tilde.requires_grad
-        )
+        assert requires_grad == n_in.requires_grad
         if grid.lattice.requires_grad:
             assert requires_grad  # Must request density gradients during stress calc.
         if requires_grad:
@@ -274,113 +227,27 @@ class XC(TreeNode):
             E += functional(n, sigma, lap, tau, requires_grad).detach() * grid.dV
         watch.stop()
 
-        # Gradient propagation for potential:
-        def from_magnetization_grad(x: torch.Tensor, X_in: FieldR) -> None:
-            """Gradient propagation corresponding to `from_magnetization`.
-            Sets the gradient contribution to `X_in.grad` from `x.grad`.
-            In vector-spin mode, this also contributes to `n_in.grad`, even
-            when `x` is not `n` because `n` determines `Mhat`."""
-            assert x.grad is not None
-            if n_densities == 1:
-                X_in.grad = FieldR(grid, data=x.grad)
-                return
-            X_in.grad = FieldR(
-                grid,
-                data=torch.empty(
-                    (n_densities,) + x.shape[1:], dtype=x.dtype, device=x.device
-                ),
-            )
-            X_in.grad.data[0] = 0.5 * (x.grad[0] + x.grad[1])
-            x_diff_grad = 0.5 * (x.grad[0] - x.grad[1])
-            if n_densities == 4:
-                # Broadcast Mhat with any batch dimensions of x_in:
-                n_batch = len(x.shape) - 4
-                Mhat_view = Mhat.view((3,) + (1,) * n_batch + Mhat.shape[1:])
-                # Propagate x_diff_grad (which is Mhat_grad) to x_in.grad:
-                X_in.grad.data[1:] = x_diff_grad * Mhat_view
-                # Additional propagation of Mhat_grad to n_in.grad:
-                x_vec = X_in.data[1:]
-                M_grad = (
-                    x_diff_grad
-                    * MmagInv
-                    * (x_vec - Mhat_view * (Mhat_view * x_vec).sum(dim=0))
-                )
-                if n_batch:
-                    batch_dims = tuple(range(1, 1 + n_batch))
-                    M_grad = M_grad.sum(dim=batch_dims)
-                n_in.grad.data[1:] += M_grad
-            else:  # n_densities == 2:
-                X_in.grad.data[1] = x_diff_grad
-
+        # Propagate local-spin gradients back into real-space `fields`:
         if requires_grad:
             watch = StopWatch("xc.propagate_grad")
-            assert n.grad is not None
+            assert (n.grad is not None) and (n_in.grad is not None)
+            n.grad[clamp_sel] = 0.0  # account for any clamping
+            spin_basis.to_spins_grad(n.grad, n_in, n_in.grad)
+            if self.need_sigma:
+                assert sigma.grad is not None
+                Dn_grad = torch.zeros_like(Dn)
+                for s1 in range(n_spins):
+                    for s2 in range(s1, n_spins):
+                        Dn_grad[s1] += sigma.grad[s1 + s2] * Dn[s2]
+                        Dn_grad[s2] += sigma.grad[s1 + s2] * Dn[s1]
+                spin_basis.to_spins_grad(Dn_grad, Dn_in, n_in.grad)
+            if self.need_lap:
+                assert lap.grad is not None
+                spin_basis.to_spins_grad(lap.grad, lap_in, n_in.grad)
             if self.need_tau:
                 assert tau.grad is not None
                 tau.grad[clamp_tau_sel] = 0.0
-                if need_tau_aug:
-                    (tau_of_tot - tau_of_val).backward(tau.grad)
-                    assert (
-                        (n_of.grad is not None)
-                        and (Dn_of.grad is not None)
-                        and (n_val_of.grad is not None)
-                        and (Dn_val_of.grad is not None)
-                    )
-                    n.grad += n_of.grad
-            n.grad[clamp_sel] = 0.0  # account for any clamping
-            from_magnetization_grad(n, n_in)
-            # --- contributions from GGA gradients and/or tau_OF gradient terms:
-            if self.need_sigma or need_tau_aug:
-                Dn.grad = torch.zeros_like(Dn)
-                if self.need_sigma:
-                    assert sigma.grad is not None
-                    for s1 in range(n_spins):
-                        for s2 in range(s1, n_spins):
-                            Dn.grad[s1] += sigma.grad[s1 + s2] * Dn[s2]
-                            Dn.grad[s2] += sigma.grad[s1 + s2] * Dn[s1]
-                if need_tau_aug:
-                    assert Dn_of.grad is not None
-                    Dn.grad += Dn_of.grad
-                from_magnetization_grad(Dn, Dn_in)
-                n_with_core_tilde.grad -= (~(Dn_in.grad)).divergence(dim=1)
-                if grid.lattice.requires_grad:
-                    grid.lattice.grad -= (
-                        Dn_in.grad[:, None, :] ^ Dn_in[:, :, None]
-                    ).sum(dim=0)
-            # --- contributions from Laplacian:
-            if self.need_lap:
-                from_magnetization_grad(lap, lap_in)
-                lap_in_grad_tilde = ~lap_in.grad
-                n_with_core_tilde.grad += lap_in_grad_tilde.laplacian()
-                if grid.lattice.requires_grad:
-                    grid.lattice.grad += 2.0 * (
-                        n_with_core_tilde.gradient()[:, None]
-                        ^ lap_in_grad_tilde.gradient()[None, :]
-                    ).sum(dim=2)
-            # --- contributions from KE density:
-            if self.need_tau:
-                from_magnetization_grad(tau, tau_in)
-                tau_tilde.grad += ~tau_in.grad
-                if need_tau_aug:
-                    assert (n_val_of.grad is not None) and (Dn_val_of.grad is not None)
-                    from_magnetization_grad(n_val_of, n_val_in)
-                    from_magnetization_grad(Dn_val_of, Dn_val_in)
-                    V_val_diff = ~(n_val_in.grad) - (~(Dn_val_in.grad)).divergence(
-                        dim=1
-                    )
-                    n_tilde.grad += V_val_diff
-                    if (
-                        has_n_aug
-                        and (density is not None)
-                        and (n_tilde is density.n_tilde)
-                    ):
-                        density._V_aug_offset = -V_val_diff
-                    if grid.lattice.requires_grad:
-                        grid.lattice.grad -= (
-                            Dn_val_in.grad[:, None, :] ^ Dn_val_in[:, :, None]
-                        ).sum(dim=0)
-            # --- direct n contributions
-            n_with_core_tilde.grad += ~n_in.grad
+                spin_basis.to_spins_grad(tau.grad, tau_in, n_in.grad)
             watch.stop()
 
         # Collect energy
@@ -391,30 +258,12 @@ class XC(TreeNode):
     def accumulate_geometry_grad(
         self,
         system: dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: DensityFields,
     ) -> None:
-        """Accumulate XC GGA/meta-GGA lattice stress and core-density gradients."""
-        self.update(
-            system,
-            n_tilde,
-            tau_tilde,
-            n_with_core_tilde,
-            requires_grad=True,
-        )
+        """Accumulate XC GGA/meta-GGA energy-volume stress and field gradients."""
+        self.update(system, fields, requires_grad=True)
         if system.lattice.requires_grad:
             system.lattice.grad += torch.eye(3, device=rc.device) * system.energy["Exc"]
-
-
-def _tau_of(n_s: torch.Tensor, Dn_s: torch.Tensor, n_spins: int) -> torch.Tensor:
-    """Orbital-free (TF + vW) kinetic energy density per local spin channel."""
-    n_safe = n_s.clamp(min=N_CUT)
-    tf_prefac = 0.3 * ((3.0 * (np.pi**2) * n_spins) ** (2.0 / 3.0))
-    tau_tf = tf_prefac * (n_safe ** (5.0 / 3.0))
-    sigma_diag = Dn_s.square().sum(dim=1)
-    tau_vw = torch.where(n_s > N_CUT, sigma_diag / (8.0 * n_safe), 0.0)
-    return tau_tf + tau_vw
 
 
 _INTERNAL_HYBRIDS: dict[str, tuple[float, float]] = {

@@ -273,28 +273,27 @@ def _update_pulay(ions: ions.Ions, basis: dft.electrons.Basis) -> torch.Tensor:
 class LocalPS:
     """Local pseudopotential energy term of total electron density."""
 
+    need_n: bool = False
+    need_sigma: bool = False
+    need_lap: bool = False
     need_tau: bool = False
 
     def update(
         self,
         system: qimpy.dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: dft.electrons.DensityFields,
         *,
         requires_grad: bool,
     ) -> None:
-        rho_tilde = n_tilde[0]
+        rho_tilde = fields.n_tilde[0]
         system.energy["Eloc"] = (rho_tilde ^ system.ions.Vloc_tilde).detach()
         if requires_grad:
-            n_tilde.grad[0] += system.ions.Vloc_tilde
+            fields.n_tilde.grad[0] += system.ions.Vloc_tilde
 
     def accumulate_geometry_grad(
         self,
         system: qimpy.dft.System,
-        n_tilde: FieldH,
-        tau_tilde: FieldH,
-        n_with_core_tilde: FieldH,
+        fields: dft.electrons.DensityFields,
     ) -> None:
         if system.ions.Vloc_tilde.requires_grad:
-            system.ions.Vloc_tilde.grad += n_tilde[0]
+            system.ions.Vloc_tilde.grad += fields.n_tilde[0]

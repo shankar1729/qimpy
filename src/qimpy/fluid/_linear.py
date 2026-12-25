@@ -17,12 +17,12 @@ class Variant(Protocol):
 
     shape: FieldR  #: cavity shape function
 
-    def update_shape(self, n_tilde: FieldH) -> None:
-        """Update `shape` from electron density `n_tilde`."""
+    def update_shape(self, n: FieldR) -> None:
+        """Update `shape` from real-space electron density `n`."""
         ...
 
-    def propagate_shape_grad(self, n_tilde: FieldH) -> None:
-        """Propagate gradient from `shape.grad` to `n_tilde.grad` (accumulate)."""
+    def propagate_shape_grad(self, n: FieldR) -> None:
+        """Propagate gradient from `shape.grad` to `n.grad` (accumulate)."""
         ...
 
     def update_energy(self, energy: Energy) -> None:
@@ -114,8 +114,8 @@ class Linear(LinearSolve[FieldH]):
         return vector.convolve(self.Kkernel)
 
     @stopwatch(name="Linear.calculate")
-    def update(self, n_tilde: FieldH, rho_tilde: FieldH, phi_o_offset: float) -> None:
-        self.variant.update_shape(n_tilde)
+    def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
+        self.variant.update_shape(n)
         shape = self.variant.shape
         self.epsilon = 1.0 + (self.epsilon_0 - 1.0) * shape
 
@@ -129,7 +129,7 @@ class Linear(LinearSolve[FieldH]):
         self.energy["Acoulomb"] = -0.5 * (
             self.phi_tilde ^ self.hessian(self.phi_tilde)
         ) + ((self.phi_tilde - 0.5 * phi_ext_tilde) ^ rho_tilde)
-        if n_tilde.requires_grad:
+        if n.requires_grad:
             grad_phi_sq = (
                 (~self.phi_tilde.gradient(zero_nyquist=self.zero_nyquist))
                 .data.square()
@@ -152,7 +152,7 @@ class Linear(LinearSolve[FieldH]):
         self.energy["muShift"] = -phi_o_offset * rho_tilde.integral()
 
         # Propagate gradients as needed:
-        if n_tilde.requires_grad:
-            self.variant.propagate_shape_grad(n_tilde)
+        if n.requires_grad:
+            self.variant.propagate_shape_grad(n)
         if rho_tilde.requires_grad:
             rho_tilde.grad += self.phi_tilde - phi_ext_tilde

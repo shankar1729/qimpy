@@ -240,6 +240,7 @@ def test_xc_tau_clamp(
 ) -> None:
     """Verify `XC.update` clamps `tau < TAU_CUT` and zeros its gradient there."""
     from qimpy.dft import System
+    from qimpy.dft.electrons import DensityFields
 
     system: System = make_dft_system(  # type: ignore[assignment]
         "Fd3m_diamond",
@@ -264,13 +265,16 @@ def test_xc_tau_clamp(
 
     # Verify finite energy and zeroed vtau on the clamped negative-tau region:
     n_tilde = ~n_r
-    tau_tilde = ~tau_r
-    n_tilde.requires_grad_(True, clear=True)
-    tau_tilde.requires_grad_(True, clear=True)
-    system.electrons.xc.update(system, n_tilde, tau_tilde, n_tilde, requires_grad=True)
+    Dn_r = ~(n_tilde.gradient(dim=1))
+    n_r.requires_grad_(True, clear=True)
+    Dn_r.requires_grad_(True, clear=True)
+    tau_r.requires_grad_(True, clear=True)
+    fields = DensityFields(n_tilde=n_tilde, n=n_r, Dn=Dn_r, tau=tau_r)
+    system.electrons.xc.update(system, fields, requires_grad=True)
 
     assert np.isfinite(float(system.energy["Exc"]))
-    vtau_r = (~tau_tilde.grad).data
+    assert tau_r.grad is not None
+    vtau_r = tau_r.grad.data
     assert torch.isfinite(vtau_r).all()
     if nx > 1:
         assert torch.allclose(

@@ -7,7 +7,7 @@ import numpy as np
 
 from qimpy import TreeNode, Energy
 from qimpy.io import CheckpointPath
-from qimpy.grid import FieldR, FieldH
+from qimpy.grid import FieldR
 from .. import set_solvent_properties
 
 
@@ -35,21 +35,21 @@ class LA12(TreeNode):
         super().__init__()
         set_solvent_properties(solvent, LA12_PARAMS, dict(nc=nc, sigma=sigma), self)
 
-    def update_shape(self, n_tilde: FieldH) -> None:
-        n = (~n_tilde[0]).data
+    def update_shape(self, n_in: FieldR) -> None:
+        n = n_in.data[0]
         eta = np.sqrt(0.5) / self.sigma
         self._n_sign = n.sign()
         self._erfc_arg = eta * (n.abs() / self.nc).log()
-        self.shape = FieldR(n_tilde.grid, data=0.5 * torch.erfc(self._erfc_arg))
+        self.shape = FieldR(n_in.grid, data=0.5 * torch.erfc(self._erfc_arg))
 
-    def propagate_shape_grad(self, n_tilde: FieldH) -> None:
-        assert self.shape.grad is not None
+    def propagate_shape_grad(self, n_in: FieldR) -> None:
+        assert (self.shape.grad is not None) and (n_in.grad is not None)
         eta = np.sqrt(0.5) / self.sigma
         prefactor = (
             (-eta / (self.nc * np.sqrt(np.pi))) * self.shape.grad.data * self._n_sign
         )
         exp_arg = -self._erfc_arg * (self._erfc_arg + 1.0 / eta)
-        n_tilde.grad[0] += ~FieldR(n_tilde.grid, data=prefactor * torch.exp(exp_arg))
+        n_in.grad.data[0] += prefactor * torch.exp(exp_arg)
 
     def update_energy(self, energy: Energy) -> None:
         pass  # purely electrostatic model

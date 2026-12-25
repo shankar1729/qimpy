@@ -10,7 +10,9 @@ __all__ = (
     "Kinetic",
     "Nonlocal",
     "Density",
+    "DensityFields",
     "DensityTerm",
+    "SpinBasis",
     "Davidson",
     "CheFSI",
     "SCF",
@@ -24,7 +26,7 @@ from ._basis import Basis
 from ._wavefunction import Wavefunction
 from ._wavefunction_transform import WavefunctionTransform
 from ._functional import Functional, Kinetic, Nonlocal
-from ._density import Density, DensityTerm
+from ._density import Density, DensityFields, DensityTerm, SpinBasis
 from ._davidson import Davidson
 from ._chefsi import CheFSI
 from ._scf import SCF
