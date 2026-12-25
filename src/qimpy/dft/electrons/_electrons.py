@@ -355,7 +355,12 @@ class Electrons(TreeNode):
     @property
     def need_full_projectors(self) -> bool:
         """Whether full-basis projectors are necessary."""
-        return isinstance(self.diagonalize, CheFSI) and (
+        need_exx_proj = (
+            hasattr(self, "xc")
+            and bool(self.xc.exact_exchange)
+            and self.basis.ions.has_ultrasoft
+        )
+        return (isinstance(self.diagonalize, CheFSI) or need_exx_proj) and (
             self.basis.division.n_procs > 1
         )
 

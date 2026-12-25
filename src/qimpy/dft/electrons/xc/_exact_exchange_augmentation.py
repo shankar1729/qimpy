@@ -1,0 +1,313 @@
+from __future__ import annotations
+from collections.abc import Sequence
+from typing import NamedTuple
+
+import numpy as np
+import torch
+
+from qimpy import dft, rc
+from qimpy.dft.ions import Pseudopotential
+from qimpy.dft.ions._augmentation import ATOM_CHUNK_BYTES
+from qimpy.grid import FieldG, FieldH, Grid
+from qimpy.grid.coulomb._cached import KernelCached
+from qimpy.math import RadialFunction, spherical_harmonics as sh
+from qimpy.math.quintic_spline import Interpolator
+
+
+class _DeltaKData(NamedTuple):
+    """Cached G-sphere indices and `Q(G + delta_k)` data for one `(is_complex, delta_k)`."""
+
+    index_flat: torch.Tensor  #: Indices of |G + delta_k| <= G_cut into flattened mesh
+    q_frac_sel: torch.Tensor  #: Selected fractional G + delta_k vectors (nG x 3)
+    rad_Y: list[torch.Tensor]  #: Per-species i^L Q(q) Y_LM(q) of shape (n_ch, nG)
+
+
+class _SpeciesAugmentation:
+    """Pair-density augmentation data for one ultrasoft species."""
+
+    atom_slice: slice
+    proj_slice: slice
+    ps: Pseudopotential
+    n_proj: int
+    n_spinor: int
+    n_proj_s: int
+    n_atoms: int
+    overlaps_lj: torch.Tensor | None
+    q_idx: torch.Tensor
+    lm_idx: torch.Tensor
+    phase_L: torch.Tensor
+    gaunt_ch: torch.Tensor
+
+    def __init__(
+        self,
+        atom_slice: slice,
+        proj_slice: slice,
+        ps: Pseudopotential,
+        n_spinor: int,
+    ) -> None:
+        assert ps.Q is not None
+        self.atom_slice = atom_slice
+        self.proj_slice = proj_slice
+        self.ps = ps
+        self.n_proj = ps.n_projectors
+        self.n_spinor = n_spinor
+        self.n_proj_s = self.n_proj * n_spinor
+        self.n_atoms = atom_slice.stop - atom_slice.start
+        self.overlaps_lj = (
+            ps.pqn_beta.overlaps_lj(diagonal_only=True)
+            if ((n_spinor == 2) and ps.is_relativistic)
+            else None
+        )
+
+        # Compress (q, L, M) channels where L matches ps.Q.l (preserving ps.gaunt layout):
+        L_max_sp = int(ps.Q.l.max().item())
+        L_all = torch.arange(L_max_sp + 1, device=rc.device)
+        L_all = L_all.repeat_interleave(2 * L_all + 1)
+        is_even = L_all % 2 == 0
+        LM_cat = torch.cat((torch.where(is_even)[0], torch.where(~is_even)[0]))
+        gaunt_cat = torch.cat(ps.gaunt, dim=1)  # (n_Q, n_LM_sp, n_proj, n_proj)
+        q_idx, col_idx = torch.where(ps.Q.l[:, None] == L_all[LM_cat][None, :])
+        self.q_idx = q_idx
+        self.lm_idx = LM_cat[col_idx]
+        L_ch = L_all[self.lm_idx]
+        self.phase_L = ((1j) ** L_ch).to(torch.cdouble)
+        self.gaunt_ch = gaunt_cat[q_idx, col_idx].to(torch.cdouble)  # (n_ch, p, p)
+
+    @property
+    def n_ch(self) -> int:
+        return int(self.q_idx.shape[0])
+
+    def prepare_proj(self, proj: torch.Tensor) -> torch.Tensor:
+        """Extract species projections `(n_spin, n_proj_tot, n_bands)` with `overlaps_lj`."""
+        P = proj[:, self.proj_slice, :].unflatten(1, (self.n_atoms, self.n_proj_s))
+        if self.overlaps_lj is not None:
+            P = torch.einsum("ij, saj b -> saib", self.overlaps_lj, P)
+        if self.n_spinor == 2:
+            P = P.unflatten(2, (self.n_proj, 2))
+        return P
+
+    def finish_proj_grad(self, P_eff_grad: torch.Tensor) -> torch.Tensor:
+        """Map species projector gradient back through `overlaps_lj` and flatten."""
+        if self.n_spinor == 2:
+            P_eff_grad = P_eff_grad.flatten(2, 3)  # merge (n_proj, n_spinor)
+        if self.overlaps_lj is not None:
+            P_eff_grad = torch.einsum("ij, sajb -> saib", self.overlaps_lj, P_eff_grad)
+        return P_eff_grad.flatten(1, 2)  # (n_spin, n_atoms * n_proj_s, n_bands)
+
+    def atom_chunks(self, n_batch: int, nG: int) -> list[slice]:
+        """Split atoms so `(n_batch, n_ch, nG)` complex intermediates fit `ATOM_CHUNK_BYTES`."""
+        bytes_per_atom = 16 * max(1, n_batch) * max(1, nG * self.n_ch)
+        n_chunk = max(1, ATOM_CHUNK_BYTES // bytes_per_atom)
+        return [
+            slice(i, min(i + n_chunk, self.n_atoms))
+            for i in range(0, self.n_atoms, n_chunk)
+        ]
+
+
+class PairAugmentation:
+    """Ultrasoft pair-density augmentation on the wavefunction density grid for EXX."""
+
+    grid: Grid
+    ions: dft.ions.Ions
+    n_spins: int
+    n_spinor: int
+    L_max: int
+    G_cut_max: float
+    species: list[_SpeciesAugmentation]
+    _dk_cache: dict[tuple[bool, tuple[float, float, float] | None], _DeltaKData]
+    _cached_Gbasis: torch.Tensor | None
+
+    def __init__(
+        self,
+        grid: Grid,
+        ions: dft.ions.Ions,
+        n_spins: int,
+        n_spinor: int,
+    ) -> None:
+        self.grid = grid
+        self.ions = ions
+        self.n_spins = n_spins
+        self.n_spinor = n_spinor
+        self._dk_cache = {}
+        self._cached_Gbasis = None
+
+        self.species = []
+        i_proj_start = 0
+        for ps, atom_slice in zip(ions.pseudopotentials, ions.slices):
+            n_atoms = atom_slice.stop - atom_slice.start
+            n_proj_s = ps.n_projectors * n_spinor
+            proj_slice = slice(i_proj_start, i_proj_start + n_atoms * n_proj_s)
+            i_proj_start = proj_slice.stop
+            if ps.Q is not None:
+                self.species.append(
+                    _SpeciesAugmentation(atom_slice, proj_slice, ps, n_spinor)
+                )
+
+        self.L_max = (
+            max(
+                int(sp.ps.Q.l.max().item())
+                for sp in self.species
+                if (sp.ps.Q is not None)
+            )
+            if self.species
+            else 0
+        )
+        gmax_list = [sp.ps.Gmax for sp in self.species if sp.ps.Gmax > 0.0]
+        self.G_cut_max = min(gmax_list) if gmax_list else float("inf")
+
+    def prepare_proj(self, proj: torch.Tensor) -> list[torch.Tensor]:
+        """Prepare per-species projector tensors from `(n_spin, n_proj_tot, n_bands)`."""
+        return [sp.prepare_proj(proj) for sp in self.species]
+
+    def augment(
+        self,
+        n_pair_tilde: FieldH | FieldG,
+        P_a: list[torch.Tensor],
+        P_b: list[torch.Tensor],
+        delta_k: Sequence[float] | torch.Tensor | None,
+    ) -> None:
+        """Add ultrasoft pair augmentation charges into `n_pair_tilde` in reciprocal space."""
+        if not self.species:
+            return
+        is_complex = n_pair_tilde.is_complex
+        dk_data = self._get_dk_data(is_complex, delta_k)
+        nG = int(dk_data.index_flat.shape[0])
+        if not nG:
+            return
+
+        n_a = P_a[0].shape[-1]
+        n_b = P_b[0].shape[-1]
+        n_s = self.n_spins
+        n_pairs = n_a * n_b * n_s
+        n_aug_flat = torch.zeros((n_pairs, nG), dtype=torch.cdouble, device=rc.device)
+
+        # Accumulate species contributions on the selected |G + delta_k| <= G_cut sphere:
+        pair_einsum = (
+            "sniSa, snjSb -> absnij" if self.n_spinor == 2 else "snia, snjb -> absnij"
+        )
+        for sp, P_a_sp, P_b_sp, rad_Y in zip(self.species, P_a, P_b, dk_data.rad_Y):
+            rho_sp = torch.einsum(pair_einsum, P_a_sp, P_b_sp.conj())
+            coeff = torch.einsum("qij, absnij -> absnq", sp.gaunt_ch, rho_sp).flatten(
+                0, 2
+            )
+            for atoms in sp.atom_chunks(max(n_pairs, sp.n_ch), nG):
+                Q_chunk = self._get_Q_chunk(dk_data, sp, rad_Y, atoms)
+                n_aug_flat += coeff[:, atoms].flatten(1, 2) @ Q_chunk
+
+        # Add with 1/volume normalization matching soft pair density:
+        inv_volume = 1.0 / self.grid.lattice.volume
+        data_flat = n_pair_tilde.data.flatten(-3, -1)
+        data_flat[..., dk_data.index_flat] += (inv_volume * n_aug_flat).view(
+            n_a, n_b, n_s, nG
+        )
+
+    def accumulate_proj_grad(
+        self,
+        V_pair_tilde: FieldH | FieldG,
+        P_b: list[torch.Tensor],
+        fp: torch.Tensor,
+        prefac_H: float,
+        HC_proj: torch.Tensor,
+        delta_k: Sequence[float] | torch.Tensor | None,
+    ) -> None:
+        """Project reciprocal-space `V_pair_tilde` onto Q and accumulate into `HC_proj`."""
+        if not self.species:
+            return
+        is_complex = V_pair_tilde.is_complex
+        dk_data = self._get_dk_data(is_complex, delta_k)
+        nG = int(dk_data.index_flat.shape[0])
+        if not nG:
+            return
+
+        n_a, n_b, n_s = V_pair_tilde.data.shape[:3]
+        n_pairs = n_a * n_b * n_s
+        V_data = (
+            V_pair_tilde.data
+            if is_complex
+            else (V_pair_tilde.data * self.grid.weight2H)
+        )
+        V_w = V_data.flatten(-3, -1)[..., dk_data.index_flat].reshape(n_pairs, nG)
+        fp_w = fp * prefac_H  # (n_spin, n_b)
+
+        proj_einsum = (
+            "absnij, snjSb, sb -> sniSa"
+            if self.n_spinor == 2
+            else "absnij, snjb, sb -> snia"
+        )
+        for sp, P_b_sp, rad_Y in zip(self.species, P_b, dk_data.rad_Y):
+            V_coeff = torch.empty(
+                (n_pairs, sp.n_atoms, sp.n_ch), dtype=torch.cdouble, device=rc.device
+            )
+            for atoms in sp.atom_chunks(max(n_pairs, sp.n_ch), nG):
+                Q_chunk = self._get_Q_chunk(dk_data, sp, rad_Y, atoms)
+                V_q = V_w @ Q_chunk.conj().T
+                if not is_complex:
+                    V_q = V_q.real.to(torch.cdouble)
+                V_coeff[:, atoms] = V_q.unflatten(
+                    1, (atoms.stop - atoms.start, sp.n_ch)
+                )
+
+            V_coeff_view = V_coeff.view(n_a, n_b, n_s, sp.n_atoms, sp.n_ch)
+            V_rho = torch.einsum("qij, absnq -> absnij", sp.gaunt_ch, V_coeff_view)
+            P_a_eff_grad = torch.einsum(proj_einsum, V_rho, P_b_sp, fp_w)
+            HC_proj[:, sp.proj_slice, :] += sp.finish_proj_grad(P_a_eff_grad)
+
+    def _get_Q_chunk(
+        self,
+        dk_data: _DeltaKData,
+        sp: _SpeciesAugmentation,
+        rad_Y: torch.Tensor,
+        atoms: slice,
+    ) -> torch.Tensor:
+        """Build `(n_chunk * n_ch, nG)` augmentation basis for atom chunk."""
+        start = sp.atom_slice.start
+        atom_slice_sub = slice(start + atoms.start, start + atoms.stop)
+        phase = self.ions.translation_phase(dk_data.q_frac_sel, atom_slice_sub).T
+        return (phase[:, None, :] * rad_Y[None, :, :]).flatten(0, 1)
+
+    def _get_dk_data(
+        self,
+        is_complex: bool,
+        delta_k: Sequence[float] | torch.Tensor | None,
+    ) -> _DeltaKData:
+        """Compute or retrieve cached `Q(G + delta_k)` data for `(is_complex, delta_k)`."""
+        lattice = self.grid.lattice
+        if lattice.Gbasis is not self._cached_Gbasis:
+            self._dk_cache.clear()
+            self._cached_Gbasis = lattice.Gbasis
+
+        dk_key, dk_tensor = KernelCached._normalize_dk(delta_k)
+        cache_key = (is_complex, dk_key)
+        if cache_key in self._dk_cache:
+            return self._dk_cache[cache_key]
+
+        R_lengths = lattice.Rbasis.norm(dim=0)
+        G_cut = np.pi * min(n / float(a) for n, a in zip(self.grid.shape, R_lengths))
+        if ke_cutoff := self.grid.ke_cutoff:
+            G_cut = min(G_cut, np.sqrt(2.0 * ke_cutoff))
+        G_cut = min(G_cut, self.G_cut_max)
+
+        iG_mesh = (
+            self.grid.get_mesh("G" if is_complex else "H")
+            .to(torch.double)
+            .flatten(0, 2)
+        )
+        q_frac = iG_mesh if (dk_tensor is None) else (iG_mesh + dk_tensor)
+        q_vec = q_frac @ lattice.Gbasis.T
+        q_mag = q_vec.norm(dim=-1)
+        index_flat = torch.where(q_mag <= G_cut)[0]
+        q_frac_sel = q_frac[index_flat]
+        q_sel = q_vec[index_flat]
+        q_mag_sel = q_mag[index_flat]
+
+        Y_sel = sh.get_harmonics(self.L_max, q_sel)
+        Ginterp = Interpolator(q_mag_sel, RadialFunction.DG)
+        rad_Y: list[torch.Tensor] = []
+        for sp in self.species:
+            assert sp.ps.Q is not None
+            Q_rad = Ginterp(sp.ps.Q.f_tilde_coeff)  # (n_Q, nG)
+            rad_Y.append(Q_rad[sp.q_idx] * (Y_sel[sp.lm_idx] * sp.phase_L[:, None]))
+
+        entry = _DeltaKData(index_flat=index_flat, q_frac_sel=q_frac_sel, rad_Y=rad_Y)
+        self._dk_cache[cache_key] = entry
+        return entry

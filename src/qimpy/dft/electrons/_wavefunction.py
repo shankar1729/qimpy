@@ -103,7 +103,7 @@ class Wavefunction(Gradable["Wavefunction"]):
             )
             # Projections of zero wavefunctions are always zero:
             self._proj = torch.zeros(
-                (n_spins, nk_mine, basis.ions.n_projectors, n_bands),
+                (n_spins, nk_mine, basis.ions.n_projectors * n_spinor, n_bands),
                 dtype=torch.cdouble,
                 device=rc.device,
             )

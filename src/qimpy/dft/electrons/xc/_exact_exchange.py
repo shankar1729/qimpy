@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import TreeNode, dft, rc
-from qimpy.grid import FieldC, FieldR, Grid
+from qimpy.grid import FieldC, FieldG, FieldH, FieldR, Grid
 from qimpy.grid.coulomb import ExchangeKernel, Regularization
 from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.lattice import Kmesh
@@ -15,6 +15,7 @@ from qimpy.math import abs_squared, dagger
 from qimpy.mpi import ProcessGrid, get_block_slices, globalreduce
 from qimpy.profiler import stopwatch, StopWatch
 from .. import Wavefunction, WavefunctionTransform
+from ._exact_exchange_augmentation import PairAugmentation
 
 
 class ExactExchange(TreeNode):
@@ -274,23 +275,42 @@ class ExactExchange(TreeNode):
 
         # Occupied mesh (could be different k-points/real_wf, but grid shape must agree):
         assert hasattr(self, "occupied")
-        basis_occ = self.occupied.C.basis
+        occ = self.occupied
+        basis_occ = occ.C.basis
         kpoints_occ = basis_occ.kpoints
         k_div_occ = kpoints_occ.division
         assert basis_occ.grid.shape == grid.shape
-        coeff_occ = self.occupied.C.coeff.contiguous()
-        f_occ = self.occupied.f.contiguous()
+        coeff_occ = occ.C.coeff.contiguous()
+        f_occ = occ.f.contiguous()
         n_bands_occ, _, n_basis_occ = coeff_occ.shape[2:]
-        group = self.occupied.group
+        group = occ.group
+        aug = occ.augmentation
+        n_kp_occ = 0 if (occ.proj_full is None) else int(occ.proj_full.shape[0])
+        proj_split = (
+            None if (aug is None) else (C_split.proj if need_split_basis else C.proj)
+        )
+        HC_proj = (
+            None
+            if ((proj_split is None) or (HC_split is None))
+            else torch.zeros_like(proj_split)
+        )
 
         # Collect owned sizes of coeff_occ on all processes:
         sizes_occ = torch.tensor(
-            [[k_div_occ.i_start, k_div_occ.i_stop, n_bands_occ, n_basis_occ]],
+            [
+                [
+                    k_div_occ.i_start,
+                    k_div_occ.i_stop,
+                    n_bands_occ,
+                    n_basis_occ,
+                    n_kp_occ,
+                ]
+            ],
             dtype=torch.long,
             device=rc.device,
         )
         sizes_occ_all = torch.empty(
-            (group.size(), 4), dtype=torch.long, device=rc.device
+            (group.size(), 5), dtype=torch.long, device=rc.device
         )
         dist.all_gather_into_tensor(sizes_occ_all, sizes_occ, group=group)
 
@@ -303,23 +323,55 @@ class ExactExchange(TreeNode):
         )
         for j_process, sizes_other in enumerate(sizes_occ_all.tolist()):
             # Dimensions of other:
-            ik_other_start, ik_other_stop, n_bands_other, n_basis_other = sizes_other
+            (
+                ik_other_start,
+                ik_other_stop,
+                n_bands_other,
+                n_basis_other,
+                n_kp_other,
+            ) = sizes_other
             nk_other = ik_other_stop - ik_other_start
             if not (nk_other and n_bands_other and n_basis_other):
                 continue
 
-            # Make other C, f available on all processes:
+            # Make other C, f (and unfolded projections if USPP) available on all processes:
             if group.rank() == j_process:
                 coeff_other = coeff_occ
                 f_other = f_occ
+                proj_other = (
+                    None if (occ.proj_full is None) else occ.proj_full.contiguous()
+                )
             else:
                 dims = (n_spin, nk_other, n_bands_other, n_spinor, n_basis_other)
                 coeff_other = torch.empty(dims, dtype=coeff_occ.dtype, device=rc.device)
                 f_other = torch.empty(dims[:3], dtype=f_occ.dtype, device=rc.device)
+                if occ.proj_full is not None:
+                    n_proj_s = occ.proj_full.shape[2]
+                    proj_other = torch.empty(
+                        (n_kp_other, n_spin, n_proj_s, n_bands_other),
+                        dtype=occ.proj_full.dtype,
+                        device=rc.device,
+                    )
+                else:
+                    proj_other = None
             coeff_other_view = torch.view_as_real(coeff_other)  # broadcast needs real
             dist.broadcast(coeff_other_view, group=group, group_src=j_process)
             dist.broadcast(f_other, group=group, group_src=j_process)
-            other = Other(coeff_other, f_other, ik_other_start)
+            if proj_other is not None:
+                if n_kp_other:
+                    dist.broadcast(
+                        torch.view_as_real(proj_other), group=group, group_src=j_process
+                    )
+                kp_offsets_other = [0]
+                for ik_o in range(ik_other_start, ik_other_stop):
+                    kp_offsets_other.append(
+                        kp_offsets_other[-1] + len(occ.transforms[ik_o])
+                    )
+            else:
+                kp_offsets_other = None
+            other = Other(
+                coeff_other, f_other, ik_other_start, proj_other, kp_offsets_other
+            )
 
             for ik_mine in range(nk):
                 ik = k_div.i_start + ik_mine
@@ -338,6 +390,14 @@ class ExactExchange(TreeNode):
                     Ipsi = _band_ifft(grid, coeff_slice, fft_index, real_wf)
                     f_b = None if f is None else f[:, ik_mine, b_slice]
                     IHpsi = None if HC_split is None else torch.zeros_like(Ipsi)
+                    proj_b = (
+                        None
+                        if (proj_split is None)
+                        else proj_split[:, ik_mine, :, b_slice]
+                    )
+                    HC_proj_b = (
+                        None if (HC_proj is None) else HC_proj[:, ik_mine, :, b_slice]
+                    )
                     self._apply_block(
                         EXX,
                         lattice_grad,
@@ -349,6 +409,8 @@ class ExactExchange(TreeNode):
                         other,
                         block_size,
                         scale_val,
+                        proj_b,
+                        HC_proj_b,
                     )
                     if IHpsi is not None:
                         assert HC_split is not None
@@ -359,6 +421,8 @@ class ExactExchange(TreeNode):
 
         if accumulate_HC is not None:
             assert HC_split is not None
+            if HC_proj is not None:
+                HC_split += C_split.beta @ HC_proj
             HC_result = HC_split.split_basis().wait() if need_split_basis else HC_split
             HC_result.constrain()
             accumulate_HC += HC_result
@@ -382,28 +446,37 @@ class ExactExchange(TreeNode):
         other: Other,
         block_size: int,
         scale_factor: float,
+        proj_b: torch.Tensor | None = None,
+        HC_proj_b: torch.Tensor | None = None,
     ) -> None:
         """Apply exact exchange to one real-space `b1` block against `other`."""
         grid = self.occupied.C.basis.grid
         real_wf = not Ipsi.is_complex()
         real_wf_occ = self.occupied.C.basis.real_wavefunctions
         FieldSpace = FieldR if (real_wf and real_wf_occ) else FieldC
-        coeff_other, f_other, ik_other_start = other
+        coeff_other, f_other, ik_other_start, proj_other, kp_offsets_other = other
+        aug = self.occupied.augmentation
+        P_a_list = None if (aug is None or proj_b is None) else aug.prepare_proj(proj_b)
         wk_other = self.occupied.wk_full
         prefac_H = -scale_factor * wk_other
         prefac_E = 0.5 * prefac_H * self.occupied.w_spin * wk
         Ipsi_by_V = (1 / grid.lattice.volume) * Ipsi
 
         # Plan for full-mesh kp (k') covered by k_other:
-        kp_entries: list[tuple[int, int, WavefunctionTransform]] = []
+        kp_entries: list[tuple[int, int, WavefunctionTransform, int]] = []
         for ik_other, f_other_i in enumerate(f_other.transpose(0, 1)):
             if not (n_active_bands := self._count_active_bands(f_other_i)):
                 continue
-            for transform in self.occupied.transforms[ik_other_start + ik_other]:
-                kp_entries.append((ik_other, n_active_bands, transform))
+            i_kp_base = 0 if (kp_offsets_other is None) else kp_offsets_other[ik_other]
+            for i_tr, transform in enumerate(
+                self.occupied.transforms[ik_other_start + ik_other]
+            ):
+                kp_entries.append(
+                    (ik_other, n_active_bands, transform, i_kp_base + i_tr)
+                )
 
         # Loop over full-mesh kp (k') covered by k_other:
-        for ik_other, n_active_bands, transform in kp_entries:
+        for ik_other, n_active_bands, transform, i_kp_other in kp_entries:
             kp = transform.basis_dst.k[0]
             delta_k = tuple((k - kp).tolist())
 
@@ -427,33 +500,100 @@ class ExactExchange(TreeNode):
                     Ipsi_p = Ipsi_p.to(Ipsi_by_V.dtype)
                 In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_cur, Ipsi_p.conj())
                 n_pair = FieldSpace(grid, data=In)
+
                 # Collect energy, stress, and Hamiltonian contributions as needed:
-                if (f is not None) or (IHpsi is not None):
-                    V_pair = self.occupied.kernel(n_pair, delta_k)
-                    if f is not None:
-                        E_pair = (n_pair ^ V_pair).real
-                        EXX += prefac_E * torch.einsum("sa, sb, abs ->", f, fp, E_pair)
-                    if IHpsi is not None:
-                        dIHpsi = torch.einsum(
-                            "absxyz, bsSxyz -> asSxyz",
-                            V_pair.data,
-                            Ipsi_p * (prefac_H * fp.T[:, :, None, None, None, None]),
+                if (aug is None) or (P_a_list is None):
+                    if (f is not None) or (IHpsi is not None):
+                        V_pair = self.occupied.kernel(n_pair, delta_k)
+                        if f is not None:
+                            E_pair = (n_pair ^ V_pair).real
+                            EXX += prefac_E * torch.einsum(
+                                "sa, sb, abs ->", f, fp, E_pair
+                            )
+                        if IHpsi is not None:
+                            _accumulate_soft_IHpsi(IHpsi, V_pair, Ipsi_p, fp, prefac_H)
+                    if lattice_grad is not None:
+                        assert f is not None
+                        S_pair = self.occupied.kernel.stress(n_pair, n_pair, delta_k)
+                        lattice_grad += prefac_E * torch.einsum(
+                            "sa, sb, ijabs -> ij", f, fp, S_pair
                         )
-                        if not IHpsi.is_complex() and dIHpsi.is_complex():
-                            dIHpsi = dIHpsi.real
-                        IHpsi += dIHpsi
-                if lattice_grad is not None:
-                    assert f is not None
-                    S_pair = self.occupied.kernel.stress(n_pair, n_pair, delta_k)
-                    lattice_grad += prefac_E * torch.einsum(
-                        "sa, sb, ijabs -> ij", f, fp, S_pair
-                    )
+                else:
+                    assert (proj_other is not None) and (aug is not None)
+                    P_b_list = aug.prepare_proj(proj_other[i_kp_other, :, :, bp_slice])
+                    if self.occupied.kernel.embedder is None:
+                        n_pair_tilde: FieldH | FieldG = ~n_pair
+                        aug.augment(n_pair_tilde, P_a_list, P_b_list, delta_k)
+                        if (f is not None) or (IHpsi is not None):
+                            V_pair_tilde = self.occupied.kernel(n_pair_tilde, delta_k)
+                            if f is not None:
+                                E_pair = (n_pair_tilde ^ V_pair_tilde).real
+                                EXX += prefac_E * torch.einsum(
+                                    "sa, sb, abs ->", f, fp, E_pair
+                                )
+                            if IHpsi is not None:
+                                _accumulate_soft_IHpsi(
+                                    IHpsi, ~V_pair_tilde, Ipsi_p, fp, prefac_H
+                                )
+                                if HC_proj_b is not None:
+                                    aug.accumulate_proj_grad(
+                                        V_pair_tilde,
+                                        P_b_list,
+                                        fp,
+                                        prefac_H,
+                                        HC_proj_b,
+                                        delta_k,
+                                    )
+                    else:
+                        n_aug_tilde: FieldH | FieldG = (
+                            FieldG if n_pair.is_complex else FieldH
+                        )(grid, shape_batch=In.shape[:3])
+                        aug.augment(n_aug_tilde, P_a_list, P_b_list, delta_k)
+                        n_pair_tot = n_pair + (~n_aug_tilde)
+                        if (f is not None) or (IHpsi is not None):
+                            V_pair = self.occupied.kernel(n_pair_tot, delta_k)
+                            if f is not None:
+                                E_pair = (n_pair_tot ^ V_pair).real
+                                EXX += prefac_E * torch.einsum(
+                                    "sa, sb, abs ->", f, fp, E_pair
+                                )
+                            if IHpsi is not None:
+                                _accumulate_soft_IHpsi(
+                                    IHpsi, V_pair, Ipsi_p, fp, prefac_H
+                                )
+                                if HC_proj_b is not None:
+                                    aug.accumulate_proj_grad(
+                                        ~V_pair,
+                                        P_b_list,
+                                        fp,
+                                        prefac_H,
+                                        HC_proj_b,
+                                        delta_k,
+                                    )
 
     def _count_active_bands(self, f: torch.Tensor) -> int:
         active = torch.where((f > self.f_cut).any(dim=0))[0]
         if not active.numel():
             return 0
         return int(active[-1].item()) + 1  # f in descending order
+
+
+def _accumulate_soft_IHpsi(
+    IHpsi: torch.Tensor,
+    V_pair: FieldR | FieldC,
+    Ipsi_p: torch.Tensor,
+    fp: torch.Tensor,
+    prefac_H: float,
+) -> None:
+    """Accumulate soft pair-potential application onto real-space `IHpsi`."""
+    dIHpsi = torch.einsum(
+        "absxyz, bsSxyz -> asSxyz",
+        V_pair.data,
+        Ipsi_p * (prefac_H * fp.T[:, :, None, None, None, None]),
+    )
+    if not IHpsi.is_complex() and dIHpsi.is_complex():
+        dIHpsi = dIHpsi.real
+    IHpsi += dIHpsi
 
 
 def _band_ifft(
@@ -477,6 +617,8 @@ class Other(NamedTuple):
     coeff: torch.Tensor  #: Wavefunction coefficients
     f: torch.Tensor  #: Occupation factors
     ik_start: int  #: Offset into overall reduced k-mesh (in `Occupied`)
+    proj_full: torch.Tensor | None = None  #: Unfolded projections on full k-mesh
+    kp_offsets: list[int] | None = None  #: Offsets into `proj_full` per local k
 
 
 class Occupied:
@@ -490,6 +632,9 @@ class Occupied:
     group: dist.ProcessGroup  #: group for division of k-mesh
     transforms: list[list[WavefunctionTransform]]  #: list of transforms per reduced k
     kernel: ExchangeKernel  #: exchange kernel regularized for occupied k-mesh size
+    augmentation: PairAugmentation | None  #: USPP pair-density augmentation helper
+    proj_full: torch.Tensor | None  #: Packed unfolded projector overlaps
+    kp_offsets: list[int] | None  #: Start offsets in `proj_full` per owned reduced k
 
     def __init__(
         self,
@@ -526,41 +671,84 @@ class Occupied:
         if (prev_occupied is not None) and (basis is prev_occupied.C.basis):
             self.kernel = prev_occupied.kernel
             self.transforms = prev_occupied.transforms
-            return
+            self.augmentation = prev_occupied.augmentation
+        else:
+            # Initialize kernel and transforms:
+            watch = StopWatch("ExactExchange.occupied_init")
+            coulomb = system.coulomb
+            self.kernel = ExchangeKernel(
+                grid=basis.grid,
+                k_size=kpoints.size,
+                regularization=regularization,
+                omega=omega,
+                embed=coulomb.embed,
+                analytic=coulomb.analytic,
+                radius=coulomb.radius,
+            )
+            self.augmentation = (
+                PairAugmentation(basis.grid, basis.ions, el.n_spins, el.n_spinor)
+                if basis.ions.has_ultrasoft
+                else None
+            )
 
-        # Initialize kernel:
-        watch = StopWatch("ExactExchange.occupied_init")
-        coulomb = system.coulomb
-        self.kernel = ExchangeKernel(
-            grid=basis.grid,
-            k_size=kpoints.size,
-            regularization=regularization,
-            omega=omega,
-            embed=coulomb.embed,
-            analytic=coulomb.analytic,
-            radius=coulomb.radius,
-        )
+            # Calculate transforms to full k-mesh from all reduced k-points:
+            ProcessGrid.auxiliary("kb")  # collective warm-up of ProcessGrid/submeshes
+            symmetries = basis.grid.symmetries
+            k_full = kpoints.mesh
+            i_reduced = kpoints.i_reduced.flatten()
+            i_sym_arr = kpoints.i_sym.flatten()
+            invert_arr = kpoints.invert.flatten()
+            self.transforms = [[] for _ in range(kpoints.k.shape[0])]
+            for ik, (k_i, transforms_i) in enumerate(zip(kpoints.k, self.transforms)):
+                basis_i = basis.single_k(k_i)
+                for ik_full in torch.where(i_reduced == ik)[0].tolist():
+                    k_full_i = k_full[ik_full]
+                    if basis.real_wavefunctions:
+                        i_sym, invert = symmetries.i_id, 1
+                    else:
+                        i_sym = int(i_sym_arr[ik_full].item())
+                        invert = int(invert_arr[ik_full].item())
+                    basis_full_i = basis.single_k(k_full_i)
+                    transform = WavefunctionTransform(
+                        symmetries, i_sym, invert, basis_i, 0, basis_full_i, 0
+                    )
+                    transforms_i.append(transform)
+            watch.stop()
 
-        # Calculate transforms to full k-mesh from all reduced k-points:
-        ProcessGrid.auxiliary("kb")  # collective warm-up of ProcessGrid/submeshes
-        symmetries = basis.grid.symmetries
-        k_full = kpoints.mesh
-        i_reduced = kpoints.i_reduced.flatten()
-        i_sym_arr = kpoints.i_sym.flatten()
-        invert_arr = kpoints.invert.flatten()
-        self.transforms = [[] for _ in range(kpoints.k.shape[0])]
-        for ik, (k_i, transforms_i) in enumerate(zip(kpoints.k, self.transforms)):
-            basis_i = basis.single_k(k_i)
-            for ik_full in torch.where(i_reduced == ik)[0].tolist():
-                k_full_i = k_full[ik_full]
-                if basis.real_wavefunctions:
-                    i_sym, invert = symmetries.i_id, 1
-                else:
-                    i_sym = int(i_sym_arr[ik_full].item())
-                    invert = int(invert_arr[ik_full].item())
-                basis_full_i = basis.single_k(k_full_i)
-                transform = WavefunctionTransform(
-                    symmetries, i_sym, invert, basis_i, 0, basis_full_i, 0
+        # Compute unfolded projector overlaps for ultrasoft augmentation (depends on C and beta):
+        if self.augmentation is not None:
+            proj_occ = self.C.proj  # (n_spin, nk_mine, n_proj_s_tot, n_bands_mine)
+            proj_list: list[torch.Tensor] = []
+            kp_offsets = [0]
+            k_div = kpoints.division
+            for ik_mine in range(k_div.n_mine):
+                ik = k_div.i_start + ik_mine
+                coeff_k = self.C.coeff[:, ik_mine]
+                for transform in self.transforms[ik]:
+                    if transform.is_identity:
+                        proj_kp = proj_occ[:, ik_mine]
+                    else:
+                        beta_dst = basis.ions._get_projectors(
+                            transform.basis_dst, full_basis=True
+                        )
+                        beta_slice = beta_dst.coeff[0, 0, :, 0, transform.dst_index]
+                        coeff_p = transform.transform_coeff(coeff_k, skip_index=True)
+                        proj_kp = torch.einsum(
+                            "pg, sbSg -> spSb", beta_slice.conj(), coeff_p
+                        ).flatten(1, 2)
+                    proj_list.append(proj_kp)
+                kp_offsets.append(len(proj_list))
+            n_spin, _, n_proj_s, n_bands_mine = proj_occ.shape
+            self.proj_full = (
+                torch.stack(proj_list)
+                if proj_list
+                else torch.empty(
+                    (0, n_spin, n_proj_s, n_bands_mine),
+                    dtype=torch.cdouble,
+                    device=rc.device,
                 )
-                transforms_i.append(transform)
-        watch.stop()
+            )
+            self.kp_offsets = kp_offsets
+        else:
+            self.proj_full = None
+            self.kp_offsets = None

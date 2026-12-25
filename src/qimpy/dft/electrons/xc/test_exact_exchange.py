@@ -11,6 +11,7 @@ from qimpy import dft, rc
 from qimpy.dft.electrons import WavefunctionTransform
 from qimpy.dft.electrons.xc import ExactExchange
 from qimpy.dft.electrons.xc.functional import LIBXC_AVAILABLE
+from qimpy.grid import FieldG, FieldH
 from qimpy.grid.coulomb import Regularization
 from qimpy.io import Checkpoint, CheckpointContext, CheckpointPath
 from .conftest import (
@@ -27,6 +28,12 @@ _GRAD_ELEC_VARIANTS = [
     "spinorial-polarized",
     "scaled",
     "wigner-seitz-screened",
+    "real-uspp",
+    "uspp",
+    "polarized-uspp",
+    "spinorial-uspp",
+    "spinorial-polarized-rel-uspp",
+    "uspp-wigner-seitz-screened",
 ]
 
 _GRAD_GEOM_VARIANTS = [
@@ -60,9 +67,17 @@ def test_exact_exchange_grad_geom(
     _check_grad_geom(system, C0, wf)
 
 
-@pytest.mark.parametrize("real_wfn", [True, False], ids=["real", "complex"])
+@pytest.mark.parametrize(
+    ("real_wfn", "ultrasoft"),
+    [
+        pytest.param(True, False, id="real"),
+        pytest.param(False, False, id="complex"),
+        pytest.param(True, True, id="real-uspp"),
+        pytest.param(False, True, id="complex-uspp"),
+    ],
+)
 def test_exact_exchange_embedded(
-    get_test_pseudo: Callable[..., str], real_wfn: bool
+    get_test_pseudo: Callable[..., str], real_wfn: bool, ultrasoft: bool
 ) -> None:
     """Verify ExactExchange with Embedder on an isolated box (`periodic=(False,)*3`)."""
     # Build isolated box with Coulomb embedding and randomized occupations:
@@ -73,7 +88,7 @@ def test_exact_exchange_embedded(
         ),
         coulomb=dict(embed=True),
         ions=dict(
-            pseudopotentials=get_test_pseudo("H"),
+            pseudopotentials=get_test_pseudo("H", ultrasoft=ultrasoft),
             coordinates=[["H", 0.0, 0.0, 0.0]],
         ),
         symmetries=dict(override="identity"),
@@ -92,15 +107,16 @@ def test_exact_exchange_embedded(
     assert exx.occupied.kernel.embedder is not None
     C0, wf = randomize_occ_state(el)
     _check_grad_elec(system, C0, wf, check_blocks=False)
-    # Use a localized Gaussian orbital for embedded stress so boundary weights stay zero:
-    C_loc = el.C[:, :, : el.fillings.n_bands].zeros_like()
-    n_mine = el.basis.division.n_mine
-    C_loc.coeff[..., :n_mine] = torch.exp(-el.basis.get_ke(el.basis.mine))[
-        :, None, None, :
-    ]
-    C_loc = C_loc.orthonormalize()
-    wf_loc = el.fillings.f * el.basis.w_sk
-    _check_grad_geom(system, C_loc, wf_loc)
+    if not ultrasoft:
+        # Use a localized Gaussian orbital for embedded stress so boundary weights stay zero:
+        C_loc = el.C[:, :, : el.fillings.n_bands].zeros_like()
+        n_mine = el.basis.division.n_mine
+        C_loc.coeff[..., :n_mine] = torch.exp(-el.basis.get_ke(el.basis.mine))[
+            :, None, None, :
+        ]
+        C_loc = C_loc.orthonormalize()
+        wf_loc = el.fillings.f * el.basis.w_sk
+        _check_grad_geom(system, C_loc, wf_loc)
 
 
 def _check_grad_elec(
@@ -222,6 +238,9 @@ def test_exact_exchange_h_atom(make_dft_system: Callable[..., dft.System]) -> No
         "wigner-seitz",
         "auxiliary-screened",
         "scaled",
+        "uspp",
+        "sym-uspp",
+        "spinorial-polarized-rel-uspp",
     ],
 )
 def test_exact_exchange_ace(
@@ -610,6 +629,7 @@ def _unfold_to_full_mesh(sys_red: dft.System, sys_full: dft.System) -> dict[int,
         )
         C_f.coeff[:, ik_f] = xform.transform_coeff(el_r.C.coeff[:, ik_r])
         f_f[:, ik_f] = el_r.fillings.f[:, ik_r]
+    C_f._proj_invalidate()
     el_f.C = C_f
     el_f.fillings.f = f_f
 
@@ -626,11 +646,20 @@ def _unfold_to_full_mesh(sys_red: dft.System, sys_full: dft.System) -> dict[int,
 
 @pytest.mark.mpi_skip
 @pytest.mark.parametrize(
-    ("geom_name", "symbol", "spinorial", "k_size", "regularization", "omega"),
+    (
+        "geom_name",
+        "symbol",
+        "spinorial",
+        "ultrasoft",
+        "k_size",
+        "regularization",
+        "omega",
+    ),
     [
         pytest.param(
             "Fd3m_diamond",
             "Si",
+            False,
             False,
             (2, 2, 2),
             "spherical-truncated",
@@ -641,15 +670,27 @@ def _unfold_to_full_mesh(sys_red: dft.System, sys_full: dft.System) -> dict[int,
             "D4h_nonsymmorphic",
             "H",
             False,
+            False,
             (3, 2, 1),
             "spherical-truncated",
             0.0,
             id="D4h-nonsym",
         ),
         pytest.param(
+            "D4h_nonsymmorphic",
+            "H",
+            False,
+            True,
+            (3, 2, 1),
+            "spherical-truncated",
+            0.0,
+            id="D4h-nonsym-uspp",
+        ),
+        pytest.param(
             "D3h_ring",
             "H",
             True,
+            False,
             (3, 3, 1),
             "spherical-truncated",
             0.0,
@@ -659,6 +700,17 @@ def _unfold_to_full_mesh(sys_red: dft.System, sys_full: dft.System) -> dict[int,
             "D3h_ring",
             "H",
             True,
+            True,
+            (3, 3, 1),
+            "spherical-truncated",
+            0.0,
+            id="D3h-spinorial-uspp",
+        ),
+        pytest.param(
+            "D3h_ring",
+            "H",
+            True,
+            False,
             (3, 3, 1),
             "wigner-seitz-truncated",
             0.11,
@@ -667,6 +719,7 @@ def _unfold_to_full_mesh(sys_red: dft.System, sys_full: dft.System) -> dict[int,
         pytest.param(
             "Fd3m_diamond",
             "Si",
+            False,
             False,
             (2, 2, 2),
             "auxiliary-function",
@@ -680,6 +733,7 @@ def test_exact_exchange_hamiltonian_symmetries(
     geom_name: str,
     symbol: str,
     spinorial: bool,
+    ultrasoft: bool,
     k_size: tuple[int, int, int],
     regularization: Regularization,
     omega: float,
@@ -690,6 +744,7 @@ def test_exact_exchange_hamiltonian_symmetries(
         return make_dft_system(
             geom_name,
             symbol=symbol,
+            ultrasoft=ultrasoft,
             spinorial=spinorial,
             sym_override=sym_override,
             k_size=k_size,
@@ -732,6 +787,7 @@ def test_exact_exchange_hamiltonian_symmetries(
     for ik_r, ik_f in red_to_full.items():
         n_r = int(el_r.basis.n[ik_r].item())
         C_in_f.coeff[:, ik_f, :, :, :n_r] = C_r.coeff[:, ik_r, :, :, :n_r]
+    C_in_f._proj_invalidate()
     HC_f = el_f.C.zeros_like()
     exx_f.add_hamiltonian(C_in_f, HC_f)
 
@@ -753,6 +809,8 @@ def _make_exx_state(
     spinorial = "spinorial" in tags
     spin_polarized = "polarized" in tags
     scaled = "scaled" in tags
+    ultrasoft = "uspp" in tags
+    relativistic = "rel" in tags
     if "wigner" in tags:
         regularization: Regularization = "wigner-seitz-truncated"
     elif "auxiliary" in tags:
@@ -768,6 +826,8 @@ def _make_exx_state(
     geom_name = "C1_triclinic" if "wigner" in tags else "Fd3m_diamond"
     system = make_dft_system(
         geom_name,
+        ultrasoft=ultrasoft,
+        relativistic=relativistic,
         spinorial=spinorial,
         spin_polarized=spin_polarized,
         sym_override=None if use_sym else "identity",
@@ -792,6 +852,83 @@ def _make_exx_state(
     )
     C0, wf = randomize_occ_state(system.electrons)
     return system, C0, wf
+
+
+@pytest.mark.parametrize("variant", ["real-uspp", "spinorial-polarized-rel-uspp"])
+def test_pair_augmentation_adjoint(
+    make_dft_system: Callable[..., dft.System], variant: str
+) -> None:
+    """Verify `PairAugmentation` forward/adjoint dot identity and unfolded projections."""
+    system, C0, _ = _make_exx_state(make_dft_system, variant)
+    el = system.electrons
+    exx = el.xc.exact_exchange
+    assert exx is not None
+    el.C = C0
+    exx.update_density(system)
+    occ = exx.occupied
+    aug = occ.augmentation
+    assert (
+        (aug is not None)
+        and (occ.proj_full is not None)
+        and (occ.kp_offsets is not None)
+    )
+
+    # Verify unfolded `proj_full` matches `beta_kp ^ transform(C)` directly:
+    k_div = el.kpoints.division
+    for ik_mine in range(k_div.n_mine):
+        ik = k_div.i_start + ik_mine
+        for i_tr, transform in enumerate(occ.transforms[ik]):
+            i_kp = occ.kp_offsets[ik_mine] + i_tr
+            C_kp = dft.electrons.Wavefunction(
+                transform.basis_dst,
+                band_division=occ.C.band_division,
+                n_bands=occ.C.n_bands(),
+                n_spins=occ.C.coeff.shape[0],
+                n_spinor=occ.C.coeff.shape[3],
+            )
+            transform.transform_coeff(
+                occ.C.coeff[:, ik_mine], C_kp.coeff[:, transform.ik_dst]
+            )
+            beta_kp = system.ions._get_projectors(transform.basis_dst, full_basis=True)
+            assert torch.allclose(
+                occ.proj_full[i_kp],
+                (beta_kp ^ C_kp).wait()[:, transform.ik_dst],
+                atol=1e-12,
+            )
+
+    # Verify <augment(P_a, P_b) | V> == <P_a | accumulate_proj_grad(V, P_b)>:
+    grid = el.basis.grid
+    is_complex = not el.basis.real_wavefunctions
+    FieldRecip = FieldG if is_complex else FieldH
+    torch.manual_seed(17)
+    n_a, n_b, n_s = 2, 3, el.n_spins
+    n_proj_s = occ.C.proj.shape[2]
+    dtype = torch.cdouble
+    proj_a = torch.randn((n_s, n_proj_s, n_a), dtype=dtype, device=rc.device)
+    proj_b = torch.randn((n_s, n_proj_s, n_b), dtype=dtype, device=rc.device)
+    if not is_complex:
+        proj_a = proj_a.real.to(dtype)
+        proj_b = proj_b.real.to(dtype)
+    P_a = aug.prepare_proj(proj_a)
+    P_b = aug.prepare_proj(proj_b)
+
+    delta_k = (0.0, 0.0, 0.0) if not is_complex else (0.37, -0.21, 0.15)
+    n_aug = FieldRecip(grid, shape_batch=(n_a, n_b, n_s))
+    aug.augment(n_aug, P_a, P_b, delta_k)
+
+    V_field = FieldRecip(grid, shape_batch=(n_a, n_b, n_s))
+    V_field.randomize(seed=23)
+    fp = torch.rand((n_s, n_b), dtype=torch.double, device=rc.device)
+    HC_proj = torch.zeros_like(proj_a)
+    aug.accumulate_proj_grad(V_field, P_b, fp, 1.0, HC_proj, delta_k)
+
+    lhs_weights = fp.T[:, None, :].expand(n_b, n_a, n_s).swapaxes(0, 1)  # (a, b, s)
+    lhs = ((n_aug ^ V_field) * lhs_weights).sum()
+    rhs = (proj_a.conj() * HC_proj).sum()
+    if not is_complex:
+        lhs = lhs.real
+        rhs = rhs.real
+    assert torch.allclose(lhs, rhs, rtol=1e-12, atol=1e-12)
 
 
 def _collect_k_eigs(
@@ -819,18 +956,20 @@ def _collect_k_eigs(
 
 @pytest.mark.parametrize(
     "case",
-    ["sym-pbe0", "gamma-real-hse06"],
+    ["sym-pbe0", "gamma-real-hse06", "uspp-pbe0"],
 )
 def test_exact_exchange_band_structure(
     make_dft_system: Callable[..., dft.System], mpi_tmp_path: Path, case: str
 ) -> None:
     """Verify fixed-H Kpath band structure with EXX from System and checkpoint."""
     real_scf = case == "gamma-real-hse06"
+    ultrasoft = case == "uspp-pbe0"
     functional = "hyb-hse06" if real_scf else "hyb-pbe0"
     k_size = (1, 1, 1) if real_scf else (2, 1, 1)
 
     sys_scf = make_dft_system(
         "Fd3m_diamond",
+        ultrasoft=ultrasoft,
         k_size=k_size,
         use_inversion=not real_scf,
         real_wavefunctions=real_scf,
@@ -857,6 +996,7 @@ def test_exact_exchange_band_structure(
     for fixed_ref in fixed_refs:
         sys_bs = make_dft_system(
             "Fd3m_diamond",
+            ultrasoft=ultrasoft,
             ke_cutoff=4.0,
             n_bands=n_bands_scf + 2,
             functional=functional,

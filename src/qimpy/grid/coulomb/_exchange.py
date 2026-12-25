@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Literal, get_args
+from typing import Any, Literal, TypeVar, get_args
 from collections.abc import Sequence
 import math
 
@@ -8,7 +8,7 @@ from scipy.special import expi
 import torch
 
 from qimpy import rc
-from qimpy.grid import Embedder, FieldC, FieldR, Grid
+from qimpy.grid import Embedder, FieldC, FieldG, FieldH, FieldR, Grid
 from qimpy.lattice import Lattice
 from qimpy.math import special
 from ._cached import KernelCached
@@ -24,6 +24,8 @@ Regularization = Literal[
     "probe-charge-ewald",
     "none",
 ]
+
+FieldType = TypeVar("FieldType", FieldR, FieldC, FieldH, FieldG)
 
 _AUX_LEG_X, _AUX_LEG_W = np.polynomial.legendre.leggauss(15)
 
@@ -174,45 +176,53 @@ class ExchangeKernel:
 
     def __call__(
         self,
-        n_pair: FieldR | FieldC,
+        n_pair: FieldType,
         delta_k: Sequence[float] | torch.Tensor | None = None,
-    ) -> FieldR | FieldC:
+    ) -> FieldType:
         """Apply regularized exchange kernel to `n_pair` at wavevector `delta_k`."""
         assert self.grid is n_pair.grid
         self._sync_lattice()
-        n_pair_kernel = (
-            self.embedder.expand(n_pair) if (self.embedder is not None) else n_pair
-        )
-        kernel_tilde = self.get_kernel(
-            is_complex=n_pair_kernel.is_complex, delta_k=delta_k
-        )
-        V_pair_kernel = n_pair_kernel.convolve(kernel_tilde)
         if self.embedder is not None:
-            return self.embedder.shrink(V_pair_kernel)
-        return V_pair_kernel
+            if n_pair.is_tilde:
+                return ~self(~n_pair, delta_k)  # type: ignore
+            n_pair_kernel = self.embedder.expand(n_pair)
+            kernel_tilde = self.get_kernel(
+                is_complex=n_pair_kernel.is_complex, delta_k=delta_k
+            )
+            return self.embedder.shrink(n_pair_kernel.convolve(kernel_tilde))
+        kernel_tilde = self.get_kernel(is_complex=n_pair.is_complex, delta_k=delta_k)
+        return n_pair.convolve(kernel_tilde)
 
     def stress(
         self,
-        n_pair1: FieldR | FieldC,
-        n_pair2: FieldR | FieldC,
+        n_pair1: FieldR | FieldC | FieldH | FieldG,
+        n_pair2: FieldR | FieldC | FieldH | FieldG,
         delta_k: Sequence[float] | torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return kernel-derivative stress tensor `(3, 3, *batch)` for `n_pair1` and `n_pair2`."""
         assert (self.grid is n_pair1.grid) and (self.grid is n_pair2.grid)
         self._sync_lattice()
         if self.embedder is not None:
-            n2_kernel = self.embedder.expand(n_pair2)
-            n1_kernel = (
-                n2_kernel if (n_pair1 is n_pair2) else self.embedder.expand(n_pair1)
+            n2_real = (~n_pair2) if n_pair2.is_tilde else n_pair2
+            n1_real = (
+                n2_real
+                if (n_pair1 is n_pair2)
+                else ((~n_pair1) if n_pair1.is_tilde else n_pair1)
+            )
+            n2_tilde = ~(self.embedder.expand(n2_real))
+            n1_tilde = (
+                n2_tilde if (n1_real is n2_real) else ~(self.embedder.expand(n1_real))
             )
         else:
-            n2_kernel = n_pair2
-            n1_kernel = n_pair1
+            n2_tilde = n_pair2 if n_pair2.is_tilde else (~n_pair2)
+            n1_tilde = (
+                n2_tilde
+                if (n_pair1 is n_pair2)
+                else (n_pair1 if n_pair1.is_tilde else (~n_pair1))
+            )
         stress_kernel = self.get_stress_kernel(
-            is_complex=n2_kernel.is_complex, delta_k=delta_k
+            is_complex=n2_tilde.is_complex, delta_k=delta_k
         )
-        n2_tilde = ~n2_kernel
-        n1_tilde = n2_tilde if (n_pair1 is n_pair2) else (~n1_kernel)
         sk_view = stress_kernel.view(
             3, 3, *((1,) * (n2_tilde.data.ndim - 3)), *stress_kernel.shape[-3:]
         )
