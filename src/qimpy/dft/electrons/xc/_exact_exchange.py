@@ -395,6 +395,16 @@ class ExactExchange(TreeNode):
             if need_stress
             else None
         )
+        apply_block = _ApplyBlock(
+            occ,
+            f_cut=self.f_cut,
+            scale_factor=scale_val,
+            block_size=block_size,
+            real_wf=real_wf,
+            EXX=EXX,
+            lattice_grad=lattice_grad,
+            pos_grad=pos_grad,
+        )
         for j_process, sizes_other in enumerate(sizes_occ_all.tolist()):
             # Dimensions of other:
             (
@@ -446,6 +456,7 @@ class ExactExchange(TreeNode):
             other = Other(
                 coeff_other, f_other, ik_other_start, proj_other, kp_offsets_other
             )
+            other_plan = apply_block.prepare_other(other)
 
             for ik_mine in range(nk):
                 ik = k_div.i_start + ik_mine
@@ -454,7 +465,9 @@ class ExactExchange(TreeNode):
                 fft_index = basis.fft_index[ik_mine]
                 n_bands_active = n_bands
                 if (f is not None) and (accumulate_HC is None):
-                    if not (n_bands_active := self._count_active_bands(f[:, ik_mine])):
+                    if not (
+                        n_bands_active := _count_active_bands(f[:, ik_mine], self.f_cut)
+                    ):
                         continue
 
                 # Loop over block of bands of (C, f):
@@ -472,20 +485,15 @@ class ExactExchange(TreeNode):
                     HC_proj_b = (
                         None if (HC_proj is None) else HC_proj[:, ik_mine, :, b_slice]
                     )
-                    self._apply_block(
-                        EXX,
-                        lattice_grad,
+                    apply_block(
+                        other_plan,
+                        k,
+                        wk,
                         Ipsi,
                         f_b,
                         IHpsi,
-                        k,
-                        wk,
-                        other,
-                        block_size,
-                        scale_val,
                         proj_b,
                         HC_proj_b,
-                        pos_grad,
                     )
                     if IHpsi is not None:
                         assert HC_split is not None
@@ -513,64 +521,103 @@ class ExactExchange(TreeNode):
         watch.stop()
         return EXX, lattice_grad
 
-    def _apply_block(
+
+class _OtherPlan(NamedTuple):
+    """Broadcasted occupied chunk and its unfolded `k'`-mesh transforms."""
+
+    other: Other
+    kp_entries: list[tuple[int, int, WavefunctionTransform, int]]
+
+
+class _ApplyBlock:
+    """Callable evaluating EXX contributions for one real-space `(b_slice, k)` block."""
+
+    def __init__(
         self,
+        occupied: Occupied,
+        *,
+        f_cut: float,
+        scale_factor: float,
+        block_size: int,
+        real_wf: bool,
         EXX: torch.Tensor,
         lattice_grad: torch.Tensor | None,
+        pos_grad: torch.Tensor | None,
+    ) -> None:
+        self.occupied = occupied
+        self.aug = occupied.augmentation
+        self.kernel = occupied.kernel
+        self.grid = occupied.C.basis.grid
+        self.inv_volume = 1.0 / self.grid.lattice.volume
+        self.f_cut = f_cut
+        self.block_size = block_size
+        self.real_wf_occ = occupied.C.basis.real_wavefunctions
+        is_complex_pair = not (real_wf and self.real_wf_occ)
+        self.FieldSpace: type[FieldR | FieldC] = FieldC if is_complex_pair else FieldR
+        self.FieldRecip: type[FieldG | FieldH] = FieldG if is_complex_pair else FieldH
+        self.prefac_H = -scale_factor * occupied.wk_full
+        self.w_spin = occupied.w_spin
+        self.EXX = EXX
+        self.lattice_grad = lattice_grad
+        self.pos_grad = pos_grad
+        self.need_geom = (lattice_grad is not None) or (pos_grad is not None)
+
+    def prepare_other(self, other: Other) -> _OtherPlan:
+        """Build full-mesh `(ik_other, n_active_bands, transform, i_kp_other)` plan."""
+        kp_entries: list[tuple[int, int, WavefunctionTransform, int]] = []
+        for ik_other, f_other_i in enumerate(other.f.transpose(0, 1)):
+            if not (n_active := _count_active_bands(f_other_i, self.f_cut)):
+                continue
+            i_kp_base = 0 if (other.kp_offsets is None) else other.kp_offsets[ik_other]
+            for i_tr, transform in enumerate(
+                self.occupied.transforms[other.ik_start + ik_other]
+            ):
+                kp_entries.append((ik_other, n_active, transform, i_kp_base + i_tr))
+        return _OtherPlan(other=other, kp_entries=kp_entries)
+
+    def __call__(
+        self,
+        other_plan: _OtherPlan,
+        k: torch.Tensor,
+        wk: float,
         Ipsi: torch.Tensor,
         f: torch.Tensor | None,
         IHpsi: torch.Tensor | None,
-        k: torch.Tensor,
-        wk: float,
-        other: Other,
-        block_size: int,
-        scale_factor: float,
-        proj_b: torch.Tensor | None = None,
-        HC_proj_b: torch.Tensor | None = None,
-        pos_grad: torch.Tensor | None = None,
+        proj_b: torch.Tensor | None,
+        HC_proj_b: torch.Tensor | None,
     ) -> None:
-        """Apply exact exchange to one real-space `b1` block against `other`."""
-        grid = self.occupied.C.basis.grid
-        real_wf = not Ipsi.is_complex()
-        real_wf_occ = self.occupied.C.basis.real_wavefunctions
-        FieldSpace = FieldR if (real_wf and real_wf_occ) else FieldC
-        coeff_other, f_other, ik_other_start, proj_other, kp_offsets_other = other
-        aug = self.occupied.augmentation
-        P_a_list = None if (aug is None or proj_b is None) else aug.prepare_proj(proj_b)
-        wk_other = self.occupied.wk_full
-        prefac_H = -scale_factor * wk_other
-        prefac_E = 0.5 * prefac_H * self.occupied.w_spin * wk
-        Ipsi_by_V = (1 / grid.lattice.volume) * Ipsi
+        """Apply exact exchange to one real-space `b1` block against `other_plan`."""
+        other, kp_entries = other_plan
+        coeff_other, f_other, _, proj_other, _ = other
+        aug = self.aug
+        aug_active = (aug is not None) and (proj_b is not None)
+        P_a_list = aug.prepare_proj(proj_b) if aug_active else None
+        prefac_E = 0.5 * self.prefac_H * self.w_spin * wk
+        Ipsi_by_V = self.inv_volume * Ipsi
+        need_V = (
+            (f is not None)
+            or (IHpsi is not None)
+            or (aug_active and ((HC_proj_b is not None) or self.need_geom))
+        )
 
-        # Plan for full-mesh kp (k') covered by k_other:
-        kp_entries: list[tuple[int, int, WavefunctionTransform, int]] = []
-        for ik_other, f_other_i in enumerate(f_other.transpose(0, 1)):
-            if not (n_active_bands := self._count_active_bands(f_other_i)):
-                continue
-            i_kp_base = 0 if (kp_offsets_other is None) else kp_offsets_other[ik_other]
-            for i_tr, transform in enumerate(
-                self.occupied.transforms[ik_other_start + ik_other]
-            ):
-                kp_entries.append(
-                    (ik_other, n_active_bands, transform, i_kp_base + i_tr)
-                )
-
-        # Loop over full-mesh kp (k') covered by k_other:
+        # Loop over full-mesh kp (k') and occupied band blocks bp (b'):
         for ik_other, n_active_bands, transform, i_kp_other in kp_entries:
             kp = transform.basis_dst.k[0]
             delta_k = tuple((k - kp).tolist())
 
-            # Loop over blocks of bp (b') transformed together:
-            for bp_slice in get_block_slices(n_active_bands, block_size):
+            for bp_slice in get_block_slices(n_active_bands, self.block_size):
                 fp = f_other[:, ik_other, bp_slice]
                 coeff_p = transform.transform_coeff(
                     coeff_other[:, ik_other, bp_slice], skip_index=True
                 )
                 Ipsi_p = _band_ifft(
-                    grid, coeff_p.transpose(0, 1), transform.fft_index_dst, real_wf_occ
+                    self.grid,
+                    coeff_p.transpose(0, 1),
+                    transform.fft_index_dst,
+                    self.real_wf_occ,
                 )
 
-                # Compute pair density and its Coulomb potential:
+                # Compute pair density `n_tot` in real or reciprocal space:
                 Ipsi_cur = (
                     Ipsi_by_V.to(Ipsi_p.dtype)
                     if (Ipsi_p.is_complex() and not Ipsi_by_V.is_complex())
@@ -579,93 +626,72 @@ class ExactExchange(TreeNode):
                 if Ipsi_by_V.is_complex() and not Ipsi_p.is_complex():
                     Ipsi_p = Ipsi_p.to(Ipsi_by_V.dtype)
                 In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_cur, Ipsi_p.conj())
-                n_pair = FieldSpace(grid, data=In)
-
-                # Collect energy, stress, and Hamiltonian contributions as needed:
-                if (aug is None) or (P_a_list is None):
-                    if (f is not None) or (IHpsi is not None):
-                        V_pair = self.occupied.kernel(n_pair, delta_k)
-                        if f is not None:
-                            E_pair = (n_pair ^ V_pair).real
-                            EXX += prefac_E * torch.einsum(
-                                "sa, sb, abs ->", f, fp, E_pair
-                            )
-                        if IHpsi is not None:
-                            _accumulate_soft_IHpsi(IHpsi, V_pair, Ipsi_p, fp, prefac_H)
-                    if lattice_grad is not None:
-                        assert f is not None
-                        S_pair = self.occupied.kernel.stress(n_pair, n_pair, delta_k)
-                        lattice_grad += prefac_E * torch.einsum(
-                            "sa, sb, ijabs -> ij", f, fp, S_pair
-                        )
-                else:
-                    assert (proj_other is not None) and (aug is not None)
-                    P_b_list = aug.prepare_proj(proj_other[i_kp_other, :, :, bp_slice])
-                    need_geom = (pos_grad is not None) or (lattice_grad is not None)
-                    need_V = (
-                        (f is not None)
-                        or (IHpsi is not None)
-                        or (HC_proj_b is not None)
-                        or need_geom
+                n_pair: FieldR | FieldC = self.FieldSpace(self.grid, data=In)
+                if P_a_list is not None:
+                    assert (aug is not None) and (proj_other is not None)
+                    P_b_list: list[torch.Tensor] | None = aug.prepare_proj(
+                        proj_other[i_kp_other, :, :, bp_slice]
                     )
-                    if self.occupied.kernel.embedder is None:
-                        n_tot: FieldH | FieldG | FieldR | FieldC = ~n_pair
+                    assert P_b_list is not None
+                    if self.kernel.embedder is None:
+                        n_tot: FieldR | FieldC | FieldH | FieldG = ~n_pair
                         aug.augment(n_tot, P_a_list, P_b_list, delta_k)
                     else:
-                        n_aug_tilde: FieldH | FieldG = (
-                            FieldG if n_pair.is_complex else FieldH
-                        )(grid, shape_batch=In.shape[:3])
+                        n_aug_tilde: FieldH | FieldG = self.FieldRecip(
+                            self.grid, shape_batch=In.shape[:3]
+                        )
                         aug.augment(n_aug_tilde, P_a_list, P_b_list, delta_k)
                         n_tot = n_pair + (~n_aug_tilde)
+                else:
+                    P_b_list = None
+                    n_tot = n_pair
 
-                    if need_V:
-                        V_tot = self.occupied.kernel(n_tot, delta_k)
-                        if f is not None:
-                            E_pair = (n_tot ^ V_tot).real
-                            EXX += prefac_E * torch.einsum(
-                                "sa, sb, abs ->", f, fp, E_pair
-                            )
-                        if IHpsi is not None:
-                            V_real = (~V_tot) if V_tot.is_tilde else V_tot
-                            _accumulate_soft_IHpsi(IHpsi, V_real, Ipsi_p, fp, prefac_H)
-                        if (HC_proj_b is not None) or need_geom:
-                            V_pair_tilde: FieldH | FieldG = (
-                                V_tot if V_tot.is_tilde else ~V_tot
-                            )
-                            if HC_proj_b is not None:
-                                aug.accumulate_proj_grad(
-                                    V_pair_tilde,
-                                    P_b_list,
-                                    fp,
-                                    prefac_H,
-                                    HC_proj_b,
-                                    delta_k,
-                                )
-                            if need_geom:
-                                assert f is not None
-                                aug.accumulate_geometry_grad(
-                                    V_pair_tilde,
-                                    P_a_list,
-                                    P_b_list,
-                                    f,
-                                    fp,
-                                    prefac_E,
-                                    delta_k,
-                                    pos_grad=pos_grad,
-                                    lattice_grad=lattice_grad,
-                                )
-                    if lattice_grad is not None:
-                        assert f is not None
-                        S_pair = self.occupied.kernel.stress(n_tot, n_tot, delta_k)
-                        lattice_grad += prefac_E * torch.einsum(
-                            "sa, sb, ijabs -> ij", f, fp, S_pair
+                # Unified evaluation of potential, energy, Hamiltonian, projector, and geometry grads:
+                if need_V:
+                    V_tot = self.kernel(n_tot, delta_k)
+                    if f is not None:
+                        E_pair = (n_tot ^ V_tot).real
+                        self.EXX += prefac_E * torch.einsum(
+                            "sa, sb, abs ->", f, fp, E_pair
                         )
+                    if IHpsi is not None:
+                        V_real = (~V_tot) if V_tot.is_tilde else V_tot
+                        _accumulate_soft_IHpsi(IHpsi, V_real, Ipsi_p, fp, self.prefac_H)
+                    if (P_a_list is not None) and (
+                        (HC_proj_b is not None) or self.need_geom
+                    ):
+                        assert (aug is not None) and (P_b_list is not None)
+                        V_tilde: FieldH | FieldG = V_tot if V_tot.is_tilde else ~V_tot
+                        if HC_proj_b is not None:
+                            aug.accumulate_proj_grad(
+                                V_tilde, P_b_list, fp, self.prefac_H, HC_proj_b, delta_k
+                            )
+                        if self.need_geom:
+                            assert f is not None
+                            aug.accumulate_geometry_grad(
+                                V_tilde,
+                                P_a_list,
+                                P_b_list,
+                                f,
+                                fp,
+                                prefac_E,
+                                delta_k,
+                                pos_grad=self.pos_grad,
+                                lattice_grad=self.lattice_grad,
+                            )
+                if self.lattice_grad is not None:
+                    assert f is not None
+                    S_pair = self.kernel.stress(n_tot, n_tot, delta_k)
+                    self.lattice_grad += prefac_E * torch.einsum(
+                        "sa, sb, ijabs -> ij", f, fp, S_pair
+                    )
 
-    def _count_active_bands(self, f: torch.Tensor) -> int:
-        active = torch.where((f > self.f_cut).any(dim=0))[0]
-        if not active.numel():
-            return 0
-        return int(active[-1].item()) + 1  # f in descending order
+
+def _count_active_bands(f: torch.Tensor, f_cut: float) -> int:
+    active = torch.where((f > f_cut).any(dim=0))[0]
+    if not active.numel():
+        return 0
+    return int(active[-1].item()) + 1  # f in descending order
 
 
 def _accumulate_soft_IHpsi(
