@@ -195,19 +195,21 @@ class Density:
             dist.all_reduce(lattice_grad_mine, group=self.electrons.group)
             system.lattice.grad += lattice_grad_mine
 
-    def load_fixed_hamiltonian(self, system: dft.System, cp_H: CheckpointPath) -> None:
-        """Load density and potentials from checkpoint for fixed-H calculations."""
+    def load_checkpoint(self, system: dft.System, cp_el: CheckpointPath) -> None:
+        """Load saved density and potential fields from checkpoint if present."""
+        if not (cp_el.member("n") and cp_el.member("V_ks")):
+            return
         n_densities = self.electrons.n_densities
         n = FieldR(system.grid, shape_batch=(n_densities,))
         V_ks = FieldR(system.grid, shape_batch=(n_densities,))
-        n.read(cp_H.relative("n"))
-        V_ks.read(cp_H.relative("V_ks"))
+        n.read(cp_el.relative("n"))
+        V_ks.read(cp_el.relative("V_ks"))
         self.n_tilde = ~n
-        if self.need_tau:
+        if self.need_tau and cp_el.member("tau") and cp_el.member("V_tau"):
             tau = FieldR(system.grid, shape_batch=(n_densities,))
             V_tau = FieldR(system.grid, shape_batch=(n_densities,))
-            tau.read(cp_H.relative("tau"))
-            V_tau.read(cp_H.relative("V_tau"))
+            tau.read(cp_el.relative("tau"))
+            V_tau.read(cp_el.relative("V_tau"))
             self.tau_tilde = ~tau
             V_tau_tilde: FieldH | None = ~V_tau
             log.info("  Read tau and V_tau.")
@@ -216,6 +218,35 @@ class Density:
             V_tau_tilde = None
         self.set_potential(system, ~V_ks, V_tau_tilde)
         log.info("  Read n and V_ks.")
+
+    def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
+        """Load density and potentials from `system_H` for fixed-H calculations."""
+        el_H = system_H.electrons
+        if (not hasattr(el_H.density, "n_tilde")) or (
+            el_H.density.n_tilde.grad is None
+        ):
+            raise ValueError(
+                "Density fixed_H calculation requires converged 'n' and 'V_ks' "
+                "(from a checkpoint or converged System)."
+            )
+        n_tilde = el_H.density.n_tilde.to(system.grid)
+        V_ks = el_H.density.n_tilde.grad.to(system.grid)
+        self.n_tilde = FieldH(system.grid, data=n_tilde.data.detach())
+        V_n = FieldH(system.grid, data=V_ks.data.detach())
+        if self.need_tau:
+            if (not el_H.density.need_tau) or (el_H.density.tau_tilde.grad is None):
+                raise ValueError(
+                    "Meta-GGA fixed_H calculation requires 'tau' and 'V_tau' "
+                    "in reference system."
+                )
+            tau_tilde = el_H.density.tau_tilde.to(system.grid)
+            V_tau = el_H.density.tau_tilde.grad.to(system.grid)
+            self.tau_tilde = FieldH(system.grid, data=tau_tilde.data.detach())
+            V_tau_tilde: FieldH | None = FieldH(system.grid, data=V_tau.data.detach())
+        else:
+            self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
+            V_tau_tilde = None
+        self.set_potential(system, V_n, V_tau_tilde)
 
     def save_checkpoint(self, cp_path: CheckpointPath) -> list[str]:
         """Write density and potentials to checkpoint, returning written field names."""

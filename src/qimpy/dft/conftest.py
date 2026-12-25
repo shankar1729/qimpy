@@ -124,7 +124,7 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         scf: dict[str, Any] | None = None,
         davidson: dict[str, Any] | None = None,
         k_path: dict[str, Any] | None = None,
-        fixed_H: str = "",
+        fixed_H: str | System = "",
         save_wavefunction: bool = True,
         process_grid_shape: tuple[int, int, int] | None = None,
     ) -> System:

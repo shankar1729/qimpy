@@ -824,11 +824,10 @@ def _collect_k_eigs(
 def test_exact_exchange_band_structure(
     make_dft_system: Callable[..., dft.System], mpi_tmp_path: Path, case: str
 ) -> None:
-    """Verify fixed-H Kpath band structure with EXX matches SCF eigenvalues."""
+    """Verify fixed-H Kpath band structure with EXX from System and checkpoint."""
     real_scf = case == "gamma-real-hse06"
     functional = "hyb-hse06" if real_scf else "hyb-pbe0"
     k_size = (1, 1, 1) if real_scf else (2, 1, 1)
-    cp_file = str(mpi_tmp_path / f"exx_{case}.h5")
 
     sys_scf = make_dft_system(
         "Fd3m_diamond",
@@ -840,33 +839,39 @@ def test_exact_exchange_band_structure(
         scf=dict(energy_threshold=1e-9, residual_threshold=1e-8, eig_threshold=1e-8),
     )
     sys_scf.run()
-    with Checkpoint(cp_file, writable=True, rotate=False) as cp:
-        sys_scf.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
-    if rc.n_procs > 1:
-        rc.comm.Barrier()
-
     n_bands_scf = sys_scf.electrons.fillings.n_bands
+    scf_eigs = _collect_k_eigs(sys_scf, n_bands_scf)
     # Include both on-mesh points (Gamma / X) and an off-mesh non-commensurate point:
     end_k = [0.25, 0.0, 0.0, "Kmid"] if real_scf else [0.5, 0.0, 0.0, "X"]
-    sys_bs = make_dft_system(
-        "Fd3m_diamond",
-        ke_cutoff=4.0,
-        n_bands=n_bands_scf + 2,
-        functional=functional,
-        fixed_H=cp_file,
-        k_path=dict(dk=0.25, points=[[0.0, 0.0, 0.0, "G"], end_k]),
-        davidson=dict(n_iterations=40, eig_threshold=1e-9),
-    )
-    sys_bs.run()
 
-    scf_eigs = _collect_k_eigs(sys_scf, n_bands_scf)
-    bs_eigs = _collect_k_eigs(sys_bs, n_bands_scf)
-    for k_key, eig_ref in scf_eigs.items():
-        if k_key in bs_eigs:
-            assert np.allclose(bs_eigs[k_key], eig_ref, rtol=1e-6, atol=1e-6)
-    for eig_vals in bs_eigs.values():
-        assert np.all(np.isfinite(eig_vals))
-        assert np.all(np.diff(eig_vals, axis=-1) >= -1e-10)
+    # Test direct System fixed_H (all cases) and checkpoint reload (sym-pbe0):
+    fixed_refs: list[str | dft.System] = [sys_scf]
+    if not real_scf:
+        cp_file = str(mpi_tmp_path / f"exx_{case}.h5")
+        with Checkpoint(cp_file, writable=True, rotate=False) as cp:
+            sys_scf.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+        if rc.n_procs > 1:
+            rc.comm.Barrier()
+        fixed_refs.append(cp_file)
+
+    for fixed_ref in fixed_refs:
+        sys_bs = make_dft_system(
+            "Fd3m_diamond",
+            ke_cutoff=4.0,
+            n_bands=n_bands_scf + 2,
+            functional=functional,
+            fixed_H=fixed_ref,
+            k_path=dict(dk=0.25, points=[[0.0, 0.0, 0.0, "G"], end_k]),
+            davidson=dict(n_iterations=40, eig_threshold=1e-9),
+        )
+        sys_bs.run()
+        bs_eigs = _collect_k_eigs(sys_bs, n_bands_scf)
+        for k_key, eig_ref in scf_eigs.items():
+            if k_key in bs_eigs:
+                assert np.allclose(bs_eigs[k_key], eig_ref, rtol=1e-6, atol=1e-6)
+        for eig_vals in bs_eigs.values():
+            assert np.all(np.isfinite(eig_vals))
+            assert np.all(np.diff(eig_vals, axis=-1) >= -1e-10)
 
     # Reject SCF checkpoint saved without wavefunctions:
     if case == "sym-pbe0":

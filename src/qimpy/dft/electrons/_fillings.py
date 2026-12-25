@@ -129,12 +129,12 @@ class Fillings(TreeNode):
         def check_magnetic(x: float | Sequence[float], x_name: str) -> torch.Tensor:
             """Ensure that x = M or B is appropriate for spin mode."""
             x_len = (3 if electrons.spinorial else 1) if electrons.spin_polarized else 0
-            if x:
+            x_arr = torch.as_tensor(x, device=rc.device, dtype=torch.double).flatten()
+            if bool(x_arr.any()):
                 if not electrons.spin_polarized:
                     raise ValueError(
                         f"{x_name} only allowed for" f" spin-polarized calculations"
                     )
-                x_arr = torch.tensor(x, device=rc.device, dtype=torch.double).flatten()
                 if x_len != len(x_arr):
                     prefix = "" if electrons.spinorial else "non-"
                     raise ValueError(

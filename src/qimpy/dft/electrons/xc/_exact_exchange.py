@@ -14,7 +14,7 @@ from qimpy.lattice import Kmesh
 from qimpy.math import abs_squared, dagger
 from qimpy.mpi import ProcessGrid, get_block_slices, globalreduce
 from qimpy.profiler import stopwatch, StopWatch
-from .. import Basis, Wavefunction, WavefunctionTransform
+from .. import Wavefunction, WavefunctionTransform
 
 
 class ExactExchange(TreeNode):
@@ -121,79 +121,49 @@ class ExactExchange(TreeNode):
         """Disable cached ACE projector representation."""
         self.ace = None
 
-    def load_fixed_hamiltonian(self, system: dft.System, cp_H: CheckpointPath) -> None:
-        """Load SCF `(C_occ, fillings)` on `Kmesh` from checkpoint for fixed-H runs."""
+    def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
+        """Load occupied `(C, fillings)` on `Kmesh` from `system_H` for fixed-H runs."""
         if not self.scale_factor:
             return
         self.clear_ace()
-        if not (cp_C := cp_H.member("C")):
-            raise ValueError(
-                "ExactExchange fixed_H calculation requires checkpoint with saved "
-                "wavefunctions 'C' (save_wavefunction=True)."
-            )
-        cp_kp = cp_H.relative("kpoints")
-        if cp_kp.attrs.get("variant_name") != "k-mesh":
-            raise ValueError(
-                "ExactExchange fixed_H checkpoint must contain a 'k-mesh' kpoints group."
-            )
-
         el = system.electrons
-        process_grid_occ = ProcessGrid(
-            "rkb", (int(system.process_grid.shape[0]), -1, -1)
-        )
-        kp_attrs = {
-            k.replace("-", "_"): v
-            for k, v in cp_kp.attrs.items()
-            if k != "variant_name"
-        }
-        if "use_inversion" in kp_attrs:
-            kp_attrs["use_inversion"] = bool(kp_attrs["use_inversion"])
-        kpoints_occ = Kmesh(
-            process_grid=process_grid_occ,
-            symmetries=system.symmetries,
-            lattice=system.lattice,
-            checkpoint_in=cp_kp,
-            **kp_attrs,
-        )
-        cp_basis = cp_H.relative("basis")
-        basis_attrs = {k.replace("-", "_"): v for k, v in cp_basis.attrs.items()}
-        if "real_wavefunctions" in basis_attrs:
-            basis_attrs["real_wavefunctions"] = bool(basis_attrs["real_wavefunctions"])
-        basis_occ = Basis(
-            process_grid=process_grid_occ,
-            lattice=system.lattice,
-            ions=system.ions,
-            symmetries=system.symmetries,
-            kpoints=kpoints_occ,
-            n_spins=el.n_spins,
-            n_spinor=el.n_spinor,
-            grid=el.basis.grid,
-            checkpoint_in=cp_basis,
-            **basis_attrs,
-        )
-        checkpoint, path_C = cp_C
-        assert checkpoint is not None
-        c_shape = checkpoint[path_C].shape
-        if (c_shape[0] != el.n_spins) or (c_shape[3] != el.n_spinor):
+        el_H = system_H.electrons
+        if not el_H._n_bands_done:
             raise ValueError(
-                f"ExactExchange fixed_H checkpoint C spin/spinor shape "
-                f"{(c_shape[0], c_shape[3])} does not match {(el.n_spins, el.n_spinor)}."
+                "ExactExchange fixed_H calculation requires converged wavefunctions "
+                "'C' (save_wavefunction=True in checkpoint or a converged System)."
             )
-        n_bands_occ = int(c_shape[2])
-        C_occ = Wavefunction(basis_occ, n_bands=n_bands_occ)
-        C_occ.read(cp_C)
-
-        cp_f = cp_H.relative("fillings/f")
-        f_dset = checkpoint[cp_f.path]
-        k_div_occ = kpoints_occ.division
-        f_occ = checkpoint.read_slice(
-            f_dset,
-            (0, k_div_occ.i_start, 0),
-            (el.n_spins, k_div_occ.n_mine, n_bands_occ),
-        )
+        if not isinstance(el_H.kpoints, Kmesh):
+            raise ValueError(
+                "ExactExchange fixed_H reference system must contain a 'k-mesh' kpoints group."
+            )
+        if (el_H.n_spins != el.n_spins) or (el_H.n_spinor != el.n_spinor):
+            raise ValueError(
+                f"ExactExchange fixed_H reference spin/spinor "
+                f"{(el_H.n_spins, el_H.n_spinor)} does not match {(el.n_spins, el.n_spinor)}."
+            )
+        if el_H.basis.grid.shape != el.basis.grid.shape:
+            raise ValueError(
+                f"ExactExchange fixed_H wavefunction grid shape {el_H.basis.grid.shape} "
+                f"does not match {el.basis.grid.shape}."
+            )
+        n_bands_occ = min(el_H._n_bands_done, el_H.fillings.n_bands)
+        C_occ = el_H.C[:, :, :n_bands_occ]
+        f_occ = el_H.fillings.f[:, :, :n_bands_occ]
+        prev_occupied = getattr(self, "occupied", None)
+        if (
+            (exx_H := el_H.xc.exact_exchange) is not None
+            and hasattr(exx_H, "occupied")
+            and (exx_H.regularization == self.regularization)
+            and (exx_H.omega == self.omega)
+            and (system.coulomb.embed == system_H.coulomb.embed)
+            and (system.coulomb.analytic == system_H.coulomb.analytic)
+            and (system.coulomb.radius == system_H.coulomb.radius)
+        ):
+            prev_occupied = exx_H.occupied
         self.occupied = Occupied(
             system,
-            getattr(self, "occupied", None),
+            prev_occupied,
             C_occ=C_occ,
             f_occ=f_occ,
             regularization=self.regularization,
@@ -302,12 +272,12 @@ class ExactExchange(TreeNode):
         n_spin, nk, n_bands, n_spinor, _ = C_split.coeff.shape
         block_size = self._get_fft_block_size(n_spin, grid.shape)
 
-        # Occupied mesh (could be different k-points/real_wf, but grid must agree):
+        # Occupied mesh (could be different k-points/real_wf, but grid shape must agree):
         assert hasattr(self, "occupied")
         basis_occ = self.occupied.C.basis
         kpoints_occ = basis_occ.kpoints
         k_div_occ = kpoints_occ.division
-        assert basis_occ.grid is grid
+        assert basis_occ.grid.shape == grid.shape
         coeff_occ = self.occupied.C.coeff.contiguous()
         f_occ = self.occupied.f.contiguous()
         n_bands_occ, _, n_basis_occ = coeff_occ.shape[2:]

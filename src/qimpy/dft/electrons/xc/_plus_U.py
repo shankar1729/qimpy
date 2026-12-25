@@ -81,6 +81,15 @@ class PlusU(TreeNode):
         self._beta_version = -1
         self._O_psi_U = {}
         self._U_rho = None
+        if len(self._orb_sel) and (cp_U_rho := checkpoint_in.member("U_rho")):
+            U_rho = torch.view_as_complex(checkpoint_in.read("U_rho"))
+            expected_shape = (self._n_spins, len(self._orb_sel), len(self._orb_sel))
+            if tuple(U_rho.shape) != expected_shape:
+                raise ValueError(
+                    f"PlusU U_rho shape {tuple(U_rho.shape)} in {cp_U_rho.path} "
+                    f"does not match expected {expected_shape}."
+                )
+            self._U_rho = U_rho.unsqueeze(1)
 
     def _get_O_psi_U(self, basis: Basis, full_basis: bool = False) -> Wavefunction:
         """Return cached O|psi_U> atomic orbitals collected across all active terms."""
@@ -227,27 +236,27 @@ class PlusU(TreeNode):
         orb_grad.coeff.index_add_(2, self._orb_sel, O_psi_U_grad.coeff)
         ions.get_atomic_orbitals_grad(orb_grad, with_overlap=True)
 
-    def load_fixed_hamiltonian(self, system: dft.System, cp_H: CheckpointPath) -> None:
-        """Load +U potential matrix `_U_rho` from checkpoint for fixed-H runs."""
+    def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
+        """Load +U potential matrix `_U_rho` from `system_H` for fixed-H runs."""
         n_orb_tot = len(self._orb_sel)
         if not n_orb_tot:
             self._U_rho = torch.zeros(
                 (self._n_spins, 1, 0, 0), dtype=torch.cdouble, device=rc.device
             )
             return
-        cp_U = cp_H.relative("xc").relative("plus_U")
-        if not (cp_U_rho := cp_U.member("U_rho")):
+        plus_U_H = system_H.electrons.xc.plus_U
+        if (plus_U_H is None) or (plus_U_H._U_rho is None):
             raise ValueError(
-                "PlusU fixed_H calculation requires checkpoint with saved 'U_rho'."
+                "PlusU fixed_H calculation requires converged 'U_rho' "
+                "(from a checkpoint with saved 'U_rho' or a converged System)."
             )
-        U_rho = torch.view_as_complex(cp_U.read("U_rho"))
-        expected_shape = (self._n_spins, n_orb_tot, n_orb_tot)
-        if tuple(U_rho.shape) != expected_shape:
+        expected_shape = (self._n_spins, 1, n_orb_tot, n_orb_tot)
+        if tuple(plus_U_H._U_rho.shape) != expected_shape:
             raise ValueError(
-                f"PlusU U_rho shape {tuple(U_rho.shape)} in {cp_U_rho.path} "
-                f"does not match expected {expected_shape}."
+                f"PlusU U_rho shape {tuple(plus_U_H._U_rho.shape)} does not match "
+                f"expected {expected_shape}."
             )
-        self._U_rho = U_rho.unsqueeze(1)
+        self._U_rho = plus_U_H._U_rho.detach()
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext

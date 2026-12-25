@@ -5,7 +5,6 @@ import torch
 import torch.distributed as dist
 
 from qimpy import dft, rc
-from qimpy.io import CheckpointPath
 from qimpy.math import abs_squared
 from qimpy.mpi import globalreduce
 from . import Wavefunction
@@ -36,8 +35,8 @@ class Functional(Protocol):
         """Accumulate forces, stresses, and ionic-field gradients."""
         ...
 
-    def load_fixed_hamiltonian(self, system: dft.System, cp_H: CheckpointPath) -> None:
-        """Load converged checkpoint state needed for fixed-H calculations."""
+    def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
+        """Load converged state from `system_H` needed for fixed-H calculations."""
         ...
 
 
@@ -87,7 +86,7 @@ class Kinetic:
         dist.all_reduce(lattice_grad_mine, group=el.group)
         system.lattice.grad += lattice_grad_mine + eye3 * system.energy["KE"]
 
-    def load_fixed_hamiltonian(self, system: dft.System, cp_H: CheckpointPath) -> None:
+    def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
         pass
 
 
@@ -148,5 +147,5 @@ class Nonlocal:
             # Couples to Density: assumes el.density.n_tilde.grad holds V_ks.
             augmentation.geometry_grad(el.density.n_tilde.grad)
 
-    def load_fixed_hamiltonian(self, system: dft.System, cp_H: CheckpointPath) -> None:
+    def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
         pass

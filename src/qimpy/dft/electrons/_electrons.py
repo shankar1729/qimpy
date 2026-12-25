@@ -47,7 +47,9 @@ class Electrons(TreeNode):
     scf: SCF  #: Self-consistent field method
     C: Wavefunction  #: Electronic wavefunctions
     _n_bands_done: int  #: Number of bands in C that have been initialized
-    fixed_H: str  #: If given, fix Hamiltonian to checkpoint file of this name
+    fixed_H: (
+        str | dft.System
+    )  #: Fix Hamiltonian to checkpoint filename or converged System
     save_wavefunction: bool  #: Whether to save wavefunction in checkpoint
     lcao: LCAO | None  #: If present, use LCAO initialization
     eig: torch.Tensor  #: Electronic orbital eigenvalues
@@ -68,8 +70,9 @@ class Electrons(TreeNode):
         fillings: dict | Fillings | None = None,
         basis: dict | Basis | None = None,
         xc: dict | XC | None = None,
-        fixed_H: str = "",
+        fixed_H: str | dft.System = "",
         save_wavefunction: bool = True,
+        read_wavefunction: bool = True,
         lcao: dict | bool | LCAO | None = None,
         davidson: dict | Davidson | None = None,
         chefsi: dict | CheFSI | None = None,
@@ -108,7 +111,7 @@ class Electrons(TreeNode):
         xc
             :yaml:`Exchange-correlation functional.`
         fixed_H
-            :yaml:`Fix Hamiltonian from checkpoint file of this name.`
+            :yaml:`Fix Hamiltonian from checkpoint file of this name, or a converged System.`
             This is useful for band structure calculations along high-symmetry
             k-point paths, or for converging large numners of empty states.
             Default: don't fix Hamiltonian i.e. self-consistent calculation.
@@ -238,7 +241,7 @@ class Electrons(TreeNode):
         # Initial wavefunctions and eigenvalues:
         self._n_bands_done = 0
         self.C = Wavefunction(self.basis, n_bands=self.fillings.n_bands)
-        if cp_C := checkpoint_in.member("C"):
+        if read_wavefunction and (cp_C := checkpoint_in.member("C")):
             log.info("Loading wavefunctions C")
             self._n_bands_done = self.C.read(cp_C)
         self.eig = torch.zeros(
@@ -252,7 +255,7 @@ class Electrons(TreeNode):
                 == self.fillings.n_bands
             ):
                 self.deig_max = np.inf  # not fully wrong, but accuracy unknown
-        self.fixed_H = str(fixed_H)
+        self.fixed_H = fixed_H if isinstance(fixed_H, dft.System) else str(fixed_H)
         assert self.fixed_H or (not isinstance(self.kpoints, Kpath))
         self.save_wavefunction = bool(save_wavefunction)
 
@@ -361,16 +364,26 @@ class Electrons(TreeNode):
         self.density.tau_tilde = value
 
     def initialize_fixed_hamiltonian(self, system: dft.System) -> None:
-        """Load converged state across functionals from checkpoint for fixed-H runs."""
+        """Load converged state across functionals from `fixed_H` System/checkpoint."""
         assert self.fixed_H
-        with Checkpoint(self.fixed_H) as cp:
-            cp_H = CheckpointPath(checkpoint=cp, path="/electrons")
-            for functional in self.functionals:
-                functional.load_fixed_hamiltonian(system, cp_H)
-            # Use mu from checkpoint for fillings:
-            self.fillings.mu = cp_H.relative("fillings").attrs["mu"]
-            self.fillings.mu_constrain = True  # make sure it's not updated
-            log.info(f"  Set mu: {self.fillings.mu}  constrained: True")
+        if isinstance(self.fixed_H, dft.System):
+            system_H = self.fixed_H
+        else:
+            need_C = bool(
+                self.xc.exact_exchange and self.xc.exact_exchange.scale_factor
+            )
+            with Checkpoint(self.fixed_H) as cp:
+                system_H = dft.System(
+                    checkpoint=CheckpointPath(cp),
+                    process_grid_shape=(int(system.process_grid.shape[0]), -1, -1),
+                    read_wavefunction=need_C,
+                )
+        for functional in self.functionals:
+            functional.load_fixed_hamiltonian(system, system_H)
+        # Use mu from converged reference system for fillings:
+        self.fillings.mu = system_H.electrons.fillings.mu
+        self.fillings.mu_constrain = True  # make sure it's not updated
+        log.info(f"  Set mu: {self.fillings.mu}  constrained: True")
 
     def register(self, functional: Functional) -> None:
         """Register an electronic energy functional."""
@@ -463,7 +476,11 @@ class Electrons(TreeNode):
         attrs = cp_path.attrs
         attrs["spin_polarized"] = self.spin_polarized
         attrs["spinorial"] = self.spinorial
-        attrs["fixed_H"] = self.fixed_H
+        attrs["fixed_H"] = (
+            self.fixed_H
+            if isinstance(self.fixed_H, str)
+            else (self.fixed_H.checkpoint_out or "")
+        )
         attrs["save_wavefunction"] = self.save_wavefunction
         saved_list = list(attrs.keys()) + self.density.save_checkpoint(cp_path)
         self.fillings.write_band_scalars(cp_path.relative("eig"), self.eig)

@@ -231,8 +231,7 @@ def _save_cp(system: dft.System, cp_file: str) -> None:
 def test_plus_U_band_structure(
     make_dft_system: Callable[..., dft.System], mpi_tmp_path: Path
 ) -> None:
-    """Verify fixed-H Kpath band structure with PlusU matches SCF at Gamma."""
-    cp_file = str(mpi_tmp_path / "plus_U_scf.h5")
+    """Verify fixed-H Kpath band structure with PlusU from System and checkpoint."""
     plus_U = {"Si s": 0.25, "Si p": 0.40}
     sys_scf = make_dft_system(
         "D3h_ring",
@@ -242,6 +241,7 @@ def test_plus_U_band_structure(
         smearing="Gauss",
         sigma=0.02,
         plus_U=plus_U,
+        save_wavefunction=False,
         scf=dict(
             n_iterations=35,
             energy_threshold=1e-10,
@@ -250,32 +250,34 @@ def test_plus_U_band_structure(
         ),
     )
     sys_scf.run()
-    _save_cp(sys_scf, cp_file)
-
     n_bands_scf = sys_scf.electrons.fillings.n_bands
-    sys_bs = make_dft_system(
-        "D3h_ring",
-        spin_polarized=True,
-        ke_cutoff=4.0,
-        n_bands=n_bands_scf + 2,
-        smearing="Gauss",
-        sigma=0.02,
-        plus_U=plus_U,
-        fixed_H=cp_file,
-        k_path=dict(dk=0.5, points=[[0.0, 0.0, 0.0, "G"], [0.5, 0.5, 0.0, "M"]]),
-        davidson=dict(n_iterations=40, eig_threshold=1e-9),
-    )
-    sys_bs.run()
 
-    # Check Gamma (ik=0) matches SCF eigenvalues (k-point 0 is [0,0,0] on both):
-    if (
-        sys_scf.electrons.kpoints.division.i_start == 0
-        and sys_bs.electrons.kpoints.division.i_start == 0
-    ):
-        eig_gamma_scf = sys_scf.electrons.eig[:, 0, :n_bands_scf]
-        eig_gamma_bs = sys_bs.electrons.eig[:, 0, :n_bands_scf]
-        assert torch.allclose(eig_gamma_bs, eig_gamma_scf, atol=1e-6)
-    assert np.isfinite(float(sys_bs.energy))
+    # Direct in-memory System fixed_H (no checkpoint I/O) and checkpoint round-trip:
+    cp_file = str(mpi_tmp_path / "plus_U_scf.h5")
+    _save_cp(sys_scf, cp_file)
+    for fixed_ref in (sys_scf, cp_file):
+        sys_bs = make_dft_system(
+            "D3h_ring",
+            spin_polarized=True,
+            ke_cutoff=4.0,
+            n_bands=n_bands_scf + 2,
+            smearing="Gauss",
+            sigma=0.02,
+            plus_U=plus_U,
+            fixed_H=fixed_ref,
+            k_path=dict(dk=0.5, points=[[0.0, 0.0, 0.0, "G"], [0.5, 0.5, 0.0, "M"]]),
+            davidson=dict(n_iterations=40, eig_threshold=1e-9),
+        )
+        sys_bs.run()
+        # Check Gamma (ik=0) matches SCF eigenvalues (k-point 0 is [0,0,0] on both):
+        if (
+            sys_scf.electrons.kpoints.division.i_start == 0
+            and sys_bs.electrons.kpoints.division.i_start == 0
+        ):
+            eig_gamma_scf = sys_scf.electrons.eig[:, 0, :n_bands_scf]
+            eig_gamma_bs = sys_bs.electrons.eig[:, 0, :n_bands_scf]
+            assert torch.allclose(eig_gamma_bs, eig_gamma_scf, atol=1e-6)
+        assert np.isfinite(float(sys_bs.energy))
 
     # Reject checkpoint missing U_rho (local serial h5py copy on head to avoid mpio):
     cp_no_u = str(mpi_tmp_path / "plus_U_missing.h5")

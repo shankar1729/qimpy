@@ -100,11 +100,14 @@ class TreeNode:
         if isinstance(params, dict):
             params = key_cleanup(params)  # higher precedence
             if checkpoint_in:
-                checkpoint_in = checkpoint_in.relative(attr_name)  # traverse down
-                # Load attributes from checkpoint (lower precedence):
-                for cp_attr_name, cp_attr_value in checkpoint_in.attrs.items():
-                    if cp_attr_name != "variant_name":  # already used to select `cls`
-                        params.setdefault(cp_attr_name.replace("-", "_"), cp_attr_value)
+                checkpoint_in = checkpoint_in.member(attr_name)  # traverse if present
+                if checkpoint_in:
+                    # Load attributes from checkpoint (lower precedence):
+                    for cp_attr_name, cp_attr_value in checkpoint_in.attrs.items():
+                        if cp_attr_name != "variant_name":  # already selected `cls`
+                            params.setdefault(
+                                cp_attr_name.replace("-", "_"), cp_attr_value
+                            )
             result = cls(**kwargs, **params, checkpoint_in=checkpoint_in)
         elif isinstance(params, cls):
             result = params
@@ -163,8 +166,10 @@ class TreeNode:
         """
         # Check checkpoint for child version it contains if any:
         variant_name = ""
-        if checkpoint_in:
-            variant_name = checkpoint_in.relative(attr_name).attrs["variant_name"]
+        if cp_child := checkpoint_in.member(attr_name):
+            variant_name = cp_child.attrs.get("variant_name", "")
+        else:
+            checkpoint_in = CheckpointPath()
 
         # Check argument list:
         arg_options = [arg for arg in args if (arg.params is not None)]

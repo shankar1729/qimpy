@@ -45,9 +45,10 @@ class System(TreeNode):
         geometry: Geometry | dict | str | None = None,
         fluid: Fluid | dict | None = None,
         export: Export | dict | None = None,
-        checkpoint: str | None = None,
+        checkpoint: str | CheckpointPath | None = None,
         checkpoint_out: str | None = None,
         process_grid_shape: tuple[int, ...] | None = None,
+        read_wavefunction: bool = True,
     ):
         """Compose a System to calculate from its pieces. Each piece
         could be provided as an object or a dictionary of parameters
@@ -88,13 +89,19 @@ class System(TreeNode):
         super().__init__()
         self.process_grid = ProcessGrid("rkb", process_grid_shape)
         # Set in and out checkpoints:
-        checkpoint_in = CheckpointPath()
-        if checkpoint is not None:
-            try:
-                checkpoint_in = CheckpointPath(Checkpoint(checkpoint))
-            except OSError:  # Raised by h5py when file not readable
-                log.info(f"Cannot load checkpoint file '{checkpoint}'")
-        self.checkpoint_out = checkpoint if checkpoint_out is None else checkpoint_out
+        if isinstance(checkpoint, CheckpointPath):
+            checkpoint_in = checkpoint
+            self.checkpoint_out = checkpoint_out
+        else:
+            checkpoint_in = CheckpointPath()
+            if checkpoint is not None:
+                try:
+                    checkpoint_in = CheckpointPath(Checkpoint(checkpoint))
+                except OSError:  # Raised by h5py when file not readable
+                    log.info(f"Cannot load checkpoint file '{checkpoint}'")
+            self.checkpoint_out = (
+                checkpoint if checkpoint_out is None else checkpoint_out
+            )
 
         # Determine any global axes that break symmetries:
         axes: dict[str, tuple[np.ndarray, bool]] = {}
@@ -123,6 +130,7 @@ class System(TreeNode):
             lattice=self.lattice,
             ions=self.ions,
             symmetries=self.symmetries,
+            read_wavefunction=read_wavefunction,
         )
 
         log.info("\n--- Initializing Charge-Density Grid ---")
@@ -170,6 +178,8 @@ class System(TreeNode):
         # Initialize ionic potentials and energies at initial configuration:
         self.energy = Energy(name=self.electrons.fillings.free_energy_name)
         self.ions.update(self)
+        if cp_el := checkpoint_in.member("electrons"):
+            self.electrons.density.load_checkpoint(self, cp_el)
 
         log.info(f"\nInitialization completed at t[s]: {rc.clock():.2f}\n")
 
