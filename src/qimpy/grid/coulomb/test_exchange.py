@@ -7,7 +7,13 @@ from qimpy.lattice import Lattice, WignerSeitz
 from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid, FieldC, FieldG, FieldR
 from . import ExchangeKernel, Regularization
-from ._isolated import KernelIsolated, KernelSpherical
+from ._isolated import (
+    KernelIsolated,
+    KernelSpherical,
+    _eval_prime,
+    _eval_val,
+    _supercell_mesh,
+)
 from ._periodic import KernelPeriodic
 from ._slab import KernelSlab
 from ._wire import KernelCylindrical, KernelWire
@@ -237,48 +243,79 @@ def test_exchange_kernel_wigner_seitz(omega: float) -> None:
         e_got = float((n1 ^ exx_k(n2, dk_tup)).real)
         assert np.isclose(e_got, e_ref, rtol=1e-12, atol=1e-12)
 
-    # Verify commensurate m-FFT (including conjugate half-rfft and G0 shifts) matches direct path:
-    lattice_3 = Lattice(
-        Rbasis=torch.diag(
-            torch.tensor([6.0, 6.0, 6.0], dtype=torch.double, device=rc.device)
-        ),
-        periodic=(True, True, True),
-    )
+    # Verify unified m-FFT matches brute-force real-space sum across commensurate and
+    # incommensurate delta_k (including conjugate half-rfft, G0 shifts, and shared q0):
+    lat_3 = _exx_ws_test_lattice()
     grid_3 = Grid(
-        lattice=lattice_3,
-        symmetries=Symmetries(lattice=lattice_3, override="identity"),
+        lattice=lat_3,
+        symmetries=Symmetries(lattice=lat_3, override="identity"),
         shape=(8, 8, 8),
         group=None,
     )
     ker_3 = KernelIsolated(grid_3, k_size=(3, 3, 4))
     eta = np.sqrt(0.5) / ker_3._sigma_opt
+    x_u, m_all = _supercell_mesh(grid_3, ker_3.k_size)
+    r_sh = (x_u[:, None, :] + m_all[None, :, :]) @ lat_3.Rbasis.T
+    r_ws, bdy_idx, r_bdy, w_bdy = ker_3._ws_super.wrap_symmetrized(r_sh)
+    val_ws = _eval_val(r_ws.norm(dim=-1), eta, omega, lat_3.volume)
+    prime_ws = _eval_prime(r_ws.norm(dim=-1), eta, omega, lat_3.volume)
+    assert bdy_idx is not None and r_bdy is not None and w_bdy is not None
+
     for dk_t in (
         torch.tensor([2.0 / 3, 2.0 / 3, 0.75], dtype=torch.double, device=rc.device),
         torch.tensor(
             [-1.0 / 3, 1.0 + 1.0 / 3, -0.25], dtype=torch.double, device=rc.device
         ),
+        torch.tensor([0.13, -0.21, 0.09], dtype=torch.double, device=rc.device),
+        torch.tensor(
+            [0.13 - 2.0 / 3, 1.0 - 0.21, 0.09 + 0.5],
+            dtype=torch.double,
+            device=rc.device,
+        ),
     ):
-        k_cached = ker_3.get_kernel(is_complex=True, delta_k=dk_t, omega=omega)
-        s_cached = ker_3.get_stress_kernel(is_complex=True, delta_k=dk_t, omega=omega)
-        assert k_cached.shape == s_cached.shape[2:]
-        k_d, s_d = ker_3._compute_real_direct(
+        q_cart = dk_t @ lat_3.Gbasis.T
+        ph = torch.exp((-1j) * (r_ws @ q_cart))
+        ph_b = torch.exp((-1j) * (r_bdy @ q_cart))
+        term = (val_ws * ph).reshape(-1).clone()
+        term[bdy_idx] = val_ws.reshape(-1)[bdy_idx] * (w_bdy * ph_b).sum(dim=-1)
+        k_ref = (
+            ~FieldC(
+                grid_3, data=term.view_as(val_ws).sum(dim=-1).view(grid_3.shapeR_mine)
+            )
+        ).data.real
+
+        s_term = (
+            (
+                torch.einsum("... , ...a, ...b -> ...ab", prime_ws, r_ws, r_ws)
+                * ph[..., None, None]
+            )
+            .reshape(-1, 3, 3)
+            .clone()
+        )
+        s_term[bdy_idx] = prime_ws.reshape(-1)[bdy_idx, None, None] * torch.einsum(
+            "ns, nsa, nsb -> nab",
+            w_bdy * ph_b,
+            r_bdy.to(torch.cdouble),
+            r_bdy.to(torch.cdouble),
+        )
+        s_data = (
+            s_term.view(*val_ws.shape, 3, 3)
+            .sum(dim=1)
+            .view(*grid_3.shapeR_mine, 3, 3)
+            .movedim((-2, -1), (0, 1))
+        )
+        s_ref = (~FieldC(grid_3, data=s_data)).data.real
+        s_ref.diagonal(dim1=0, dim2=1).add_(k_ref[..., None])
+
+        k_got, s_got = ker_3._compute_real(
             is_complex=True, dk_tensor=dk_t, eta=eta, omega=omega, need_stress=True
         )
-        k_c, s_c = ker_3._compute_real_commensurate(
-            is_complex=True,
-            dk_tensor=dk_t,
-            d_index=(
-                int((dk_t[0] * 3).round().item()) % 3,
-                int((dk_t[1] * 3).round().item()) % 3,
-                int((dk_t[2] * 4).round().item()) % 4,
-            ),
-            eta=eta,
-            omega=omega,
-            need_stress=True,
-        )
-        assert torch.allclose(k_c, k_d, rtol=1e-12, atol=1e-12)
-        assert (s_c is not None) and (s_d is not None)
-        assert torch.allclose(s_c, s_d, rtol=1e-12, atol=1e-12)
+        assert torch.allclose(k_got, k_ref, rtol=1e-12, atol=1e-12)
+        assert s_got is not None
+        assert torch.allclose(s_got, s_ref, rtol=1e-12, atol=1e-12)
+    assert (
+        len(ker_3._m_fft_cache) == 2
+    )  # shared across commensurate and shifted incommensurate pairs
 
     # Updating lattice in place must invalidate cached kernels:
     lattice.update(1.1 * lattice.Rbasis, report_change=False)
