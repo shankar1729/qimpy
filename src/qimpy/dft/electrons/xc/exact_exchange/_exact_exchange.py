@@ -239,11 +239,7 @@ class ExactExchange(TreeNode):
             else None
         )
         HC_proj = (
-            torch.zeros(
-                self.occupied.C.proj.shape,
-                dtype=self.occupied.C.proj.dtype,
-                device=rc.device,
-            )
+            torch.zeros_like(self.occupied.C.proj, requires_grad=False)
             if need_aug_proj
             else None
         )

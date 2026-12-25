@@ -14,17 +14,22 @@ from qimpy.math import RadialFunction, spherical_harmonics as sh
 from qimpy.math.quintic_spline import Interpolator
 
 
+class _DeltaKKey(NamedTuple):
+    """Cache key for `(is_complex, delta_k)` augmentation lookups."""
+
+    is_complex: bool  #: Whether pair density uses full complex grid
+    delta_k: tuple[float, float, float] | None  #: Normalized k-point difference
+
+
 class _DeltaKStressData(NamedTuple):
-    """Cached reciprocal-space derivative data for augmentation stress at `(is_complex, delta_k)`."""
+    """Reciprocal-space derivative data for augmentation stress cached by _DeltaKKey."""
 
     q_sel: torch.Tensor  #: Selected Cartesian G + delta_k vectors (nG x 3)
-    rad_Y_prime: list[
-        torch.Tensor
-    ]  #: Per-species i^L grad_q(Q(q) Y_LM(q)) (3 x n_ch x nG)
+    rad_Y_prime: list[torch.Tensor]  #: Per-species i^L grad_q(Q Y_LM) (3 x n_ch x nG)
 
 
 class _DeltaKData(NamedTuple):
-    """Cached G-sphere indices and `Q(G + delta_k)` data for one `(is_complex, delta_k)`."""
+    """G-sphere indices and `Q(G + delta_k)` data cached by _DeltaKKey."""
 
     index_flat: torch.Tensor  #: Indices of |G + delta_k| <= G_cut into flattened mesh
     q_frac_sel: torch.Tensor  #: Selected fractional G + delta_k vectors (nG x 3)
@@ -34,18 +39,18 @@ class _DeltaKData(NamedTuple):
 class _SpeciesAugmentation:
     """Pair-density augmentation data for one ultrasoft species."""
 
-    atom_slice: slice
-    proj_slice: slice
-    ps: Pseudopotential
-    n_proj: int
-    n_spinor: int
-    n_proj_s: int
-    n_atoms: int
-    overlaps_lj: torch.Tensor | None
-    q_idx: torch.Tensor
-    lm_idx: torch.Tensor
-    phase_L: torch.Tensor
-    gaunt_ch: torch.Tensor
+    atom_slice: slice  #: Slice of this species in `ions.positions`
+    proj_slice: slice  #: Slice of this species in flat projector arrays
+    ps: Pseudopotential  #: Species pseudopotential
+    n_proj: int  #: Projectors per atom (orbital count)
+    n_spinor: int  #: Spinor components (1 or 2)
+    n_proj_s: int  #: Spin-projected projectors per atom (`n_proj * n_spinor`)
+    n_atoms: int  #: Number of atoms of this species
+    overlaps_lj: torch.Tensor | None  #: Spin-orbit projector overlap matrix
+    q_idx: torch.Tensor  #: Radial Q index `q` for each `(q, L, M)` channel
+    lm_idx: torch.Tensor  #: Combined `(L, M)` index into `Y_LM` per channel
+    phase_L: torch.Tensor  #: Complex multipole phase `i^L` per channel
+    gaunt_ch: torch.Tensor  #: Gaunt coefficients `(n_ch, n_proj, n_proj)`
 
     def __init__(
         self,
@@ -84,6 +89,7 @@ class _SpeciesAugmentation:
 
     @property
     def n_ch(self) -> int:
+        """Number of `(q, L, M)` augmentation channels for this species."""
         return int(self.q_idx.shape[0])
 
     def prepare_proj(self, proj: torch.Tensor) -> torch.Tensor:
@@ -116,18 +122,16 @@ class _SpeciesAugmentation:
 class PairAugmentation:
     """Ultrasoft pair-density augmentation on the wavefunction density grid for EXX."""
 
-    grid: Grid
-    ions: dft.ions.Ions
-    n_spins: int
-    n_spinor: int
-    L_max: int
-    G_cut_max: float
-    species: list[_SpeciesAugmentation]
-    _dk_cache: dict[tuple[bool, tuple[float, float, float] | None], _DeltaKData]
-    _dk_stress_cache: dict[
-        tuple[bool, tuple[float, float, float] | None], _DeltaKStressData
-    ]
-    _cached_Gbasis: torch.Tensor | None
+    grid: Grid  #: Wavefunction pair-density grid
+    ions: dft.ions.Ions  #: Ionic system with positions and pseudopotentials
+    n_spins: int  #: Number of explicit spin channels
+    n_spinor: int  #: Spinor components (1 or 2)
+    L_max: int  #: Maximum augmentation multipole L across species
+    G_cut_max: float  #: Minimum pseudopotential Gmax cutoff across species
+    species: list[_SpeciesAugmentation]  #: Per-species augmentation data
+    _dk_cache: dict[_DeltaKKey, _DeltaKData]  #: Cached Q(G + delta_k) tables
+    _dk_stress_cache: dict[_DeltaKKey, _DeltaKStressData]  #: Cached Q stress tables
+    _cached_Gbasis: torch.Tensor | None  #: Lattice Gbasis for cache invalidation
 
     def __init__(
         self,
@@ -225,11 +229,13 @@ class PairAugmentation:
         if not nG:
             return
 
+        # Extract weighted reciprocal-space pair potential:
         n_a, n_b, n_s = V_pair_tilde.data.shape[:3]
         n_pairs = n_a * n_b * n_s
         V_w = self._extract_V_w(V_pair_tilde, dk_data, is_complex, n_pairs, nG)
         fp_w = fp * prefac_H  # (n_spin, n_b)
 
+        # Project potential onto Q channels and map back to projector gradients:
         proj_einsum = (
             "absnij, snjSb, sb -> sniSa"
             if self.n_spinor == 2
@@ -248,6 +254,7 @@ class PairAugmentation:
                     1, (atoms.stop - atoms.start, sp.n_ch)
                 )
 
+            # Transform Q-channel gradients through Gaunt and P_b into HC_proj:
             V_coeff_view = V_coeff.view(n_a, n_b, n_s, sp.n_atoms, sp.n_ch)
             V_rho = torch.einsum("qij, absnq -> absnij", sp.gaunt_ch, V_coeff_view)
             P_a_eff_grad = torch.einsum(proj_einsum, V_rho, P_b_sp, fp_w)
@@ -280,6 +287,7 @@ class PairAugmentation:
             else self._get_dk_stress_data(is_complex, delta_k, dk_data)
         )
 
+        # Prepare occupation-weighted reciprocal-space pair potential:
         n_a, n_b, n_s = V_pair_tilde.data.shape[:3]
         n_pairs = n_a * n_b * n_s
         V_w = self._extract_V_w(V_pair_tilde, dk_data, is_complex, n_pairs, nG)
@@ -288,6 +296,7 @@ class PairAugmentation:
         )
         V_w_geom = w_pair[:, None] * V_w.conj()
 
+        # Accumulate forces and stress intermediates per species:
         volume_term = 0.0
         for i_sp, (sp, P_a_sp, P_b_sp, rad_Y) in enumerate(
             zip(self.species, P_a, P_b, dk_data.rad_Y)
@@ -312,6 +321,8 @@ class PairAugmentation:
                 W_phase = W_chunk * phase[:, None, :]
                 if W_phase_sum is not None:
                     W_phase_sum += W_phase.sum(dim=0)
+
+                # Accumulate position forces and volume stress contribution:
                 WN_chunk = (W_phase * rad_Y[None, :, :]).sum(dim=1)  # (n_chunk, nG)
                 if pos_grad is not None:
                     pos_grad[atom_slice_sub] += (2.0 * np.pi) * (
@@ -320,6 +331,7 @@ class PairAugmentation:
                 if lattice_grad is not None:
                     volume_term += float(WN_chunk.real.sum())
 
+            # Accumulate Q-derivative stress for this species:
             if (lattice_grad is not None) and (dk_stress is not None):
                 assert W_phase_sum is not None
                 dQ_G = torch.einsum(
@@ -327,6 +339,7 @@ class PairAugmentation:
                 ).real
                 lattice_grad -= dk_stress.q_sel.T @ dQ_G.T
 
+        # Apply overall cell-volume stress contribution from 1/volume normalization:
         if lattice_grad is not None:
             lattice_grad -= volume_term * torch.eye(3, device=rc.device)
 
@@ -338,10 +351,11 @@ class PairAugmentation:
     ) -> _DeltaKStressData:
         """Compute or retrieve cached `Q(G + delta_k)` derivatives for stress."""
         dk_key, _ = KernelCached._normalize_dk(delta_k)
-        cache_key = (is_complex, dk_key)
+        cache_key = _DeltaKKey(is_complex, dk_key)
         if cache_key in self._dk_stress_cache:
             return self._dk_stress_cache[cache_key]
 
+        # Build Cartesian q vectors, spherical harmonics, and radial interpolators:
         q_sel = dk_data.q_frac_sel @ self.grid.lattice.Gbasis.T
         q_mag_sel = q_sel.norm(dim=-1)
         q_mag_safe = torch.where(q_mag_sel > 0.0, q_mag_sel, 1.0)
@@ -349,6 +363,8 @@ class PairAugmentation:
         Y_sel, Y_prime = sh.get_harmonics_and_prime(self.L_max, q_sel)
         Ginterp = Interpolator(q_mag_sel, RadialFunction.DG)
         Ginterp_prime = Interpolator(q_mag_sel, RadialFunction.DG, deriv=1)
+
+        # Evaluate per-species i^L grad_q(Q(q) Y_LM(q)):
         rad_Y_prime: list[torch.Tensor] = []
         for sp in self.species:
             assert sp.ps.Q is not None
@@ -415,6 +431,7 @@ class PairAugmentation:
         delta_k: Sequence[float] | torch.Tensor | None,
     ) -> _DeltaKData:
         """Compute or retrieve cached `Q(G + delta_k)` data for `(is_complex, delta_k)`."""
+        # Invalidate cached q data on lattice updates and check cache:
         lattice = self.grid.lattice
         if lattice.Gbasis is not self._cached_Gbasis:
             self._dk_cache.clear()
@@ -422,10 +439,11 @@ class PairAugmentation:
             self._cached_Gbasis = lattice.Gbasis
 
         dk_key, dk_tensor = KernelCached._normalize_dk(delta_k)
-        cache_key = (is_complex, dk_key)
+        cache_key = _DeltaKKey(is_complex, dk_key)
         if cache_key in self._dk_cache:
             return self._dk_cache[cache_key]
 
+        # Select reciprocal-space vectors within Nyquist / pseudopotential cutoff:
         R_lengths = lattice.Rbasis.norm(dim=0)
         G_cut = np.pi * min(n / float(a) for n, a in zip(self.grid.shape, R_lengths))
         if ke_cutoff := self.grid.ke_cutoff:
@@ -445,6 +463,7 @@ class PairAugmentation:
         q_sel = q_vec[index_flat]
         q_mag_sel = q_mag[index_flat]
 
+        # Evaluate per-species i^L Q(q) Y_LM(q) on selected q vectors:
         Y_sel = sh.get_harmonics(self.L_max, q_sel)
         Ginterp = Interpolator(q_mag_sel, RadialFunction.DG)
         rad_Y: list[torch.Tensor] = []

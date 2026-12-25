@@ -177,12 +177,9 @@ def apply(
                 Ipsi = _band_ifft(grid, coeff_slice, fft_index, real_wf)
                 f_b = None if f is None else f[:, ik_mine, b_slice]
                 IHpsi = None if HC_split is None else torch.zeros_like(Ipsi)
-                proj_b = (
-                    None if (proj_split is None) else proj_split[:, ik_mine, :, b_slice]
-                )
-                HC_proj_b = (
-                    None if (HC_proj is None) else HC_proj[:, ik_mine, :, b_slice]
-                )
+                proj_slices = (slice(None), ik_mine, slice(None), b_slice)
+                proj_b = None if (proj_split is None) else proj_split[proj_slices]
+                HC_proj_b = None if (HC_proj is None) else HC_proj[proj_slices]
                 apply_block(other_plan, k, wk, Ipsi, f_b, IHpsi, proj_b, HC_proj_b)
                 if IHpsi is not None:
                     assert HC_split is not None
@@ -272,21 +269,21 @@ class _ApplyBlock:
         Ipsi: torch.Tensor,
         f: torch.Tensor | None,
         IHpsi: torch.Tensor | None,
-        proj_b: torch.Tensor | None,
-        HC_proj_b: torch.Tensor | None,
+        proj: torch.Tensor | None,
+        HC_proj: torch.Tensor | None,
     ) -> None:
         """Apply exact exchange to one real-space `b1` block against `other_plan`."""
         other, kp_entries = other_plan
         coeff_other, f_other, _, proj_other, _ = other
         aug = self.aug
-        aug_active = (aug is not None) and (proj_b is not None)
-        P_a_list = aug.prepare_proj(proj_b) if aug_active else None
+        aug_active = (aug is not None) and (proj is not None)
+        P_list = aug.prepare_proj(proj) if aug_active else None
         prefac_E = 0.5 * self.prefac_H * self.w_spin * wk
         Ipsi_by_V = self.inv_volume * Ipsi
         need_V = (
             (f is not None)
             or (IHpsi is not None)
-            or (aug_active and ((HC_proj_b is not None) or self.need_geom))
+            or (aug_active and ((HC_proj is not None) or self.need_geom))
         )
 
         # Loop over full-mesh kp (k') and occupied band blocks bp (b'):
@@ -316,26 +313,29 @@ class _ApplyBlock:
                     Ipsi_p = Ipsi_p.to(Ipsi_by_V.dtype)
                 In = torch.einsum("asSxyz, bsSxyz -> absxyz", Ipsi_cur, Ipsi_p.conj())
                 n_pair: FieldR | FieldC = self.FieldSpace(self.grid, data=In)
-                if P_a_list is not None:
+                if P_list is not None:
+                    # Augment pair density based on projections:
                     assert (aug is not None) and (proj_other is not None)
-                    P_b_list: list[torch.Tensor] | None = aug.prepare_proj(
+                    P_list_p: list[torch.Tensor] | None = aug.prepare_proj(
                         proj_other[i_kp_other, :, :, bp_slice]
                     )
-                    assert P_b_list is not None
+                    assert P_list_p is not None
                     if self.kernel.embedder is None:
+                        # Stay in real space for non-embedded kernels:
                         n_tot: FieldR | FieldC | FieldH | FieldG = ~n_pair
-                        aug.augment(n_tot, P_a_list, P_b_list, delta_k)
+                        aug.augment(n_tot, P_list, P_list_p, delta_k)
                     else:
+                        # Switch to reciprocal space for embedded kernels (reduce FFTs):
                         n_aug_tilde: FieldH | FieldG = self.FieldRecip(
                             self.grid, shape_batch=In.shape[:3]
                         )
-                        aug.augment(n_aug_tilde, P_a_list, P_b_list, delta_k)
+                        aug.augment(n_aug_tilde, P_list, P_list_p, delta_k)
                         n_tot = n_pair + (~n_aug_tilde)
                 else:
-                    P_b_list = None
+                    P_list_p = None
                     n_tot = n_pair
 
-                # Unified evaluation of potential, energy, Hamiltonian, projector, and geometry grads:
+                # Evaluate energy, needed Hamiltonian, projector and geometry gradients:
                 if need_V:
                     V_tot = self.kernel(n_tot, delta_k)
                     if f is not None:
@@ -346,21 +346,22 @@ class _ApplyBlock:
                     if IHpsi is not None:
                         V_real = (~V_tot) if V_tot.is_tilde else V_tot
                         _accumulate_soft_IHpsi(IHpsi, V_real, Ipsi_p, fp, self.prefac_H)
-                    if (P_a_list is not None) and (
-                        (HC_proj_b is not None) or self.need_geom
+                    if (P_list is not None) and (
+                        (HC_proj is not None) or self.need_geom
                     ):
-                        assert (aug is not None) and (P_b_list is not None)
+                        # Augmentation contribution to projector and geometry gradients:
+                        assert (aug is not None) and (P_list_p is not None)
                         V_tilde: FieldH | FieldG = V_tot if V_tot.is_tilde else ~V_tot
-                        if HC_proj_b is not None:
+                        if HC_proj is not None:
                             aug.accumulate_proj_grad(
-                                V_tilde, P_b_list, fp, self.prefac_H, HC_proj_b, delta_k
+                                V_tilde, P_list_p, fp, self.prefac_H, HC_proj, delta_k
                             )
                         if self.need_geom:
                             assert f is not None
                             aug.accumulate_geometry_grad(
                                 V_tilde,
-                                P_a_list,
-                                P_b_list,
+                                P_list,
+                                P_list_p,
                                 f,
                                 fp,
                                 prefac_E,
