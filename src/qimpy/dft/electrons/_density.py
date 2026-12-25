@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 from typing import Protocol
 
 import numpy as np
@@ -55,9 +56,18 @@ class Density:
     n_tilde: FieldH
     tau_tilde: FieldH
 
-    def __init__(self, electrons: dft.electrons.Electrons) -> None:
-        self.electrons = electrons
+    def __init__(
+        self,
+        system: dft.System,
+        terms: Sequence[DensityTerm] = (),
+        cp_el: CheckpointPath = CheckpointPath(),
+    ) -> None:
+        self.electrons = system.electrons
         self.terms = []
+        for term in terms:
+            self.register(term)
+        if cp_el:
+            self._load_checkpoint(system, cp_el)
 
     def register(self, term: DensityTerm) -> None:
         """Register a grid-density energy term."""
@@ -195,7 +205,7 @@ class Density:
             dist.all_reduce(lattice_grad_mine, group=self.electrons.group)
             system.lattice.grad += lattice_grad_mine
 
-    def load_checkpoint(self, system: dft.System, cp_el: CheckpointPath) -> None:
+    def _load_checkpoint(self, system: dft.System, cp_el: CheckpointPath) -> None:
         """Load saved density and potential fields from checkpoint if present."""
         if not (cp_el.member("n") and cp_el.member("V_ks")):
             return

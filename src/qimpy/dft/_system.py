@@ -10,7 +10,7 @@ from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid
 from qimpy.grid.coulomb import Coulomb
-from qimpy.fluid import Fluid, FluidTerm
+from qimpy.fluid import Fluid
 from .ions import Ions
 from .electrons import Electrons
 from .geometry import Geometry
@@ -170,16 +170,13 @@ class System(TreeNode):
             grid=self.grid,
             coulomb=self.coulomb,
         )
-        if self.fluid.enabled:
-            self.electrons.density.register(FluidTerm(self.fluid))
 
         self.add_child("export", Export, export, checkpoint_in, system=self)
 
-        # Initialize ionic potentials and energies at initial configuration:
+        # Initialize ionic potentials, functionals, and energies at initial state:
         self.energy = Energy(name=self.electrons.fillings.free_energy_name)
         self.ions.update(self)
-        if cp_el := checkpoint_in.member("electrons"):
-            self.electrons.density.load_checkpoint(self, cp_el)
+        self.electrons.initialize_functionals(self, checkpoint_in.member("electrons"))
 
         log.info(f"\nInitialization completed at t[s]: {rc.clock():.2f}\n")
 

@@ -10,11 +10,13 @@ from qimpy.mpi import ProcessGrid
 from qimpy.lattice import Lattice, Kpoints, Kmesh, Kpath
 from qimpy.symmetries import Symmetries
 from qimpy.grid import FieldH
+from qimpy.fluid import FluidTerm
 from qimpy.dft.ions import Ions, LocalPS
 from . import (
     Fillings,
     Basis,
     Density,
+    DensityTerm,
     Functional,
     Kinetic,
     Nonlocal,
@@ -221,22 +223,8 @@ class Electrons(TreeNode):
             n_spinor=self.n_spinor,
         )
 
-        # Register electronic functionals.
-        # Note: Nonlocal and Density are coupled for ultrasoft pseudopotentials via
-        # augmentation charge/potential (`ions.D_eff` and `density.n_tilde.grad`).
-        self.functionals = []
-        self.register(Kinetic())
-        self.register(Nonlocal())
-        self.density = Density(self)
-        if self.xc._functionals:
-            self.density.register(self.xc)
-        self.density.register(Hartree())
-        self.density.register(LocalPS())
-        self.register(self.density)
-        if self.xc.plus_U:
-            self.register(self.xc.plus_U)
-        if self.xc.exact_exchange:
-            self.register(self.xc.exact_exchange)
+        # Initialize DFT+U / EXX / semi-local parameters in xc above; functionals are
+        # registered in `initialize_functionals` after `system.grid` and `fluid` exist.
 
         # Initial wavefunctions and eigenvalues:
         self._n_bands_done = 0
@@ -291,10 +279,32 @@ class Electrons(TreeNode):
         self.add_child("scf", SCF, scf, checkpoint_in, group=self.group)
 
         # Check for unsupported feature combinations:
-        if ions.has_ultrasoft and self.density.need_tau:
+        if ions.has_ultrasoft and self.xc.need_tau:
             raise NotImplementedError(
                 "Ultrasoft pseudopotentials with meta-GGA functionals"
             )
+
+    def initialize_functionals(
+        self, system: dft.System, cp_el: CheckpointPath = CheckpointPath()
+    ) -> None:
+        """Register electronic functionals and load checkpoint density if present.
+        Called from `System.__init__` once `system.grid` and `system.fluid` exist."""
+        # Note: Nonlocal and Density are coupled for ultrasoft pseudopotentials via
+        # augmentation charge/potential (`ions.D_eff` and `density.n_tilde.grad`).
+        self.functionals = []
+        self.register(Kinetic())
+        self.register(Nonlocal())
+        density_terms: list[DensityTerm] = [Hartree(), LocalPS()]
+        if self.xc._functionals:
+            density_terms.insert(0, self.xc)
+        if system.fluid.enabled:
+            density_terms.append(FluidTerm(system.fluid))
+        self.density = Density(system, density_terms, cp_el)
+        self.register(self.density)
+        if self.xc.plus_U:
+            self.register(self.xc.plus_U)
+        if self.xc.exact_exchange:
+            self.register(self.xc.exact_exchange)
 
     def initialize_wavefunctions(self, system: dft.System) -> None:
         """Initialize wavefunctions to LCAO / random (if not from checkpoint).
