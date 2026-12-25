@@ -222,3 +222,25 @@ def test_electrons_spinorial_inversion() -> None:
             spin_polarized=True,
             basis=dict(ke_cutoff=5.0),
         )
+
+
+def test_standalone_kmesh_and_kpoints() -> None:
+    """Verify standalone Kmesh without process_grid and Electrons k_points init."""
+    lattice = dict(system=dict(name="cubic", a=6.0))
+    lat_obj = Lattice(**lattice)
+    sym = Symmetries(lattice=lat_obj)
+    kmesh = Kmesh(symmetries=sym, lattice=lat_obj, size=(4, 4, 4))
+    assert kmesh.group.size() == 1
+    _check_kmesh_invariants(kmesh, sym)
+
+    k_block = kmesh.k[:4]
+    wk_block = kmesh.wk[:4]
+    sys_block = dft.System(
+        lattice=lattice,
+        electrons=dict(
+            basis=dict(ke_cutoff=4.0),
+            k_points=dict(k=k_block, wk=wk_block / wk_block.sum()),
+        ),
+    )
+    assert torch.allclose(sys_block.electrons.kpoints.k, k_block)
+    assert torch.allclose(sys_block.electrons.kpoints.wk, wk_block / wk_block.sum())

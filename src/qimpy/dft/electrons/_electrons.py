@@ -67,6 +67,7 @@ class Electrons(TreeNode):
         checkpoint_in: CheckpointPath = CheckpointPath(),
         k_mesh: dict | Kmesh | None = None,
         k_path: dict | Kpath | None = None,
+        k_points: dict | Kpoints | None = None,
         spin_polarized: bool = False,
         spinorial: bool = False,
         fillings: dict | Fillings | None = None,
@@ -92,11 +93,14 @@ class Electrons(TreeNode):
             Symmetries for k-point reduction and density symmetrization
         k_mesh
             :yaml:`Uniform k-point mesh for Brillouin-zone integration.`
-            Specify only one of k_mesh or k_path.
+            Specify only one of k_mesh, k_path, or k_points.
         k_path
             :yaml:`Path of k-points through Brillouin zone.`
             (Usually for band structure calculations.)
-            Specify only one of k_mesh or k_path.
+            Specify only one of k_mesh, k_path, or k_points.
+        k_points
+            :yaml:`Explicit list of k-points and integration weights.`
+            Specify only one of k_mesh, k_path, or k_points.
         spin_polarized
             :yaml:`Whether system has spin polarization / magnetization.`
             (True if system breaks time reversal symmetry, else False.)
@@ -164,6 +168,12 @@ class Electrons(TreeNode):
                 k_path,
                 process_grid=process_grid,
                 lattice=lattice,
+            ),
+            TreeNode.ChildOptions(
+                "k-points",
+                Kpoints,
+                k_points,
+                process_grid=process_grid,
             ),
             have_default=True,
         )

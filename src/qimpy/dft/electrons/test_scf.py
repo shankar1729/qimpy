@@ -6,9 +6,10 @@ import pytest
 import torch
 
 from qimpy import dft, rc
+from qimpy.conftest import CrystalGeometry
 from qimpy.dft.electrons._scf import Variable
 from qimpy.grid import FieldH, Grid
-from qimpy.lattice import Lattice
+from qimpy.lattice import Kmesh, Lattice
 from qimpy.symmetries import Symmetries
 
 
@@ -167,3 +168,47 @@ def test_scf_unconverged_consistent(
     assert torch.allclose(system.electrons.n_tilde.grad.data, n_tilde_grad_before)
     system.electrons.update(system)
     assert np.isclose(float(system.energy), E_after_scf, rtol=0.0, atol=1e-9)
+
+
+def test_fixed_h_kpoints_blocks(
+    make_dft_system: Callable[..., dft.System],
+    get_test_pseudo: Callable[..., str],
+) -> None:
+    """Verify fixed_H eigenvalue evaluation using blocks of k_points from Kmesh."""
+    sys_scf = make_dft_system(
+        "Fd3m_diamond",
+        k_size=(2, 1, 1),
+        ke_cutoff=4.0,
+        scf=dict(energy_threshold=1e-9, residual_threshold=1e-8, eig_threshold=1e-8),
+    )
+    sys_scf.run()
+    el_scf = sys_scf.electrons
+    n_bands = el_scf.fillings.n_bands
+
+    # Compare eigenvalues against standalone Kmesh evaluated in a fixed-H k_points block:
+    kmesh = Kmesh(
+        symmetries=sys_scf.symmetries, lattice=sys_scf.lattice, size=(2, 1, 1)
+    )
+    assert torch.allclose(kmesh.k, el_scf.kpoints.k)
+    geom = CrystalGeometry.build("Fd3m_diamond")
+    upf_file = get_test_pseudo("Si")
+    sys_block = dft.System(
+        lattice=dict(Rbasis=rc.to_np(sys_scf.lattice.Rbasis)),
+        ions=dict(
+            pseudopotentials=upf_file,
+            coordinates=[["Si", *pos] for pos in geom.positions],
+        ),
+        electrons=dict(
+            basis=dict(ke_cutoff=4.0),
+            fixed_H=sys_scf,
+            k_points=dict(k=kmesh.k, wk=kmesh.wk / kmesh.wk.sum()),
+            davidson=dict(n_iterations=40, eig_threshold=1e-9),
+        ),
+    )
+    sys_block.run()
+    el_blk = sys_block.electrons
+    if el_blk.basis.division.i_proc == 0 and el_blk.kpoints.division.n_mine:
+        assert el_scf.kpoints.division.i_start == el_blk.kpoints.division.i_start
+        assert torch.allclose(
+            el_blk.eig[:, :, :n_bands], el_scf.eig[:, :, :n_bands], atol=1e-6
+        )

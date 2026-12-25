@@ -7,7 +7,7 @@ lattice:
 
 ions:
   pseudopotentials:
-    - $ID_ONCV_PBE-1.0.upf
+    - SG15/$ID_ONCV_PBE-1.0.upf
   coordinates:
     - [Cu, 0., 0., 0.]
 

@@ -7,7 +7,7 @@ import torch.distributed as dist
 
 import qimpy
 from qimpy import log, rc, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath, CheckpointContext, TensorCompatible
 from qimpy.mpi import ProcessGrid, TaskDivision
 from . import Lattice
 
@@ -24,8 +24,8 @@ class Kpoints(TreeNode):
         self,
         *,
         process_grid: ProcessGrid | None = None,
-        k: torch.Tensor | None = None,
-        wk: torch.Tensor | None = None,
+        k: TensorCompatible | None = None,
+        wk: TensorCompatible | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
         """Initialize from list of k-points and weights.
@@ -40,9 +40,11 @@ class Kpoints(TreeNode):
             k = checkpoint_in.read("k")
             wk = checkpoint_in.read("wk")
         assert k is not None
+        k = torch.as_tensor(k, dtype=torch.double, device=rc.device)
         if (wk is None) and (k.shape[0] == 1):
             wk = torch.ones(1, dtype=torch.double, device=k.device)
         assert wk is not None
+        wk = torch.as_tensor(wk, dtype=torch.double, device=k.device)
         assert abs(wk.sum() - 1.0) < 1e-14
         self.k = k
         self.wk = wk
@@ -79,7 +81,7 @@ class Kmesh(Kpoints):
     def __init__(
         self,
         *,
-        process_grid: ProcessGrid,
+        process_grid: ProcessGrid | None = None,
         symmetries: qimpy.symmetries.Symmetries,
         lattice: Lattice,
         checkpoint_in: CheckpointPath = CheckpointPath(),
@@ -263,7 +265,7 @@ class Kpath(Kpoints):
     def __init__(
         self,
         *,
-        process_grid: ProcessGrid,
+        process_grid: ProcessGrid | None = None,
         lattice: Lattice,
         dk: float = 0.0,
         points: list | None = None,
