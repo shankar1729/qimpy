@@ -141,7 +141,11 @@ class Nonlocal:
                 beta_C_grad = (
                     beta_C_grad.unflatten(2, (-1, 2)).swapaxes(-2, -1).flatten(-2, -1)
                 )
-            ions.beta.grad = C_occ.non_spinor @ beta_C_grad.transpose(-2, -1).conj()
+            beta_grad = C_occ.non_spinor @ beta_C_grad.transpose(-2, -1).conj()
+            if getattr(ions.beta, "grad", None) is not None:
+                ions.beta.grad += beta_grad
+            else:
+                ions.beta.grad = beta_grad
 
         if augmentation is not None:
             # Couples to Density: assumes el.density.n_aug_grad holds augmentation pot.

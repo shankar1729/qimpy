@@ -27,7 +27,7 @@ from . import (
     Wavefunction,
 )
 from ._density_terms import Hartree
-from .xc import XC
+from .xc import ExactExchange, XC
 
 
 class Electrons(TreeNode):
@@ -356,10 +356,12 @@ class Electrons(TreeNode):
     def need_full_projectors(self) -> bool:
         """Whether full-basis projectors are necessary."""
         need_exx_proj = (
-            hasattr(self, "xc")
-            and bool(self.xc.exact_exchange)
-            and self.basis.ions.has_ultrasoft
-        )
+            (hasattr(self, "xc") and bool(self.xc.exact_exchange))
+            or any(
+                isinstance(f, ExactExchange) and bool(f)
+                for f in getattr(self, "functionals", ())
+            )
+        ) and self.basis.ions.has_ultrasoft
         return (isinstance(self.diagonalize, CheFSI) or need_exx_proj) and (
             self.basis.division.n_procs > 1
         )
@@ -408,6 +410,10 @@ class Electrons(TreeNode):
         """Register an electronic energy functional."""
         if functional not in self.functionals:
             self.functionals.append(functional)
+            if self.need_full_projectors and (self.basis.ions.beta_full is None):
+                self.basis.ions.beta_full = self.basis.ions._get_projectors(
+                    self.basis, full_basis=True
+                )
 
     def update_density(self, system: dft.System) -> None:
         """Update electron density and orbital moments from wavefunctions and fillings."""

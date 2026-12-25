@@ -231,16 +231,83 @@ class ExactExchange(TreeNode):
     def accumulate_geometry_grad(
         self, system: dft.System, C_occ: Wavefunction, wf: torch.Tensor
     ) -> None:
-        """Accumulate exact-exchange lattice stress into `system.lattice.grad`."""
-        if (not self.scale_factor) or (not system.lattice.requires_grad):
+        """Accumulate exact-exchange forces, stresses, and projector gradients."""
+        ions = system.ions
+        need_stress = system.lattice.requires_grad
+        need_pos = ions.positions.requires_grad
+        need_proj = ions.beta.requires_grad
+        if (not self.scale_factor) or not (need_stress or need_pos or need_proj):
             return
         assert hasattr(self, "occupied")
-        assert system.lattice.grad is not None
-        EXX, lattice_grad = self._apply(
-            self.occupied.C, f=self.occupied.f, accumulate_HC=None, need_stress=True
+        aug = self.occupied.augmentation
+        if (aug is None) and (not need_stress):
+            return
+
+        need_aug_pos = (aug is not None) and need_pos
+        need_aug_proj = (aug is not None) and need_proj
+        pos_grad = (
+            torch.zeros_like(ions.positions, requires_grad=False)
+            if need_aug_pos
+            else None
         )
-        assert lattice_grad is not None
-        system.lattice.grad += lattice_grad + torch.eye(3, device=rc.device) * EXX
+        HC_proj = (
+            torch.zeros(
+                self.occupied.C.proj.shape,
+                dtype=self.occupied.C.proj.dtype,
+                device=rc.device,
+            )
+            if need_aug_proj
+            else None
+        )
+        with torch.no_grad():
+            EXX, lattice_grad = self._apply(
+                self.occupied.C,
+                f=self.occupied.f,
+                accumulate_HC=None,
+                need_stress=need_stress,
+                accumulate_pos=pos_grad,
+                accumulate_proj=HC_proj,
+            )
+            if need_stress:
+                assert (lattice_grad is not None) and (system.lattice.grad is not None)
+                system.lattice.grad += (
+                    lattice_grad + torch.eye(3, device=rc.device) * EXX
+                )
+            if pos_grad is not None:
+                assert ions.positions.grad is not None
+                ions.positions.grad += pos_grad
+            if HC_proj is not None:
+                self._accumulate_beta_grad(ions, wf, HC_proj)
+
+    def _accumulate_beta_grad(
+        self,
+        ions: dft.ions.Ions,
+        wf: torch.Tensor,
+        HC_proj: torch.Tensor,
+    ) -> None:
+        """Map `HC_proj` to `ions.beta.grad` with factor 2 for symmetric unfolded leg."""
+        C_split = self.occupied.C
+        b_div = C_split.band_division
+        b_slice = slice(None) if (b_div is None) else slice(b_div.i_start, b_div.i_stop)
+        beta_C_grad = HC_proj * wf[:, :, None, b_slice]
+        n_spinor = C_split.coeff.shape[3]
+        beta_C_grad_s = (
+            beta_C_grad.unflatten(2, (-1, n_spinor))
+            if (n_spinor > 1)
+            else beta_C_grad[:, :, :, None, :]
+        )
+        d_beta = torch.einsum(
+            "skbSg, skpSb -> kpg", C_split.coeff, beta_C_grad_s.conj()
+        ).contiguous()
+        basis_div = C_split.basis.division
+        if basis_div.n_procs > 1:
+            dist.all_reduce(torch.view_as_real(d_beta), group=C_split.basis.group)
+            d_beta = d_beta[:, :, basis_div.i_start : basis_div.i_stop]
+        d_beta_wf = Wavefunction(ions.beta.basis, coeff=d_beta[None, :, :, None, :])
+        if getattr(ions.beta, "grad", None) is not None:
+            ions.beta.grad += d_beta_wf
+        else:
+            ions.beta.grad = d_beta_wf
 
     def _apply(
         self,
@@ -250,6 +317,8 @@ class ExactExchange(TreeNode):
         accumulate_HC: Wavefunction | None,
         need_stress: bool = False,
         scale_factor: float | None = None,
+        accumulate_pos: torch.Tensor | None = None,
+        accumulate_proj: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Evaluate EXX energy (when `f` is set) and/or apply `HC += V_x C`.
         Note that two sets of `C` and `f` are involved that could differ in general.
@@ -289,10 +358,15 @@ class ExactExchange(TreeNode):
         proj_split = (
             None if (aug is None) else (C_split.proj if need_split_basis else C.proj)
         )
-        HC_proj = (
-            None
-            if ((proj_split is None) or (HC_split is None))
-            else torch.zeros_like(proj_split)
+        if accumulate_proj is not None:
+            assert (accumulate_HC is None) and (proj_split is not None)
+            HC_proj: torch.Tensor | None = accumulate_proj
+        elif (proj_split is None) or (HC_split is None):
+            HC_proj = None
+        else:
+            HC_proj = torch.zeros_like(proj_split)
+        pos_grad = (
+            torch.zeros_like(accumulate_pos) if (accumulate_pos is not None) else None
         )
 
         # Collect owned sizes of coeff_occ on all processes:
@@ -411,6 +485,7 @@ class ExactExchange(TreeNode):
                         scale_val,
                         proj_b,
                         HC_proj_b,
+                        pos_grad,
                     )
                     if IHpsi is not None:
                         assert HC_split is not None
@@ -431,6 +506,10 @@ class ExactExchange(TreeNode):
             dist.all_reduce(EXX, group=group)
         if lattice_grad is not None:
             dist.all_reduce(lattice_grad, group=group)
+        if pos_grad is not None:
+            assert accumulate_pos is not None
+            dist.all_reduce(pos_grad, group=group)
+            accumulate_pos += pos_grad
         watch.stop()
         return EXX, lattice_grad
 
@@ -448,6 +527,7 @@ class ExactExchange(TreeNode):
         scale_factor: float,
         proj_b: torch.Tensor | None = None,
         HC_proj_b: torch.Tensor | None = None,
+        pos_grad: torch.Tensor | None = None,
     ) -> None:
         """Apply exact exchange to one real-space `b1` block against `other`."""
         grid = self.occupied.C.basis.grid
@@ -521,55 +601,65 @@ class ExactExchange(TreeNode):
                 else:
                     assert (proj_other is not None) and (aug is not None)
                     P_b_list = aug.prepare_proj(proj_other[i_kp_other, :, :, bp_slice])
+                    need_geom = (pos_grad is not None) or (lattice_grad is not None)
+                    need_V = (
+                        (f is not None)
+                        or (IHpsi is not None)
+                        or (HC_proj_b is not None)
+                        or need_geom
+                    )
                     if self.occupied.kernel.embedder is None:
-                        n_pair_tilde: FieldH | FieldG = ~n_pair
-                        aug.augment(n_pair_tilde, P_a_list, P_b_list, delta_k)
-                        if (f is not None) or (IHpsi is not None):
-                            V_pair_tilde = self.occupied.kernel(n_pair_tilde, delta_k)
-                            if f is not None:
-                                E_pair = (n_pair_tilde ^ V_pair_tilde).real
-                                EXX += prefac_E * torch.einsum(
-                                    "sa, sb, abs ->", f, fp, E_pair
-                                )
-                            if IHpsi is not None:
-                                _accumulate_soft_IHpsi(
-                                    IHpsi, ~V_pair_tilde, Ipsi_p, fp, prefac_H
-                                )
-                                if HC_proj_b is not None:
-                                    aug.accumulate_proj_grad(
-                                        V_pair_tilde,
-                                        P_b_list,
-                                        fp,
-                                        prefac_H,
-                                        HC_proj_b,
-                                        delta_k,
-                                    )
+                        n_tot: FieldH | FieldG | FieldR | FieldC = ~n_pair
+                        aug.augment(n_tot, P_a_list, P_b_list, delta_k)
                     else:
                         n_aug_tilde: FieldH | FieldG = (
                             FieldG if n_pair.is_complex else FieldH
                         )(grid, shape_batch=In.shape[:3])
                         aug.augment(n_aug_tilde, P_a_list, P_b_list, delta_k)
-                        n_pair_tot = n_pair + (~n_aug_tilde)
-                        if (f is not None) or (IHpsi is not None):
-                            V_pair = self.occupied.kernel(n_pair_tot, delta_k)
-                            if f is not None:
-                                E_pair = (n_pair_tot ^ V_pair).real
-                                EXX += prefac_E * torch.einsum(
-                                    "sa, sb, abs ->", f, fp, E_pair
+                        n_tot = n_pair + (~n_aug_tilde)
+
+                    if need_V:
+                        V_tot = self.occupied.kernel(n_tot, delta_k)
+                        if f is not None:
+                            E_pair = (n_tot ^ V_tot).real
+                            EXX += prefac_E * torch.einsum(
+                                "sa, sb, abs ->", f, fp, E_pair
+                            )
+                        if IHpsi is not None:
+                            V_real = (~V_tot) if V_tot.is_tilde else V_tot
+                            _accumulate_soft_IHpsi(IHpsi, V_real, Ipsi_p, fp, prefac_H)
+                        if (HC_proj_b is not None) or need_geom:
+                            V_pair_tilde: FieldH | FieldG = (
+                                V_tot if V_tot.is_tilde else ~V_tot
+                            )
+                            if HC_proj_b is not None:
+                                aug.accumulate_proj_grad(
+                                    V_pair_tilde,
+                                    P_b_list,
+                                    fp,
+                                    prefac_H,
+                                    HC_proj_b,
+                                    delta_k,
                                 )
-                            if IHpsi is not None:
-                                _accumulate_soft_IHpsi(
-                                    IHpsi, V_pair, Ipsi_p, fp, prefac_H
+                            if need_geom:
+                                assert f is not None
+                                aug.accumulate_geometry_grad(
+                                    V_pair_tilde,
+                                    P_a_list,
+                                    P_b_list,
+                                    f,
+                                    fp,
+                                    prefac_E,
+                                    delta_k,
+                                    pos_grad=pos_grad,
+                                    lattice_grad=lattice_grad,
                                 )
-                                if HC_proj_b is not None:
-                                    aug.accumulate_proj_grad(
-                                        ~V_pair,
-                                        P_b_list,
-                                        fp,
-                                        prefac_H,
-                                        HC_proj_b,
-                                        delta_k,
-                                    )
+                    if lattice_grad is not None:
+                        assert f is not None
+                        S_pair = self.occupied.kernel.stress(n_tot, n_tot, delta_k)
+                        lattice_grad += prefac_E * torch.einsum(
+                            "sa, sb, ijabs -> ij", f, fp, S_pair
+                        )
 
     def _count_active_bands(self, f: torch.Tensor) -> int:
         active = torch.where((f > self.f_cut).any(dim=0))[0]

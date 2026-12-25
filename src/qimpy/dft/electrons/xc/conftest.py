@@ -94,6 +94,7 @@ def check_functional_grad_geom(
     get_stress_vol_corr: Callable[[], float],
     *,
     expect_zero_forces: bool = False,
+    check_stress: bool = True,
     stress_step: float = 1e-5,
     stress_rtol: float = 1e-7,
 ) -> None:
@@ -109,7 +110,14 @@ def check_functional_grad_geom(
     el.C = C0
     eval_energy(True)
     tr_corr = get_stress_vol_corr()
+    beta_req_prev = ions.beta.requires_grad
+    ions.beta.requires_grad_(True)
+    ions.beta.grad = None
     func.accumulate_geometry_grad(system, C0[:, :, : el.fillings.n_bands], wf)
+    if getattr(ions.beta, "grad", None) is not None:
+        ions._projectors_grad(ions.beta)
+        ions.beta.grad = None
+    ions.beta.requires_grad_(beta_req_prev)
     assert (ions.positions.grad is not None) and (lattice.grad is not None)
 
     if rc.n_procs > 1:
@@ -136,24 +144,25 @@ def check_functional_grad_geom(
         check_derivative(eval_pos, dx, 1e-4, dE_f_analytic, rtol=1e-7, atol=1e-9)
         ions.positions.data.copy_(pos0)
 
-    # Check lattice stress (including 1/sqrt(volume) wave-function normalization term):
-    torch.manual_seed(11)
-    strain = torch.randn_like(lattice.grad)
-    strain = system.symmetries.symmetrize_matrix(0.5 * (strain + strain.T))
-    dRbasis = strain @ lattice.Rbasis
-    dE_s_analytic = float((lattice.grad.detach() * strain).sum()) - tr_corr * float(
-        strain.trace()
-    )
-    R0 = lattice.Rbasis.clone()
+    if check_stress:
+        # Check lattice stress (including 1/sqrt(volume) wave-function normalization term):
+        torch.manual_seed(11)
+        strain = torch.randn_like(lattice.grad)
+        strain = system.symmetries.symmetrize_matrix(0.5 * (strain + strain.T))
+        dRbasis = strain @ lattice.Rbasis
+        dE_s_analytic = float((lattice.grad.detach() * strain).sum()) - tr_corr * float(
+            strain.trace()
+        )
+        R0 = lattice.Rbasis.clone()
 
-    def eval_lat(delta: torch.Tensor) -> torch.Tensor:
-        lattice.update(R0 + delta, report_change=False)
-        return eval_energy(False)
+        def eval_lat(delta: torch.Tensor) -> torch.Tensor:
+            lattice.update(R0 + delta, report_change=False)
+            return eval_energy(False)
 
-    check_derivative(
-        eval_lat, dRbasis, stress_step, dE_s_analytic, rtol=stress_rtol, atol=1e-9
-    )
-    lattice.update(R0, report_change=False)
+        check_derivative(
+            eval_lat, dRbasis, stress_step, dE_s_analytic, rtol=stress_rtol, atol=1e-9
+        )
+        lattice.update(R0, report_change=False)
     ions.positions.requires_grad_(False)
     ions.positions.grad = None
     lattice.requires_grad_(False, clear=True)

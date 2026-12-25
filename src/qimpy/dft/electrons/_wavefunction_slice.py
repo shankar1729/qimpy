@@ -59,10 +59,11 @@ def _cat(
     if clear:
         del self.coeff
         del other.coeff
-    if self._proj_is_valid() and other._proj_is_valid():
+    if (dim in (0, 1, 2)) and self._proj_is_valid() and other._proj_is_valid():
         assert self._proj is not None
         assert other._proj is not None
-        result._proj = torch.cat((self._proj, other._proj), dim=dim)
+        proj_dim = 3 if (dim == 2) else dim
+        result._proj = torch.cat((self._proj, other._proj), dim=proj_dim)
         result._proj_version = self._proj_version
         if clear:
             del self.proj

@@ -14,6 +14,15 @@ from qimpy.math import RadialFunction, spherical_harmonics as sh
 from qimpy.math.quintic_spline import Interpolator
 
 
+class _DeltaKStressData(NamedTuple):
+    """Cached reciprocal-space derivative data for augmentation stress at `(is_complex, delta_k)`."""
+
+    q_sel: torch.Tensor  #: Selected Cartesian G + delta_k vectors (nG x 3)
+    rad_Y_prime: list[
+        torch.Tensor
+    ]  #: Per-species i^L grad_q(Q(q) Y_LM(q)) (3 x n_ch x nG)
+
+
 class _DeltaKData(NamedTuple):
     """Cached G-sphere indices and `Q(G + delta_k)` data for one `(is_complex, delta_k)`."""
 
@@ -115,6 +124,9 @@ class PairAugmentation:
     G_cut_max: float
     species: list[_SpeciesAugmentation]
     _dk_cache: dict[tuple[bool, tuple[float, float, float] | None], _DeltaKData]
+    _dk_stress_cache: dict[
+        tuple[bool, tuple[float, float, float] | None], _DeltaKStressData
+    ]
     _cached_Gbasis: torch.Tensor | None
 
     def __init__(
@@ -129,6 +141,7 @@ class PairAugmentation:
         self.n_spins = n_spins
         self.n_spinor = n_spinor
         self._dk_cache = {}
+        self._dk_stress_cache = {}
         self._cached_Gbasis = None
 
         self.species = []
@@ -181,15 +194,8 @@ class PairAugmentation:
         n_pairs = n_a * n_b * n_s
         n_aug_flat = torch.zeros((n_pairs, nG), dtype=torch.cdouble, device=rc.device)
 
-        # Accumulate species contributions on the selected |G + delta_k| <= G_cut sphere:
-        pair_einsum = (
-            "sniSa, snjSb -> absnij" if self.n_spinor == 2 else "snia, snjb -> absnij"
-        )
         for sp, P_a_sp, P_b_sp, rad_Y in zip(self.species, P_a, P_b, dk_data.rad_Y):
-            rho_sp = torch.einsum(pair_einsum, P_a_sp, P_b_sp.conj())
-            coeff = torch.einsum("qij, absnij -> absnq", sp.gaunt_ch, rho_sp).flatten(
-                0, 2
-            )
+            coeff = self._compute_pair_coeff(sp, P_a_sp, P_b_sp)
             for atoms in sp.atom_chunks(max(n_pairs, sp.n_ch), nG):
                 Q_chunk = self._get_Q_chunk(dk_data, sp, rad_Y, atoms)
                 n_aug_flat += coeff[:, atoms].flatten(1, 2) @ Q_chunk
@@ -221,12 +227,7 @@ class PairAugmentation:
 
         n_a, n_b, n_s = V_pair_tilde.data.shape[:3]
         n_pairs = n_a * n_b * n_s
-        V_data = (
-            V_pair_tilde.data
-            if is_complex
-            else (V_pair_tilde.data * self.grid.weight2H)
-        )
-        V_w = V_data.flatten(-3, -1)[..., dk_data.index_flat].reshape(n_pairs, nG)
+        V_w = self._extract_V_w(V_pair_tilde, dk_data, is_complex, n_pairs, nG)
         fp_w = fp * prefac_H  # (n_spin, n_b)
 
         proj_einsum = (
@@ -252,6 +253,149 @@ class PairAugmentation:
             P_a_eff_grad = torch.einsum(proj_einsum, V_rho, P_b_sp, fp_w)
             HC_proj[:, sp.proj_slice, :] += sp.finish_proj_grad(P_a_eff_grad)
 
+    def accumulate_geometry_grad(
+        self,
+        V_pair_tilde: FieldH | FieldG,
+        P_a: list[torch.Tensor],
+        P_b: list[torch.Tensor],
+        f: torch.Tensor,
+        fp: torch.Tensor,
+        prefac_E: float,
+        delta_k: Sequence[float] | torch.Tensor | None,
+        *,
+        pos_grad: torch.Tensor | None,
+        lattice_grad: torch.Tensor | None,
+    ) -> None:
+        """Accumulate forces and `Q`-derivative/volume stresses for `delta_k`."""
+        if (not self.species) or ((pos_grad is None) and (lattice_grad is None)):
+            return
+        is_complex = V_pair_tilde.is_complex
+        dk_data = self._get_dk_data(is_complex, delta_k)
+        nG = int(dk_data.index_flat.shape[0])
+        if not nG:
+            return
+        dk_stress = (
+            None
+            if (lattice_grad is None)
+            else self._get_dk_stress_data(is_complex, delta_k, dk_data)
+        )
+
+        n_a, n_b, n_s = V_pair_tilde.data.shape[:3]
+        n_pairs = n_a * n_b * n_s
+        V_w = self._extract_V_w(V_pair_tilde, dk_data, is_complex, n_pairs, nG)
+        w_pair = (2.0 * prefac_E) * torch.einsum("sa, sb -> abs", f, fp).reshape(
+            n_pairs
+        )
+        V_w_geom = w_pair[:, None] * V_w.conj()
+
+        volume_term = 0.0
+        for i_sp, (sp, P_a_sp, P_b_sp, rad_Y) in enumerate(
+            zip(self.species, P_a, P_b, dk_data.rad_Y)
+        ):
+            coeff = self._compute_pair_coeff(sp, P_a_sp, P_b_sp)
+            W_phase_sum = (
+                torch.zeros((sp.n_ch, nG), dtype=torch.cdouble, device=rc.device)
+                if (dk_stress is not None)
+                else None
+            )
+            for atoms in sp.atom_chunks(max(n_pairs, sp.n_ch), nG):
+                n_chunk = atoms.stop - atoms.start
+                start = sp.atom_slice.start
+                atom_slice_sub = slice(start + atoms.start, start + atoms.stop)
+                phase = self.ions.translation_phase(
+                    dk_data.q_frac_sel, atom_slice_sub
+                ).T  # (n_chunk, nG)
+                # Contract pair weights and potential before expanding onto Q channels:
+                W_chunk = (coeff[:, atoms].flatten(1, 2).T @ V_w_geom).unflatten(
+                    0, (n_chunk, sp.n_ch)
+                )  # (n_chunk, n_ch, nG)
+                W_phase = W_chunk * phase[:, None, :]
+                if W_phase_sum is not None:
+                    W_phase_sum += W_phase.sum(dim=0)
+                WN_chunk = (W_phase * rad_Y[None, :, :]).sum(dim=1)  # (n_chunk, nG)
+                if pos_grad is not None:
+                    pos_grad[atom_slice_sub] += (2.0 * np.pi) * (
+                        WN_chunk.imag @ dk_data.q_frac_sel
+                    )
+                if lattice_grad is not None:
+                    volume_term += float(WN_chunk.real.sum())
+
+            if (lattice_grad is not None) and (dk_stress is not None):
+                assert W_phase_sum is not None
+                dQ_G = torch.einsum(
+                    "qG, jqG -> jG", W_phase_sum, dk_stress.rad_Y_prime[i_sp]
+                ).real
+                lattice_grad -= dk_stress.q_sel.T @ dQ_G.T
+
+        if lattice_grad is not None:
+            lattice_grad -= volume_term * torch.eye(3, device=rc.device)
+
+    def _get_dk_stress_data(
+        self,
+        is_complex: bool,
+        delta_k: Sequence[float] | torch.Tensor | None,
+        dk_data: _DeltaKData,
+    ) -> _DeltaKStressData:
+        """Compute or retrieve cached `Q(G + delta_k)` derivatives for stress."""
+        dk_key, _ = KernelCached._normalize_dk(delta_k)
+        cache_key = (is_complex, dk_key)
+        if cache_key in self._dk_stress_cache:
+            return self._dk_stress_cache[cache_key]
+
+        q_sel = dk_data.q_frac_sel @ self.grid.lattice.Gbasis.T
+        q_mag_sel = q_sel.norm(dim=-1)
+        q_mag_safe = torch.where(q_mag_sel > 0.0, q_mag_sel, 1.0)
+        q_hat = q_sel / q_mag_safe[:, None]
+        Y_sel, Y_prime = sh.get_harmonics_and_prime(self.L_max, q_sel)
+        Ginterp = Interpolator(q_mag_sel, RadialFunction.DG)
+        Ginterp_prime = Interpolator(q_mag_sel, RadialFunction.DG, deriv=1)
+        rad_Y_prime: list[torch.Tensor] = []
+        for sp in self.species:
+            assert sp.ps.Q is not None
+            Q_rad = Ginterp(sp.ps.Q.f_tilde_coeff)
+            Q_rad_prime = Ginterp_prime(sp.ps.Q.f_tilde_coeff)
+            phase = sp.phase_L[None, :, None]
+            rad_Y_prime.append(
+                phase
+                * (
+                    Q_rad_prime[sp.q_idx][None]
+                    * (q_hat.T[:, None] * Y_sel[sp.lm_idx][None])
+                    + Q_rad[sp.q_idx][None] * Y_prime[:, sp.lm_idx]
+                )
+            )
+        entry = _DeltaKStressData(q_sel=q_sel, rad_Y_prime=rad_Y_prime)
+        self._dk_stress_cache[cache_key] = entry
+        return entry
+
+    def _compute_pair_coeff(
+        self,
+        sp: _SpeciesAugmentation,
+        P_a_sp: torch.Tensor,
+        P_b_sp: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute `(n_pairs, n_atoms, n_ch)` augmentation coefficients for one species."""
+        pair_einsum = (
+            "sniSa, snjSb -> absnij" if self.n_spinor == 2 else "snia, snjb -> absnij"
+        )
+        rho_sp = torch.einsum(pair_einsum, P_a_sp, P_b_sp.conj())
+        return torch.einsum("qij, absnij -> absnq", sp.gaunt_ch, rho_sp).flatten(0, 2)
+
+    def _extract_V_w(
+        self,
+        V_pair_tilde: FieldH | FieldG,
+        dk_data: _DeltaKData,
+        is_complex: bool,
+        n_pairs: int,
+        nG: int,
+    ) -> torch.Tensor:
+        """Flatten selected reciprocal-space potential `(n_pairs, nG)` with half-grid weights."""
+        V_data = (
+            V_pair_tilde.data
+            if is_complex
+            else (V_pair_tilde.data * self.grid.weight2H)
+        )
+        return V_data.flatten(-3, -1)[..., dk_data.index_flat].reshape(n_pairs, nG)
+
     def _get_Q_chunk(
         self,
         dk_data: _DeltaKData,
@@ -274,6 +418,7 @@ class PairAugmentation:
         lattice = self.grid.lattice
         if lattice.Gbasis is not self._cached_Gbasis:
             self._dk_cache.clear()
+            self._dk_stress_cache.clear()
             self._cached_Gbasis = lattice.Gbasis
 
         dk_key, dk_tensor = KernelCached._normalize_dk(delta_k)

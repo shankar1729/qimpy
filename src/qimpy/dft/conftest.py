@@ -257,6 +257,23 @@ def system_Si_exx(make_dft_system: Callable[..., System]) -> System:
     )
 
 
+@pytest.fixture
+def system_Si_uspp_exx(make_dft_system: Callable[..., System]) -> System:
+    return make_dft_system(
+        "Fd3m_diamond",
+        delta=0.01,
+        ultrasoft=True,
+        k_size=(2, 1, 1),
+        ke_cutoff=6.0,
+        functional="hyb-pbe0",
+        scf=dict(
+            energy_threshold=1e-10,
+            residual_threshold=1e-9,
+            eig_threshold=1e-9,
+        ),
+    )
+
+
 def _make_H2O_system(
     test_pseudo_dir: Path,
     *,

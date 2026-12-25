@@ -46,6 +46,10 @@ _GRAD_GEOM_VARIANTS = [
     "auxiliary-screened",
     "probe-charge",
     "unregularized",
+    "real-uspp",
+    "uspp",
+    "spinorial-polarized-rel-uspp",
+    "uspp-wigner-seitz-screened",
 ]
 
 
@@ -81,6 +85,7 @@ def test_exact_exchange_embedded(
 ) -> None:
     """Verify ExactExchange with Embedder on an isolated box (`periodic=(False,)*3`)."""
     # Build isolated box with Coulomb embedding and randomized occupations:
+    ions_coord = [["H", 0.05, -0.03, 0.02]] if ultrasoft else [["H", 0.0, 0.0, 0.0]]
     system = dft.System(
         lattice=dict(
             system=dict(name="cubic", a=14.0),
@@ -89,7 +94,7 @@ def test_exact_exchange_embedded(
         coulomb=dict(embed=True),
         ions=dict(
             pseudopotentials=get_test_pseudo("H", ultrasoft=ultrasoft),
-            coordinates=[["H", 0.0, 0.0, 0.0]],
+            coordinates=ions_coord,
         ),
         symmetries=dict(override="identity"),
         electrons=dict(
@@ -108,7 +113,8 @@ def test_exact_exchange_embedded(
     C0, wf = randomize_occ_state(el)
     _check_grad_elec(system, C0, wf, check_blocks=False)
     if not ultrasoft:
-        # Use a localized Gaussian orbital for embedded stress so boundary weights stay zero:
+        # Use a localized Gaussian orbital for embedded stress so boundary weights stay zero
+        # (USPP Q(G) cutoff causes small boundary Gibbs ringing under Embedder):
         C_loc = el.C[:, :, : el.fillings.n_bands].zeros_like()
         n_mine = el.basis.division.n_mine
         C_loc.coeff[..., :n_mine] = torch.exp(-el.basis.get_ke(el.basis.mine))[
@@ -117,6 +123,9 @@ def test_exact_exchange_embedded(
         C_loc = C_loc.orthonormalize()
         wf_loc = el.fillings.f * el.basis.w_sk
         _check_grad_geom(system, C_loc, wf_loc)
+    else:
+        # Verify embedded USPP forces (both Q and beta pieces) against 4th-order FD:
+        _check_grad_geom(system, C0, wf, check_stress=False)
 
 
 def _check_grad_elec(
@@ -155,13 +164,25 @@ def _check_grad_elec(
 
 
 def _check_grad_geom(
-    system: dft.System, C0: dft.electrons.Wavefunction, wf: torch.Tensor
+    system: dft.System,
+    C0: dft.electrons.Wavefunction,
+    wf: torch.Tensor,
+    *,
+    check_stress: bool = True,
 ) -> None:
-    """Run 4th-order FD stress and zero-force checks for fixed `(C0, wf)`."""
+    """Run 4th-order FD force and stress checks for fixed `(C0, wf)`."""
     exx = system.electrons.xc.exact_exchange
     assert (exx is not None) and bool(exx)
 
     def eval_exx_geom(_requires_grad: bool) -> torch.Tensor:
+        if system.ions.has_ultrasoft:
+            el = system.electrons
+            system.ions.beta = system.ions._get_projectors(el.basis)
+            if el.need_full_projectors:
+                system.ions.beta_full = system.ions._get_projectors(
+                    el.basis, full_basis=True
+                )
+            system.ions.beta_version += 1
         exx.update_density(system)
         exx.update_energy(system)
         return system.energy["EXX"]
@@ -175,7 +196,8 @@ def _check_grad_geom(
         wf,
         eval_exx_geom,
         lambda: 2.0 * float(system.energy["EXX"]),
-        expect_zero_forces=True,
+        expect_zero_forces=not system.ions.has_ultrasoft,
+        check_stress=check_stress,
         stress_step=1e-5,
         stress_rtol=rtol,
     )
@@ -468,11 +490,20 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
 
 
 @pytest.mark.parametrize(
-    ("geom_name", "symbol", "spinorial", "k_size", "ke_cutoff", "reg_cases"),
+    (
+        "geom_name",
+        "symbol",
+        "spinorial",
+        "ultrasoft",
+        "k_size",
+        "ke_cutoff",
+        "reg_cases",
+    ),
     [
         pytest.param(
             "Fd3m_diamond",
             "Si",
+            False,
             False,
             (2, 2, 2),
             5.0,
@@ -484,8 +515,19 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
             id="Fd3m",
         ),
         pytest.param(
+            "Fd3m_diamond",
+            "Si",
+            False,
+            True,
+            (2, 2, 2),
+            5.0,
+            [("wigner-seitz-truncated", 0.11)],
+            id="Fd3m-uspp",
+        ),
+        pytest.param(
             "D4h_nonsymmorphic",
             "H",
+            False,
             False,
             (2, 2, 2),
             6.0,
@@ -496,6 +538,7 @@ def test_exact_exchange_vs_jdftx(make_dft_system: Callable[..., dft.System]) -> 
             "D3h_ring",
             "H",
             True,
+            False,
             (3, 3, 1),
             5.0,
             [
@@ -512,16 +555,19 @@ def test_exact_exchange_symmetries(
     geom_name: str,
     symbol: str,
     spinorial: bool,
+    ultrasoft: bool,
     k_size: tuple[int, int, int],
     ke_cutoff: float,
     reg_cases: list[tuple[Regularization, float]],
 ) -> None:
-    """Verify symmetry-reduced EXX matches full mesh, stress, Hermiticity, and MPI."""
+    """Verify symmetry-reduced EXX matches full mesh, stress/forces, Hermiticity, and MPI."""
 
     def _make_pbe_sys(*, sym_override: str | None, use_inversion: bool) -> dft.System:
         system = make_dft_system(
             geom_name,
             symbol=symbol,
+            delta=0.02 if ultrasoft else 0.0,
+            ultrasoft=ultrasoft,
             spinorial=spinorial,
             sym_override=sym_override,
             k_size=k_size,
@@ -555,19 +601,39 @@ def test_exact_exchange_symmetries(
 
         for sys_i, exx_i in ((sys_red, exx), (sys_full, exx_full)):
             sys_i.lattice.requires_grad_(True, clear=True)
+            sys_i.ions.positions.requires_grad_(True)
+            sys_i.ions.positions.grad = torch.zeros_like(sys_i.ions.positions)
+            sys_i.ions.beta.requires_grad_(True)
+            sys_i.ions.beta.grad = None
             el_i = sys_i.electrons
             C_occ_i = el_i.C[:, :, : el_i.fillings.n_bands]
             exx_i.accumulate_geometry_grad(
                 sys_i, C_occ_i, el_i.fillings.f * el_i.basis.w_sk
             )
+            if getattr(sys_i.ions.beta, "grad", None) is not None:
+                sys_i.ions._projectors_grad(sys_i.ions.beta)
+                sys_i.ions.beta.grad = None
+            sys_i.ions.beta.requires_grad_(False)
         assert (sys_red.lattice.grad is not None) and (
             sys_full.lattice.grad is not None
         )
-        S_red = sys_red.symmetries.symmetrize_matrix(sys_red.lattice.grad)
-        S_full = sys_red.symmetries.symmetrize_matrix(sys_full.lattice.grad)
+        assert (sys_red.ions.positions.grad is not None) and (
+            sys_full.ions.positions.grad is not None
+        )
+        S_red = sys_red.symmetries.symmetrize_matrix(
+            0.5 * (sys_red.lattice.grad + sys_red.lattice.grad.T)
+        )
+        S_full = sys_red.symmetries.symmetrize_matrix(
+            0.5 * (sys_full.lattice.grad + sys_full.lattice.grad.T)
+        )
         assert torch.allclose(S_red, S_full, rtol=1e-5, atol=1e-5)
+        F_red = sys_red.symmetries.symmetrize_forces(sys_red.ions.positions.grad)
+        F_full = sys_red.symmetries.symmetrize_forces(sys_full.ions.positions.grad)
+        assert torch.allclose(F_red, F_full, rtol=1e-5, atol=1e-5)
         for sys_i, exx_i in ((sys_red, exx), (sys_full, exx_full)):
             sys_i.lattice.requires_grad_(False, clear=True)
+            sys_i.ions.positions.requires_grad_(False)
+            sys_i.ions.positions.grad = None
             el_i = sys_i.electrons
             el_i.functionals = [f for f in el_i.functionals if f is not exx_i]
 
