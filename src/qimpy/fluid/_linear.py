@@ -159,4 +159,7 @@ class Linear(LinearSolve[FieldH]):
         if n.requires_grad:
             self.variant.propagate_shape_grad(n)
         if rho_tilde.requires_grad:
-            rho_tilde.grad += self.phi_tilde - phi_ext_tilde
+            grad_rho = self.phi_tilde - phi_ext_tilde
+            if self.zero_nyquist:
+                grad_rho.zero_nyquist()
+            rho_tilde.grad += grad_rho
