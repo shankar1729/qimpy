@@ -1,12 +1,12 @@
 """Isodensity-cavity solvation model variants."""
 
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import torch
 import numpy as np
 
 from qimpy import TreeNode, Energy
-from qimpy.io import CheckpointPath
+from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from qimpy.grid import FieldR
 from .. import set_solvent_properties
 
@@ -127,4 +127,213 @@ class GLSSA13_Params(NamedTuple):
 
 GLSSA13_PARAMS: dict[str, GLSSA13_Params] = {
     "H2O": GLSSA13_Params(nc=3.7e-4, sigma=0.6, cavity_tension=5.4e-6),
+}
+
+
+SCCS_ParamName = Literal[
+    "g09", "g03", "g03p", "g09beta", "g03beta", "g03pbeta", "cation", "anion"
+]
+
+
+class SCCS(TreeNode):
+    """Self-consistent continuum solvation (SCCS) model, as defined in:
+
+        O. Andreussi, I. Dabo, and N. Marzari,
+        J. Chem. Phys. 136, 064102 (2012).
+
+    with charged-system parameterizations from:
+
+        C. Dupont, O. Andreussi, and N. Marzari,
+        J. Chem. Phys. 139, 214110 (2013).
+    """
+
+    rho_min: float  #: Lower electron density cutoff for smooth dielectric transition
+    rho_max: float  #: Upper electron density cutoff for smooth dielectric transition
+    rho_delta: float  #: Density finite-difference step for quantum surface area
+    cavity_tension: float  #: Cavitation energy per unit area
+    cavity_pressure: float  #: Cavitation pressure (volume term)
+    zero_nyquist: bool  #: Whether to zero Nyquist frequencies in surface calculation
+    epsilon_0: float  #: Bulk dielectric constant (set internally by Linear)
+
+    shape: FieldR  #: Cavity shape function
+    _n: FieldR  #: Scalar electron density cached for quantum-surface calculation
+    _n_surface_grad: torch.Tensor  #: Surface-term contribution to n.grad
+
+    def __init__(
+        self,
+        *,
+        parameterization: SCCS_ParamName = "g09beta",
+        rho_min: float | None = None,
+        rho_max: float | None = None,
+        rho_delta: float = 1e-4,
+        cavity_tension: float | None = None,
+        cavity_pressure: float | None = None,
+        zero_nyquist: bool = True,
+        solvent: str = "",
+        epsilon_0: float = 78.4,
+        checkpoint_in: CheckpointPath = CheckpointPath(),
+    ):
+        """Initialize SCCS cavity variant.
+
+        Parameters
+        ----------
+        parameterization
+            :yaml:`Named SCCS H2O parameterization from Andreussi/Dupont et al.`
+            Supported values: ``g09``, ``g03``, ``g03p``, ``g09beta``, ``g03beta``,
+            ``g03pbeta``, ``cation``, ``anion``.
+        rho_min
+            :yaml:`Lower electron density threshold for dielectric transition.`
+        rho_max
+            :yaml:`Upper electron density threshold for dielectric transition.`
+        rho_delta
+            :yaml:`Electron density step for quantum-surface area finite difference.`
+        cavity_tension
+            :yaml:`Effective surface tension for cavitation energy.`
+        cavity_pressure
+            :yaml:`Effective pressure for cavitation volume energy.`
+        zero_nyquist
+            :yaml:`Whether to zero Nyquist frequencies in gradient/divergence.`
+        """
+        super().__init__()
+        if parameterization not in SCCS_PARAMS:
+            raise InvalidInputException(
+                f"{parameterization=} not supported for SCCS. "
+                f"Available options: {', '.join(SCCS_PARAMS.keys())}"
+            )
+        set_solvent_properties(
+            solvent,
+            SCCS_PARAMS[parameterization],
+            dict(
+                rho_min=rho_min,
+                rho_max=rho_max,
+                cavity_tension=cavity_tension,
+                cavity_pressure=cavity_pressure,
+            ),
+            self,
+        )
+        self.rho_delta = float(rho_delta)
+        self.zero_nyquist = zero_nyquist
+        self.epsilon_0 = float(epsilon_0)
+
+    def _eval_shape(
+        self, rho: torch.Tensor, *, need_grad: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Compute SCCS shape(rho) and optionally d(shape)/d(rho)."""
+        log_den = np.log(self.rho_max / self.rho_min)
+        rho_clamped = rho.clamp(min=self.rho_min, max=self.rho_max)
+        f = torch.log(self.rho_max / rho_clamped) / log_den
+        t = f - torch.sin(2.0 * np.pi * f) / (2.0 * np.pi)
+        eps0 = self.epsilon_0
+        if eps0 == 1.0:
+            shape = t
+        else:
+            log_eps0 = np.log(eps0)
+            eps_t = torch.exp(log_eps0 * t)
+            shape = (eps_t - 1.0) / (eps0 - 1.0)
+        shape = torch.where(rho <= self.rho_min, 1.0, shape)
+        shape = torch.where(rho >= self.rho_max, 0.0, shape)
+        if not need_grad:
+            return shape, None
+
+        # Analytic derivative ds/drho, zero outside (rho_min, rho_max):
+        f_rho = -1.0 / (rho_clamped * log_den)
+        t_f = 1.0 - torch.cos(2.0 * np.pi * f)
+        s_t = 1.0 if (eps0 == 1.0) else (log_eps0 / (eps0 - 1.0)) * eps_t
+        dshape = torch.where(
+            (rho > self.rho_min) & (rho < self.rho_max),
+            s_t * t_f * f_rho,
+            0.0,
+        )
+        return shape, dshape
+
+    def update_shape(self, n_in: FieldR) -> None:
+        n = n_in.data[0]
+        self._n = FieldR(n_in.grid, data=n)
+        shape_data, _ = self._eval_shape(n)
+        self.shape = FieldR(n_in.grid, data=shape_data)
+
+    def update_energy(self, energy: Energy) -> None:
+        """Quantum-surface tension and cavitation volume energy."""
+        if self.cavity_pressure:
+            volume = self.shape.grid.lattice.volume - self.shape.integral().detach()
+            energy["Apressure"] = self.cavity_pressure * volume
+            if self.shape.requires_grad:
+                assert self.shape.grad is not None
+                self.shape.grad -= float(self.cavity_pressure)
+
+        if self.cavity_tension:
+            n = self._n.data
+            need_grad = self.shape.requires_grad
+            shape_plus, dshape_plus = self._eval_shape(
+                n + 0.5 * self.rho_delta, need_grad=need_grad
+            )
+            shape_minus, dshape_minus = self._eval_shape(
+                n - 0.5 * self.rho_delta, need_grad=need_grad
+            )
+            Dn = self._n.gradient(zero_nyquist=self.zero_nyquist)
+            Dn_len = Dn.data.norm(dim=0)
+            dshape_delta = shape_minus - shape_plus
+            tension_scale = self.cavity_tension / self.rho_delta
+            surface_area = (
+                FieldR(Dn.grid, data=Dn_len * dshape_delta).integral().detach()
+                / self.rho_delta
+            )
+            energy["Acavity"] = self.cavity_tension * surface_area
+            if need_grad:
+                assert (dshape_plus is not None) and (dshape_minus is not None)
+                inv_Dn_len = torch.where(Dn_len > 0.0, 1.0 / Dn_len, 0.0)
+                Dn_grad = FieldR(
+                    Dn.grid, data=Dn.data * (tension_scale * dshape_delta * inv_Dn_len)
+                )
+                self._n_surface_grad = (
+                    tension_scale * Dn_len * (dshape_minus - dshape_plus)
+                    - Dn_grad.divergence(zero_nyquist=self.zero_nyquist).data
+                )
+
+    def propagate_shape_grad(self, n_in: FieldR) -> None:
+        assert (self.shape.grad is not None) and (n_in.grad is not None)
+        _, dshape = self._eval_shape(n_in.data[0], need_grad=True)
+        assert dshape is not None
+        n_in.grad.data[0] += self.shape.grad.data * dshape
+        if self.cavity_tension:
+            n_in.grad.data[0] += self._n_surface_grad
+
+
+class SCCS_Params(NamedTuple):
+    """Parameters for the SCCS model"""
+
+    rho_min: float  #: Lower electron density cutoff
+    rho_max: float  #: Upper electron density cutoff
+    cavity_tension: float  #: Cavitation energy per unit area
+    cavity_pressure: float  #: Cavitation pressure (volume term)
+
+
+_DYN_PER_CM = 1e-3 * Unit.MAP["N"] / Unit.MAP["m"]
+_GPA = Unit.MAP["GPa"]
+
+SCCS_PARAMS: dict[SCCS_ParamName, dict[str, SCCS_Params]] = {
+    "g09": {
+        "H2O": SCCS_Params(1.00e-4, 1.50e-3, 2.50 * _DYN_PER_CM, 0.0),
+    },
+    "g03": {
+        "H2O": SCCS_Params(1.00e-4, 5.00e-3, 11.5 * _DYN_PER_CM, 0.0),
+    },
+    "g03p": {
+        "H2O": SCCS_Params(3.00e-4, 3.00e-3, 12.0 * _DYN_PER_CM, 0.0),
+    },
+    "g09beta": {
+        "H2O": SCCS_Params(1.00e-4, 1.50e-3, 11.0 * _DYN_PER_CM, -0.08 * _GPA),
+    },
+    "g03beta": {
+        "H2O": SCCS_Params(1.00e-4, 5.00e-3, 50.0 * _DYN_PER_CM, -0.35 * _GPA),
+    },
+    "g03pbeta": {
+        "H2O": SCCS_Params(3.00e-4, 3.00e-3, 20.0 * _DYN_PER_CM, -0.08 * _GPA),
+    },
+    "cation": {
+        "H2O": SCCS_Params(2.00e-4, 3.50e-3, 5.00 * _DYN_PER_CM, 0.125 * _GPA),
+    },
+    "anion": {
+        "H2O": SCCS_Params(2.40e-3, 1.55e-2, 0.0, 0.450 * _GPA),
+    },
 }
