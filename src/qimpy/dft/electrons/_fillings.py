@@ -470,7 +470,7 @@ class Fillings(TreeNode):
         k_division = el.kpoints.division
         shape = (el.n_spins, k_division.n_tot, self.n_bands)
         offset = (0, k_division.i_start, 0)
-        dset = checkpoint.create_dataset_real(path, shape=shape, dtype=v.dtype)
+        dset = checkpoint.create_dataset(path, shape=shape, dtype=v.dtype)
         if el.basis.division.i_proc == 0:
             checkpoint.write_slice(dset, offset, v[:, :, : self.n_bands])
         elif checkpoint.write_from_head:

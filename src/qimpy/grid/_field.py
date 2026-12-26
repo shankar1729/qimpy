@@ -339,11 +339,7 @@ class Field(Gradable[FieldType]):
         assert dset.shape == (shape_batch + self.shape_grid())
         offset = (0,) * len(shape_batch) + self.offset_grid_mine()
         size = shape_batch + self.shape_grid_mine()
-        self.data = (
-            checkpoint.read_slice_complex(dset, offset, size)
-            if self.dtype().is_complex
-            else checkpoint.read_slice(dset, offset, size)
-        )
+        self.data = checkpoint.read_slice(dset, offset, size)
 
     def write(self, cp_path: CheckpointPath) -> None:
         """Write field to `cp_path`."""
@@ -353,12 +349,8 @@ class Field(Gradable[FieldType]):
         dtype: torch.dtype = self.data.dtype
         shape = shape_batch + self.shape_grid()  # global dimensions
         offset = (0,) * len(shape_batch) + self.offset_grid_mine()
-        if dtype.is_complex:
-            dset = checkpoint.create_dataset_complex(path, shape=shape, dtype=dtype)
-            checkpoint.write_slice_complex(dset, offset, self.data)
-        else:
-            dset = checkpoint.create_dataset_real(path, shape=shape, dtype=dtype)
-            checkpoint.write_slice(dset, offset, self.data)
+        dset = checkpoint.create_dataset(path, shape=shape, dtype=dtype)
+        checkpoint.write_slice(dset, offset, self.data)
 
     def randomize(self, seed: int = 0) -> None:
         """Initialize to MPI-reproducible standard-normal numbers, based on `seed`."""

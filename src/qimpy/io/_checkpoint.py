@@ -117,46 +117,20 @@ class Checkpoint(h5py.File):
         )
         return rc.from_np(dset[index])
 
-    def create_dataset_real(
+    def create_dataset(
         self,
-        path: str,
-        shape: tuple[int, ...],
-        dtype: torch.dtype | np.dtype = torch.float64,
+        name: str,
+        shape: Sequence[int] | None = None,
+        dtype: Any = None,
+        data: Any = None,
+        **kwargs: Any,
     ) -> Any:
-        """Create a dataset at `path` suitable for a real array of size `shape`.
-        Additionally, `dtype` is translated
-        from torch to numpy for convenience."""
-        return self.create_dataset(
-            path,
-            shape=shape,
-            dtype=(rc.np_type[dtype] if isinstance(dtype, torch.dtype) else dtype),
+        """Create a dataset at `name`, converting `torch.dtype` to NumPy if needed."""
+        if isinstance(dtype, torch.dtype):
+            dtype = rc.np_type[dtype]
+        return super().create_dataset(
+            name, shape=shape, dtype=dtype, data=data, **kwargs
         )
-
-    def create_dataset_complex(
-        self, path: str, shape: tuple[int, ...], dtype: torch.dtype = torch.complex128
-    ) -> Any:
-        """Create a dataset at `path` suitable for a complex array of size
-        `shape`. This creates a real array with a final dimension of length 2.
-        This format is used by :meth:`write_slice_complex` and
-        :meth:`read_slice_complex`."""
-        dtype_real = np.float64 if (dtype == torch.complex128) else np.float32
-        return self.create_dataset(path, shape=(shape + (2,)), dtype=dtype_real)
-
-    def write_slice_complex(
-        self, dset: Any, offset: tuple[int, ...], data: torch.Tensor
-    ) -> None:
-        """Same as :meth:`write_slice`, but for complex `data`. Converts data
-        to real storage compatible with :meth:`create_dataset_complex`"""
-        assert torch.is_complex(data)
-        self.write_slice(dset, offset + (0,), torch.view_as_real(data))
-
-    def read_slice_complex(
-        self, dset: Any, offset: tuple[int, ...], size: tuple[int, ...]
-    ) -> torch.Tensor:
-        """Same as :meth:`read_slice`, but for complex `data`. Converts data
-        from real storage as created by :meth:`create_dataset_complex`
-        to a complex tensor on output."""
-        return torch.view_as_complex(self.read_slice(dset, offset + (0,), size + (2,)))
 
 
 class CheckpointPath(NamedTuple):
@@ -216,26 +190,22 @@ class CheckpointPath(NamedTuple):
             raise CheckpointOverrideException(var_name)  # and raise, when not allowed
 
     def create_dataset(
-        self, name: str, shape: Sequence[int], dtype: Any, **kwargs
+        self, name: str, shape: Sequence[int] | None = None, dtype: Any = None, **kwargs
     ) -> Any:
         """Create dataset with `name` within current checkpoint path."""
         assert self.checkpoint is not None
         return self.checkpoint.create_dataset(
-            "/".join((self.path, name)),
-            shape,
-            dtype=(rc.np_type[dtype] if isinstance(dtype, torch.dtype) else dtype),
-            **kwargs,
+            "/".join((self.path, name)), shape=shape, dtype=dtype, **kwargs
         )
 
     def write(self, name: str, data: torch.Tensor | np.ndarray) -> str:
         """Write `data` available on all processes to `name` within current path.
         This is convenient for small tensors that are not split over MPI.
-        For complex data, pass a real view that has a final dimension of length 2.
         Returns `name`, which is convenient for accumulating the names of
         written datasets during reporting."""
         checkpoint, path = self.relative(name)
         assert checkpoint is not None
-        dset = checkpoint.create_dataset_real(path, data.shape, data.dtype)
+        dset = checkpoint.create_dataset(path, data.shape, data.dtype)
         if rc.is_head:
             dset[...] = rc.to_np(data) if isinstance(data, torch.Tensor) else data
         return name

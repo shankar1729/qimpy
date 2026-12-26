@@ -82,7 +82,7 @@ class PlusU(TreeNode):
         self._O_psi_U = {}
         self._U_rho = None
         if len(self._orb_sel) and (cp_U_rho := checkpoint_in.member("U_rho")):
-            U_rho = torch.view_as_complex(checkpoint_in.read("U_rho"))
+            U_rho = checkpoint_in.read("U_rho")
             expected_shape = (self._n_spins, len(self._orb_sel), len(self._orb_sel))
             if tuple(U_rho.shape) != expected_shape:
                 raise ValueError(
@@ -266,7 +266,7 @@ class PlusU(TreeNode):
             attrs[f"{term.specie} {term.orb_desc}"] = term.UminusJ
         saved = list(attrs.keys())
         if (self._U_rho is not None) and len(self._orb_sel):
-            saved.append(cp_path.write("U_rho", torch.view_as_real(self._U_rho[:, 0])))
+            saved.append(cp_path.write("U_rho", self._U_rho[:, 0]))
         return saved
 
     def __bool__(self) -> bool:

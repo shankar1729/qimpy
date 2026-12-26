@@ -151,17 +151,23 @@ class SingleBand(Material):
         cp, path = cp_path
         assert cp is not None
         cp.write_slice(
-            cp.create_dataset_real(f"{path}/k", (self.k_division.n_tot, 3)),
+            cp.create_dataset(
+                f"{path}/k", (self.k_division.n_tot, 3), dtype=torch.float64
+            ),
             (self.k_division.i_start, 0),
             self.k,
         )
         cp.write_slice(
-            cp.create_dataset_real(f"{path}/v", (self.k_division.n_tot, 3)),
+            cp.create_dataset(
+                f"{path}/v", (self.k_division.n_tot, 3), dtype=torch.float64
+            ),
             (self.k_division.i_start, 0),
             self.v[:, 0, :],
         )
         cp.write_slice(
-            cp.create_dataset_real(f"{path}/E", (self.k_division.n_tot,)),
+            cp.create_dataset(
+                f"{path}/E", (self.k_division.n_tot,), dtype=torch.float64
+            ),
             (self.k_division.i_start,),
             self.E[:, 0],
         )

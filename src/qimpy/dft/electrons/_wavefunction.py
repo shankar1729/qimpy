@@ -192,7 +192,7 @@ class Wavefunction(Gradable["Wavefunction"]):
         n_spins, nk_mine, _, n_spinor, _ = self.coeff.shape
         offset = (0, k_division.i_start, 0, 0, basis.division.i_start)
         size = (n_spins, nk_mine, n_bands_in, n_spinor, basis_n_mine)
-        self.coeff[:, :, :n_bands_in, :, :basis_n_mine] = checkpoint.read_slice_complex(
+        self.coeff[:, :, :n_bands_in, :, :basis_n_mine] = checkpoint.read_slice(
             dset, offset, size
         )
         self._proj_invalidate()
@@ -207,16 +207,14 @@ class Wavefunction(Gradable["Wavefunction"]):
         # Create dataset with overall shape:
         n_spins, _, n_bands, n_spinor, _ = self.coeff.shape
         shape = (n_spins, k_division.n_tot, n_bands, n_spinor, basis.n_max)
-        dset = checkpoint.create_dataset_complex(
-            path, shape=shape, dtype=self.coeff.dtype
-        )
+        dset = checkpoint.create_dataset(path, shape=shape, dtype=self.coeff.dtype)
         # Slice to be written from this process:
         basis_n_mine = max(
             0, min(basis.n_max, basis.division.i_stop) - basis.division.i_start
         )  # size without padding
         if basis_n_mine or checkpoint.write_from_head:
             offset = (0, k_division.i_start, 0, 0, basis.division.i_start)
-            checkpoint.write_slice_complex(dset, offset, self.coeff[..., :basis_n_mine])
+            checkpoint.write_slice(dset, offset, self.coeff[..., :basis_n_mine])
 
     @property
     def spinorial(self) -> bool:

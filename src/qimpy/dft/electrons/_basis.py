@@ -323,11 +323,11 @@ class Basis(TreeNode):
         checkpoint, path = cp_path
         assert checkpoint is not None
         kdiv = self.kpoints.division
-        dset = checkpoint.create_dataset_real(f"{path}/n", (kdiv.n_tot,), self.n.dtype)
+        dset = checkpoint.create_dataset(f"{path}/n", (kdiv.n_tot,), self.n.dtype)
         checkpoint.write_slice(dset, (kdiv.i_start,), self.n)
 
         # Write fft index:
-        dset = checkpoint.create_dataset_real(
+        dset = checkpoint.create_dataset(
             f"{path}/fft_index", (kdiv.n_tot, self.n_max), self.fft_index.dtype
         )
         checkpoint.write_slice(dset, (kdiv.i_start, 0), self.fft_index[:, : self.n_max])
