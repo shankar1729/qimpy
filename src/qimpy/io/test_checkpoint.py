@@ -59,13 +59,6 @@ def test_checkpoint_path_read_write(tmp_path: Path) -> None:
     data_int = torch.arange(sum(counts_int), dtype=torch.long, device=rc.device)
     local_int = data_int[off_int : off_int + counts_int[rc.i_proc]]
 
-    counts_int = [
-        0 if (i == rc.n_procs - 1 and rc.n_procs > 1) else 2 for i in range(rc.n_procs)
-    ]
-    off_int = sum(counts_int[: rc.i_proc])
-    data_int = torch.arange(sum(counts_int), dtype=torch.long, device=rc.device)
-    local_int = data_int[off_int : off_int + counts_int[rc.i_proc]]
-
     with Checkpoint(cp_file, writable=True, rotate=False) as cp:
         root = CheckpointPath(cp)
         root.write("full_z", full_z)
@@ -108,4 +101,6 @@ def test_checkpoint_path_read_write(tmp_path: Path) -> None:
         in_sz = root.read("by_sizes", sizes=counts, dim=-1)
         assert torch.allclose(in_sz, local_sz)
         assert torch.equal(root.read("int_empty", sizes=counts_int, dim=0), local_int)
+        assert root.read_optional("missing") is None
+        assert root.read_optional_np("missing") is None
         assert np.array(cp["div_2d"]).shape == (2, div_a.n_tot, n_b_unpadded)

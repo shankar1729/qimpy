@@ -69,18 +69,12 @@ class Checkpoint(h5py.File):
             log.info(f"Moving {filename} -> {self.filename_move}")
             os.rename(filename, self.filename_move)
 
-    def write_slice(
+    def _write_slice(
         self, dset: Any, offset: tuple[int, ...], data: torch.Tensor | np.ndarray
     ) -> None:
         """Write a slice of data to dataset `dset` at offset `offset`
         from `data` (taking care of transfer to CPU if needed).
-        Note that all of `data` is written, so pass in the slice to be
-        written from current process.
-        This may be called from any subset of MPI processes independently,
-        as no metadata modification such as dataset creation is done here.
-
-        If write_from_head workaround for serial h5py is active, all processes
-        need to call this function, otherwise gather will hang below. (Needs fix.)
+        All processes must call this collectively when `write_from_head` is active.
         """
         assert self.writable
         assert len(offset) == len(data.shape)
@@ -126,20 +120,6 @@ class Checkpoint(h5py.File):
                 slice(offset[i], offset[i] + s_i) for i, s_i in enumerate(arr.shape)
             )
             dset[index] = arr
-
-    def read_slice(
-        self, dset: Any, offset: tuple[int, ...], size: tuple[int, ...]
-    ) -> torch.Tensor:
-        """Read a slice of data from data set `dset` in file,
-        starting at `offset` and of length `size` in each dimension.
-        Returns data on CPU or GPU as specified by `qimpy.rc.device`.
-        """
-        assert len(offset) == len(dset.shape)
-        assert len(offset) == len(size)
-        index = tuple(
-            slice(offset[i], offset[i] + size[i]) for i, s_i in enumerate(dset.shape)
-        )
-        return rc.from_np(dset[index])
 
     def create_dataset(
         self,
@@ -214,15 +194,6 @@ class CheckpointPath(NamedTuple):
             return cast_default(var)  # Use explicitly specified value when allowed
         else:
             raise CheckpointOverrideException(var_name)  # and raise, when not allowed
-
-    def create_dataset(
-        self, name: str, shape: Sequence[int] | None = None, dtype: Any = None, **kwargs
-    ) -> Any:
-        """Create dataset with `name` within current checkpoint path."""
-        assert self.checkpoint is not None
-        return self.checkpoint.create_dataset(
-            "/".join((self.path, name)), shape=shape, dtype=dtype, **kwargs
-        )
 
     def write(
         self,
@@ -299,8 +270,22 @@ class CheckpointPath(NamedTuple):
 
         # Write local slice:
         data_out = data[tuple(slice(s) for s in local_sizes)]
-        checkpoint.write_slice(dset, tuple(offset), data_out)
+        checkpoint._write_slice(dset, tuple(offset), data_out)
         return name
+
+    def _get_dataset(self, name: str, report: bool) -> Any:
+        """Resolve, log, and return HDF5 dataset for `name`."""
+        checkpoint, path = self.relative(name)
+        assert checkpoint is not None
+        assert path in checkpoint
+        if report:
+            log.info(f"Loading {name or path.rsplit('/', 1)[-1]}")
+        return checkpoint[path]
+
+    def _has_dataset(self, name: str) -> bool:
+        """Return whether `name` exists in an open checkpoint."""
+        checkpoint, path = self.relative(name)
+        return (checkpoint is not None) and (path in checkpoint)
 
     def read(
         self,
@@ -318,12 +303,7 @@ class CheckpointPath(NamedTuple):
         rank's slice along `dim`. Optional `shape` caps the maximum number of
         elements read along each dimension (e.g., to handle extra/padded sizes).
         """
-        checkpoint, path = self.relative(name)
-        assert checkpoint is not None
-        assert path in checkpoint
-        if report:
-            log.info(f"Loading {name or path.rsplit('/', 1)[-1]}")
-        dset = checkpoint[path]
+        dset = self._get_dataset(name, report)
         max_shape = (
             dset.shape
             if (shape is None)
@@ -332,48 +312,33 @@ class CheckpointPath(NamedTuple):
         assert len(max_shape) == len(dset.shape)
         divided = _parse_divisions(len(dset.shape), division, sizes, dim)
         if not divided:
-            # Read full dataset on each process independently:
-            index = (
+            index: Any = (
                 slice(None) if (shape is None) else tuple(slice(s) for s in max_shape)
             )
             return rc.from_np(dset[index])
 
         # Read slices on each process independently:
-        offset: list[int] = []
-        local_sizes: list[int] = []
+        slices: list[slice] = []
         for k, max_s in enumerate(max_shape):
             if k in divided:
                 i_start, i_stop, _ = divided[k]
-                offset.append(min(i_start, max_s))
-                local_sizes.append(max(0, min(max_s, i_stop) - i_start))
+                off = min(i_start, max_s)
+                slices.append(slice(off, off + max(0, min(max_s, i_stop) - i_start)))
             else:
-                offset.append(0)
-                local_sizes.append(max_s)
-        return checkpoint.read_slice(dset, tuple(offset), tuple(local_sizes))
+                slices.append(slice(0, max_s))
+        return rc.from_np(dset[tuple(slices)])
 
     def read_np(self, name: str, report: bool = True) -> np.ndarray:
         """Read entire dataset from `name`, reporting to log if `report`."""
-        checkpoint, path = self.relative(name)
-        assert checkpoint is not None
-        assert path in checkpoint
-        if report:
-            log.info(f"Loading {name}")
-        dset = checkpoint[path]
-        return np.array(dset)
+        return np.array(self._get_dataset(name, report))
 
     def read_optional(self, name: str, report: bool = True) -> torch.Tensor | None:
         """Handle optional dataset with `read`, returning None if not found."""
-        try:
-            return self.read(name, report)
-        except AssertionError:
-            return None
+        return self.read(name, report) if self._has_dataset(name) else None
 
     def read_optional_np(self, name: str, report: bool = True) -> np.ndarray | None:
-        """Handle optional dataset with `read`, returning None if not found."""
-        try:
-            return self.read_np(name, report)
-        except AssertionError:
-            return None
+        """Handle optional dataset with `read_np`, returning None if not found."""
+        return self.read_np(name, report) if self._has_dataset(name) else None
 
     def write_str(self, name: str, data: str) -> str:
         """Write string `str` available on all processes to `name` within current path.
