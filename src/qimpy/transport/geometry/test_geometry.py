@@ -1,6 +1,5 @@
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pytest
 import torch
@@ -11,7 +10,7 @@ from qimpy.io import Checkpoint, CheckpointContext, CheckpointPath, log_config
 from qimpy.mpi import globalreduce, ProcessGrid
 from .. import Transport
 from ..material import FermiCircle
-from ..material.ab_initio import AbInitio
+from ..material.single_band import SingleBand
 from . import Geometry, Mesh
 
 
@@ -300,30 +299,19 @@ def test_geometry_rho_checkpoint(tmp_path: Path) -> None:
     shared = rc.comm.bcast(str(tmp_path), root=0) if rc.n_procs > 1 else str(tmp_path)
     if rc.n_procs > 1:
         rc.comm.Barrier()
-    data_file = str(Path(shared) / "ab_initio.h5")
     cp_file = str(Path(shared) / "transport_rho.h5")
-
-    nk, n_bands = 5, 2
-    if rc.is_head:
-        with h5py.File(data_file, "w") as h5:
-            h5.attrs["spinorial"] = False
-            h5.attrs["haveL"] = False
-            h5.attrs["Tmax"] = 1.0
-            h5.attrs["nkTot"] = nk
-            h5.create_dataset("k", data=np.linspace(0.0, 0.4, nk)[:, None] * [1, 0, 0])
-            h5.create_dataset("E", data=np.tile([-0.1, 0.2], (nk, 1)))
-            P = np.zeros((nk, 3, n_bands, n_bands), dtype=np.complex128)
-            P[:, 0] = np.eye(n_bands) * 0.5
-            P[:, 1] = np.eye(n_bands) * 0.25
-            h5.create_dataset("P", data=P)
-    if rc.n_procs > 1:
-        rc.comm.Barrier()
 
     grid_save = (2, 2) if rc.n_procs == 4 else (-1, 1)
     grid_load = (1, 4) if rc.n_procs == 4 else (-1, 1)
     pg_save = ProcessGrid("rk", grid_save)
-    mat_kwargs = dict(file=data_file, T=0.1, mu=0.0)
-    material = AbInitio(**mat_kwargs, process_grid=pg_save)
+    mat_kwargs = dict(
+        lattice=dict(vectors=[[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 10.0]]),
+        kmesh=[8, 8, 1],
+        m=1.0,
+        mu=0.5,
+        T=0.2,
+    )
+    material = SingleBand(**mat_kwargs, process_grid=pg_save)
     mesh_kwargs = dict(line=dict(L=1.0, N=7))
     geom_kwargs = dict(mesh=mesh_kwargs, contacts={}, save_rho=True)
     geometry = Geometry(**geom_kwargs, material=material, process_grid=pg_save)
@@ -351,7 +339,7 @@ def test_geometry_rho_checkpoint(tmp_path: Path) -> None:
     with Checkpoint(cp_file) as cp:
         assert tuple(cp["rho"].shape) == (cell_div.n_tot, k_div.n_tot, n_bands_sq)
         pg_load = ProcessGrid("rk", grid_load)
-        mat_reload = AbInitio(**mat_kwargs, process_grid=pg_load)
+        mat_reload = SingleBand(**mat_kwargs, process_grid=pg_load)
         reloaded = Geometry(
             **geom_kwargs,
             material=mat_reload,

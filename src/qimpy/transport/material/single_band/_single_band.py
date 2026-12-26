@@ -115,7 +115,7 @@ class SingleBand(Material):
                 k_sel.append(k12[sel].clone())
         k_all = torch.cat(k_sel, dim=0)
         nk = len(k_all)
-        wk = 2 / np.prod(kmesh)
+        wk = torch.tensor([2 / np.prod(kmesh)], device=rc.device)
         log.info(f"Selected {nk} k-points from k-mesh with dimensions {kmesh}")
         self.initialize(nk=nk, wk=wk, n_bands=1, n_dim=3, process_grid=process_grid)
 
@@ -188,6 +188,9 @@ class SingleBand(Material):
             ),
             dim=0,
         )
+
+    def get_flux_indices(self) -> list[int]:
+        return [0]
 
 
 class Contactor:
