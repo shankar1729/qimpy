@@ -42,8 +42,10 @@ class Linear(LinearSolve[FieldH]):
     energy: Energy  #: energy components
     phi_tilde: FieldH  #: net electrostatic potential
     epsilon: FieldR  #: spatially varying dielectric constant
+    eps_inv: FieldR  #: spatially varying inverse dielectric constant
     kappa_sq: float  #: screening strength (0 => disabled)
-    Kkernel: torch.Tensor  #: preconditioner kernel
+    Gsq: torch.Tensor  #: squared G-vector magnitudes on grid
+    Kkernel: torch.Tensor  #: square-root preconditioner kernel
 
     def __init__(
         self,
@@ -97,18 +99,31 @@ class Linear(LinearSolve[FieldH]):
         self.set_grid(grid)
 
     def set_grid(self, grid: Grid) -> None:
-        """Set solver grid and initialize potential field and preconditioner."""
+        """Set solver grid and initialize potential field and preconditioner grid data."""
         self.grid = grid
         self.phi_tilde = FieldH(grid)
-
-        # Initialize preconditioner:
-        Gsq = (
+        self.Gsq = (
             grid.get_gradient_operator("H", self.zero_nyquist).imag.square().sum(dim=0)
         )
-        Kinv = (self.epsilon_0 * Gsq + self.kappa_sq) / (4 * np.pi)
+        if not self.kappa_sq:
+            self._set_kernel(0.0)
+
+    def _set_kernel(self, k_eff_sq: float) -> None:
+        """Compute square-root G-space preconditioner kernel for `k_eff_sq`."""
+        Kinv = (self.Gsq + k_eff_sq) / (4 * np.pi)
         KINV_CUT = 1e-12  # regularization
-        self.Kkernel = torch.clamp(Kinv, min=KINV_CUT).reciprocal()
+        self.Kkernel = torch.clamp(Kinv, min=KINV_CUT).rsqrt()
         self.Kkernel[Kinv < KINV_CUT] = 0.0  # project out null-space
+
+    def _update_preconditioner(self) -> None:
+        """Update spatial inverse dielectric and effective G-space kernel."""
+        self.eps_inv = FieldR(self.grid, data=self.epsilon.data.reciprocal())
+        if self.kappa_sq:
+            shape_mean = (
+                self.variant.shape.integral() / self.grid.lattice.volume
+            ).item()
+            eps_mean = 1.0 + (self.epsilon_0 - 1.0) * shape_mean
+            self._set_kernel((self.kappa_sq * shape_mean) / eps_mean)
 
     def hessian(self, phi_tilde: FieldH) -> FieldH:
         result = (
@@ -120,14 +135,16 @@ class Linear(LinearSolve[FieldH]):
             result -= ~(kappa_sq_r * (~phi_tilde))
         return (-1 / (4 * np.pi)) * result
 
-    def precondition(self, vector: FieldH) -> FieldH:
-        return vector.convolve(self.Kkernel)
+    def precondition(self, r_tilde: FieldH) -> FieldH:
+        r_bar = ~r_tilde.convolve(self.Kkernel)
+        return (~(self.eps_inv * r_bar)).convolve(self.Kkernel)
 
     @stopwatch(name="Linear.calculate")
     def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
         self.variant.update_shape(n)
         shape = self.variant.shape
         self.epsilon = 1.0 + (self.epsilon_0 - 1.0) * shape
+        self._update_preconditioner()
 
         if self.zero_nyquist:
             rho_tilde.zero_nyquist()
