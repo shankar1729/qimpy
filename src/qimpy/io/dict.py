@@ -23,7 +23,7 @@ def flatten(d: dict, _key_prefix: tuple = tuple()) -> dict:
     result = {}
     for key, value in d.items():
         flat_key = _key_prefix + (key,)
-        if isinstance(value, dict):
+        if isinstance(value, dict) and value:
             result.update(flatten(value, flat_key))
         else:
             result[flat_key] = value
@@ -46,13 +46,18 @@ def unflatten(d: dict) -> dict:
 
 
 def merge(d_list: list[dict]) -> dict:
-    """Merge a list of nested dictonaries `d_list`.
+    """Merge a list of nested dictionaries `d_list`.
     The dictionaries are processed in order, with each dictionary overriding
     values associated with keys present in previous dictionaries."""
-    result = {}
+    result: dict = {}
     for d in d_list:
-        result.update(flatten(d))
-    return unflatten(result)
+        for key, value in d.items():
+            if isinstance(value, dict):
+                prev = result.get(key)
+                result[key] = merge([prev if isinstance(prev, dict) else {}, value])
+            else:
+                result[key] = value
+    return result
 
 
 def remove_units(d: dict) -> dict:
