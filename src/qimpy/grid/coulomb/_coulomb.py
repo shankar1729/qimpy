@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import torch
 
 from qimpy import log, rc, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath, CheckpointContext, InvalidInputException
 from qimpy.grid import Grid, FieldH, Embedder
 from ._periodic import KernelPeriodic, EwaldPeriodic
 from ._slab import KernelSlab, EwaldSlab
@@ -52,11 +52,14 @@ class Coulomb(TreeNode):
 
     grid: Grid  #: Grid associated with fields for coulomb interaction
     embed: bool  #: Whether to embed the Coulomb interaction
+    embed_scale: int  #: Grid expansion ratio along non-periodic axes when embedded
     analytic: bool  #: Whether to use an analytic or a numerical truncation scheme
     radius: float  #: Radius for analytical truncation (use in-radius if zero)
+    fluid_mode: bool  #: Use periodic kernel on embedded cell when fluid is enabled
     ion_width: float  #: Ion-charge gaussian width for embedding and solvation
     embedder: Embedder | None  #: Optional embedding to larger grid for truncation
-    kernel: Kernel  #: Coulomb kernel
+    kernel: Kernel  #: Coulomb kernel on `grid`
+    kernel_fluid: Kernel  #: Unwrapped kernel on fluid grid (`grid_large` if embedded)
     ewald: Ewald  #: Ewald sum
 
     def __init__(
@@ -64,9 +67,11 @@ class Coulomb(TreeNode):
         *,
         grid: Grid,
         n_ions: int = 1,
-        embed: bool = False,
+        embed: bool | None = None,
+        embed_scale: int = 2,
         analytic: bool = False,
         radius: float = 0.0,
+        initialize: bool = True,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
         """Initialize coulomb interactions.
@@ -79,6 +84,12 @@ class Coulomb(TreeNode):
             Number of point charges to optimize Ewald sums for.
         embed
             :yaml:`Whether to embed the Coulomb interaction.`
+            Defaults to `True` when a fluid model is active in a non-periodic
+            geometry, and `False` otherwise.
+        embed_scale
+            :yaml:`Expansion factor along non-periodic axes when embedded.`
+            Must be at least 2; values > 2 can be used to span multiple Debye
+            screening lengths in fluid calculations.
         analytic
             :yaml:`Whether to use an analytic or a numerical truncation scheme.`
             This only matters when 0 or 1 directions are periodic:
@@ -92,9 +103,41 @@ class Coulomb(TreeNode):
         super().__init__()
         self.grid = grid
         self.n_ions = n_ions
-        self.embed = embed
+        if int(embed_scale) < 2:
+            raise InvalidInputException(
+                f"embed_scale must be at least 2, got {embed_scale}."
+            )
+        self.embed_scale = int(embed_scale)
+        self._embed_arg = embed
+        self.fluid_mode = False
+        self.embed = bool(embed)
         self.analytic = analytic
         self.radius = radius
+        if initialize:
+            self.initialize_kernels()
+
+    def initialize_kernels(self, fluid_mode: bool = False) -> None:
+        """Resolve embedding mode and initialize Coulomb/Ewald kernels."""
+        if hasattr(self, "kernel") and (self.fluid_mode == bool(fluid_mode)):
+            return
+        self.fluid_mode = bool(fluid_mode)
+        n_periodic = sum(1 for x in self.grid.lattice.periodic if x)
+        if self.fluid_mode and (n_periodic < 3):
+            if self._embed_arg is None:
+                log.info(
+                    "Auto-enabling Coulomb embedding for non-periodic fluid calculation"
+                    f" (periodic kernel with embed_scale={self.embed_scale})."
+                )
+                self.embed = True
+            elif not self._embed_arg:
+                raise InvalidInputException(
+                    "Fluids in non-periodic geometries require Coulomb embedding "
+                    "(embed=True)."
+                )
+            else:
+                self.embed = True
+        else:
+            self.embed = bool(self._embed_arg)
         self.update_lattice_dependent()
 
     def _save_checkpoint(
@@ -102,6 +145,7 @@ class Coulomb(TreeNode):
     ) -> list[str]:
         attrs = cp_path.attrs
         attrs["embed"] = self.embed
+        attrs["embed_scale"] = self.embed_scale
         attrs["analytic"] = self.analytic
         attrs["radius"] = self.radius
         return list(attrs.keys())
@@ -123,16 +167,22 @@ class Coulomb(TreeNode):
         i_periodic = [i for (i, x) in enumerate(lattice.periodic) if x]
         n_periodic = len(i_periodic)
         if self.embed and (n_periodic < 3):  # embedding is identity for 3D-periodic
-            self.embedder = Embedder(self.grid)
+            self.embedder = Embedder(self.grid, scale=self.embed_scale)
             grid_kernel = self.embedder.grid_large  # grid used by actual kernel
         else:
             self.embedder = None
             grid_kernel = self.grid
 
-        # For simplicity, just recreate kernel and ewald with new lattice
-        if n_periodic == 3:
-            self.kernel = KernelPeriodic(grid_kernel, self.ion_width)
-            self.ewald = EwaldPeriodic(lattice, self.n_ions)
+        # For simplicity, just recreate kernel and ewald with new lattice:
+        if (n_periodic == 3) or (self.embedder is not None and self.fluid_mode):
+            kernel_periodic = KernelPeriodic(grid_kernel, self.ion_width)
+            ewald_periodic = EwaldPeriodic(grid_kernel.lattice, self.n_ions)
+            self.kernel = kernel_periodic
+            self.ewald = (
+                ewald_periodic
+                if (self.embedder is None)
+                else EwaldEmbed(self.embedder, ewald_periodic)
+            )
         elif n_periodic == 2:
             i_dir = 3 - sum(i_periodic)  # only truncated direction
             self.kernel = KernelSlab(grid_kernel, i_dir)
@@ -154,7 +204,8 @@ class Coulomb(TreeNode):
             )
             self.ewald = EwaldIsolated(lattice)
 
-        # Set embedding wrapper as the actual kernel if needed:
+        # Keep unwrapped kernel for embedded fluid solver and wrap DFT kernel:
+        self.kernel_fluid = self.kernel
         if self.embedder is not None:
             self.kernel = KernelEmbed(self.embedder, self.kernel)
 
@@ -168,7 +219,11 @@ class KernelEmbed:
     G0_correction: float = field(init=False)
 
     def __post_init__(self) -> None:
-        self.G0_correction = self.kernel.G0_correction
+        volume_scale = (
+            self.embedder.grid_small.lattice.volume
+            / self.embedder.grid_large.lattice.volume
+        )
+        self.G0_correction = self.kernel.G0_correction * volume_scale
 
     def __call__(self, rho: FieldH) -> FieldH:
         """Apply coulomb operator on charge density `rho`."""
@@ -181,3 +236,37 @@ class KernelEmbed:
         rho1_expanded = ~self.embedder.expand(~rho1)
         rho2_expanded = ~self.embedder.expand(~rho2)
         return self.kernel.stress(rho1_expanded, rho2_expanded)
+
+
+@dataclass
+class EwaldEmbed:
+    """Wrap Ewald sum on the expanded embedding lattice."""
+
+    embedder: Embedder
+    ewald: EwaldPeriodic
+
+    def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
+        lattice_small = self.embedder.grid_small.lattice
+        lattice_large = self.embedder.grid_large.lattice
+        dim_scale = torch.tensor(
+            self.embedder.dim_scale, dtype=positions.dtype, device=positions.device
+        )
+
+        # Wrap coordinates around embedding center into small WS cell, then rescale:
+        r_rel = positions.detach() @ lattice_small.Rbasis.T - self.embedder.r_center
+        r_ws = lattice_small.wigner_seitz_cell.wrap(r_rel)
+        pos_large = (r_ws @ lattice_small.invRbasisT) / dim_scale
+        if positions.requires_grad:
+            pos_large.requires_grad_(True)
+            pos_large.grad = torch.zeros_like(pos_large)
+        if lattice_small.requires_grad:
+            lattice_large.requires_grad_(True, clear=True)
+
+        energy = self.ewald(pos_large, Z)
+        if positions.requires_grad:
+            assert (positions.grad is not None) and (pos_large.grad is not None)
+            positions.grad += pos_large.grad / dim_scale
+        if lattice_small.requires_grad:
+            assert (lattice_small.grad is not None) and (lattice_large.grad is not None)
+            lattice_small.grad += lattice_large.grad
+        return energy

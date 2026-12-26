@@ -152,6 +152,7 @@ class System(TreeNode):
             checkpoint_in,
             grid=self.grid,
             n_ions=self.ions.n_ions,
+            initialize=False,
         )
 
         self.add_child(
@@ -172,6 +173,10 @@ class System(TreeNode):
         )
 
         self.add_child("export", Export, export, checkpoint_in, system=self)
+
+        # Initialize Coulomb kernels (knowing fluid state) and fluid grid:
+        self.coulomb.initialize_kernels(self.fluid.enabled)
+        self.fluid.initialize_grid()
 
         # Initialize ionic potentials, functionals, and energies at initial state:
         self.energy = Energy(name=self.electrons.fillings.free_energy_name)

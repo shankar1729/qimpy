@@ -18,20 +18,27 @@ class Embedder:
 
     grid_small: Grid  #: Smaller original grid
     grid_large: Grid  #: Larger grid to embed into
+    scale: int  #: Integer expansion ratio along non-periodic axes
+    dim_scale: np.ndarray  #: Per-axis expansion factors `(3,)`
+    r_center: torch.Tensor  #: Cartesian embedding center on `grid_small`
     expand_mat: DistributedSparseMatrix  #: Small -> large grid transformation matrix
     shrink_mat: DistributedSparseMatrix  #: Large -> small grid transformation matrix
 
-    def __init__(self, grid_small: Grid) -> None:
+    def __init__(self, grid_small: Grid, *, scale: int = 2) -> None:
         """Initialize embedding operator.
 
         Parameters
         ----------
         grid_small
             Original smaller grid before embedding
+        scale
+            Expansion factor (>= 2) along non-periodic directions
         """
+        if scale < 2:
+            raise ValueError(f"Embedder scale must be at least 2, got {scale}.")
         # Initialize larger embedding lattice and grid
         lattice_small = grid_small.lattice
-        dim_scale = np.where(lattice_small.periodic, 1, 2)  # expand non-periodic
+        dim_scale = np.where(lattice_small.periodic, 1, int(scale))
         lattice_large = Lattice(
             Rbasis=lattice_small.Rbasis * rc.from_np(dim_scale),
             periodic=lattice_small.periodic,
@@ -45,12 +52,15 @@ class Embedder:
         )
         self.grid_small = grid_small
         self.grid_large = grid_large
+        self.scale = int(scale)
+        self.dim_scale = dim_scale
 
         # Report embedding center in various coordinate systems:
         shape_small = torch.tensor(grid_small.shape, device=rc.device)
         lattice_center = lattice_small.center
-        r_center = lattice_small.Rbasis @ lattice_center
         iv_center = torch.round(lattice_center * shape_small).to(torch.int)
+        r_center = lattice_small.Rbasis @ (iv_center / shape_small)
+        self.r_center = r_center.detach()
         log.info("Integer grid location selected as the embedding center:")
         log.info("\tGrid: {:6} {:6} {:6}".format(*iv_center.tolist()))
         log.info("\tLattice: {:6.3f} {:6.3f} {:6.3f}".format(*lattice_center.tolist()))

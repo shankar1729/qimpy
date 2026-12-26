@@ -4,7 +4,7 @@ from typing import Protocol
 import qimpy
 from qimpy import TreeNode, Energy
 from qimpy.io import CheckpointPath
-from qimpy.grid import Grid, FieldH
+from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from . import Linear
 
@@ -12,15 +12,20 @@ from . import Linear
 class Model(Protocol):
     """Class requirements to use as a fluid model."""
 
+    grid: Grid
     energy: Energy  #: energy components
-    screening_length: float  #: Debye screening length, if any
+    screening_length: float | None  #: Debye screening length, if any
 
-    def update(self, n_tilde: FieldH, rho_tilde: FieldH, phi_o_offset: float) -> None:
-        """Update fluid given electron density `n_tilde` to determine
+    def set_grid(self, grid: Grid) -> None:
+        """Configure grid-dependent allocations and preconditioners for `grid`."""
+        ...
+
+    def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
+        """Update fluid given real-space electron density `n` to determine
         cavity and total solute charge density `rho_tilde`.
-        Use offset `phi_G0_correction` when calculating solute potential
+        Use offset `phi_o_offset` when calculating solute potential
         to account for the finite ionic width used in `rho_tilde`.
-        Update `energy` and accumulate gradients to `n_tilde.grad`
+        Update `energy` and accumulate gradients to `n.grad`
         and `rho_tilde.grad` if corresponding requires_grad is set."""
         ...
 
@@ -30,6 +35,9 @@ class Fluid(TreeNode):
 
     model: Model
     enabled: bool  #: whether the fluid model is currently enabled
+    grid: Grid  #: Solute grid on which electron density and solute charge live
+    coulomb: Coulomb  #: Associated Coulomb interaction object
+    embedder: Embedder | None  #: Optional embedding helper to larger fluid cell
 
     def __init__(
         self,
@@ -51,17 +59,64 @@ class Fluid(TreeNode):
             :yaml:`Linear-response solvation model.`
         """
         super().__init__()
+        self.grid = grid
+        self.coulomb = coulomb
+        self.embedder = None
+
         ChildOptions = TreeNode.ChildOptions
         self.add_child_one_of(
             "model",
             checkpoint_in,
             ChildOptions("null", Null, None),
             ChildOptions(
-                "linear", Linear, linear, grid=grid, coulomb=coulomb, solvent=solvent
+                "linear",
+                Linear,
+                linear,
+                grid=grid,
+                coulomb=coulomb,
+                solvent=solvent,
             ),
             have_default=True,
         )
         self.enabled = not isinstance(self.model, Null)
+        if hasattr(coulomb, "kernel"):
+            if self.enabled and (not all(grid.lattice.periodic)):
+                coulomb.initialize_kernels(fluid_mode=True)
+            self.initialize_grid()
+
+    def initialize_grid(self) -> None:
+        """Bind fluid model to embedded grid once `Coulomb` kernels are ready."""
+        if not self.enabled:
+            return
+        self.embedder = self.coulomb.embedder if self.coulomb.fluid_mode else None
+        grid_fluid = self.grid if (self.embedder is None) else self.embedder.grid_large
+        if grid_fluid is not self.model.grid:
+            self.model.set_grid(grid_fluid)
+
+    def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
+        """Evaluate fluid model on `n` and `rho_tilde`, embedding if configured."""
+        if self.embedder is None:
+            self.model.update(n, rho_tilde, phi_o_offset)
+            return
+
+        # Expand input fields to larger grid:
+        n_large = self.embedder.expand(n[:1])  # only expand total density
+        rho_tilde_large = ~self.embedder.expand(~rho_tilde)
+        if n.requires_grad:
+            n_large.requires_grad_(True, clear=True)
+        if rho_tilde.requires_grad:
+            rho_tilde_large.requires_grad_(True, clear=True)
+
+        # Update model on larger grid:
+        self.model.update(n_large, rho_tilde_large, phi_o_offset)
+
+        # Shrink gradients back to original grid:
+        if n.requires_grad:
+            assert (n.grad is not None) and (n_large.grad is not None)
+            n.grad.data[:1] += self.embedder.shrink(n_large.grad).data
+        if rho_tilde.requires_grad:
+            assert (rho_tilde.grad is not None) and (rho_tilde_large.grad is not None)
+            rho_tilde.grad += ~self.embedder.shrink(~rho_tilde_large.grad)
 
 
 class Null(TreeNode):
@@ -99,7 +154,7 @@ class FluidTerm:
         assert fields.n is not None
         rho_tilde = fields.n_tilde[0] + system.ions.rho_tilde  # total solute charge
         rho_tilde.requires_grad_(requires_grad, clear=True)
-        self.fluid.model.update(fields.n, rho_tilde, system.ions.phi_o_offset)
+        self.fluid.update(fields.n, rho_tilde, system.ions.phi_o_offset)
         return rho_tilde
 
     def update(

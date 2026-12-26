@@ -17,17 +17,22 @@ from .variants import GLSSA13, LA12, SCCS
 from .variants._isodensity import SCCS_PARAMS
 
 
-def _make_test_grid(shape: tuple[int, int, int] = (16, 16, 16)) -> Grid:
+def _make_test_grid(
+    shape: tuple[int, int, int] = (16, 16, 16),
+    periodic: tuple[bool, bool, bool] = (True, True, True),
+) -> Grid:
+    mixed = any(periodic) and not all(periodic)
     lattice = Lattice(
         system=dict(
             name="triclinic",
             a=8.0,
             b=8.2,
             c=8.4,
-            alpha=82 * Unit.MAP["deg"],
-            beta=85 * Unit.MAP["deg"],
+            alpha=(90 if mixed else 82) * Unit.MAP["deg"],
+            beta=(90 if mixed else 85) * Unit.MAP["deg"],
             gamma=88 * Unit.MAP["deg"],
-        )
+        ),
+        periodic=periodic,
     )
     symmetries = Symmetries(lattice=lattice)
     return Grid(
@@ -127,15 +132,30 @@ def test_variant_shape_and_energy_gradients(
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-5, atol=1e-10)
 
 
-_LINEAR_CASES: list[dict[str, Any]] = [
-    dict(LA12={}),
-    dict(GLSSA13={}),
-    dict(GLSSA13={}, screening_length=5.0),
-    dict(SCCS=dict(parameterization="g09")),
-    dict(SCCS=dict(parameterization="g09beta")),
-    dict(SCCS=dict(parameterization="g09beta"), screening_length=5.0),
-    dict(SCCS=dict(parameterization="cation")),
-    dict(SCCS=dict(parameterization="anion")),
+_LINEAR_CASES: list[tuple[tuple[bool, bool, bool], dict[str, Any], dict[str, Any]]] = [
+    ((True, True, True), {}, dict(LA12={})),
+    ((True, True, True), {}, dict(GLSSA13={})),
+    ((True, True, True), {}, dict(GLSSA13={}, screening_length=5.0)),
+    ((True, True, True), {}, dict(SCCS=dict(parameterization="g09"))),
+    ((True, True, True), {}, dict(SCCS=dict(parameterization="g09beta"))),
+    (
+        (True, True, True),
+        {},
+        dict(SCCS=dict(parameterization="g09beta"), screening_length=5.0),
+    ),
+    ((True, True, True), {}, dict(SCCS=dict(parameterization="cation"))),
+    ((True, True, True), {}, dict(SCCS=dict(parameterization="anion"))),
+    ((False, False, False), {}, dict(GLSSA13={})),
+    (
+        (True, True, False),
+        dict(embed=True),
+        dict(SCCS=dict(parameterization="g09beta"), screening_length=5.0),
+    ),
+    (
+        (False, False, False),
+        dict(embed_scale=3),
+        dict(SCCS=dict(parameterization="g09beta"), screening_length=5.0),
+    ),
 ]
 _LINEAR_IDS = [
     "LA12",
@@ -146,14 +166,26 @@ _LINEAR_IDS = [
     "SCCS-g09beta-screened",
     "SCCS-cation",
     "SCCS-anion",
+    "GLSSA13-isolated-autoembed",
+    "SCCS-slab-screened",
+    "SCCS-isolated-scale3",
 ]
 
 
-@pytest.mark.parametrize("linear_kwargs", _LINEAR_CASES, ids=_LINEAR_IDS)
-def test_linear_fluid_gradients(linear_kwargs: dict[str, Any]) -> None:
-    """Verify full `Linear` fluid solvation energy and gradients across variants."""
-    grid = _make_test_grid()
-    coulomb = Coulomb(grid=grid)
+@pytest.mark.parametrize(
+    ("periodic", "coulomb_kwargs", "linear_kwargs"),
+    _LINEAR_CASES,
+    ids=_LINEAR_IDS,
+)
+def test_linear_fluid_gradients(
+    periodic: tuple[bool, bool, bool],
+    coulomb_kwargs: dict[str, Any],
+    linear_kwargs: dict[str, Any],
+) -> None:
+    """Verify full `Linear` fluid solvation energy and gradients (incl. embed)."""
+    shape = (12, 12, 12) if (coulomb_kwargs.get("embed_scale", 2) > 2) else (16, 16, 16)
+    grid = _make_test_grid(shape=shape, periodic=periodic)
+    coulomb = Coulomb(grid=grid, **coulomb_kwargs)
     fluid = Fluid(
         grid=grid,
         coulomb=coulomb,
@@ -161,6 +193,7 @@ def test_linear_fluid_gradients(linear_kwargs: dict[str, Any]) -> None:
         linear=dict(threshold=1e-12, **linear_kwargs),
     )
     assert fluid.enabled
+    assert coulomb.embed == (not all(periodic))
     n, rho_tilde, dn, drho_tilde = _make_solute_fields(grid)
 
     def eval_fluid(
@@ -168,7 +201,7 @@ def test_linear_fluid_gradients(linear_kwargs: dict[str, Any]) -> None:
     ) -> float:
         cur_n.requires_grad_(need_grad, clear=True)
         cur_rho_tilde.requires_grad_(need_grad, clear=True)
-        fluid.model.update(cur_n, cur_rho_tilde, phi_o_offset=0.15)
+        fluid.update(cur_n, cur_rho_tilde, phi_o_offset=0.15)
         return float(fluid.model.energy)
 
     eval_fluid(n, rho_tilde, need_grad=True)
@@ -209,3 +242,54 @@ def test_fluid_null_and_validation() -> None:
             cls()  # missing explicit parameters when solvent=""
         with pytest.raises(InvalidInputException):
             cls(solvent="CH3CN")  # unsupported solvent
+
+    # Non-periodic fluid must fail if embed=False is explicitly forced:
+    grid_iso = _make_test_grid((8, 8, 8), periodic=(False, False, False))
+    coulomb_no_embed = Coulomb(grid=grid_iso, embed=False)
+    with pytest.raises(InvalidInputException):
+        Fluid(grid=grid_iso, coulomb=coulomb_no_embed, solvent="H2O", linear={})
+    with pytest.raises(InvalidInputException):
+        Coulomb(grid=grid_iso, embed=True, embed_scale=1)
+
+    # Check Embedder(scale=3) adjointness and EwaldEmbed FD forces across boundary:
+    coulomb_s3 = Coulomb(
+        grid=grid_iso, n_ions=2, embed=True, embed_scale=3, initialize=False
+    )
+    coulomb_s3.initialize_kernels(fluid_mode=True)
+    embedder = coulomb_s3.embedder
+    assert embedder is not None
+    f_small = _make_gaussian_field(grid_iso, peak=0.3, width=1.2)[0]
+    g_large = _make_gaussian_field(embedder.grid_large, peak=0.7, width=1.5)[0]
+    assert np.isclose(
+        (embedder.shrink(g_large) ^ f_small).item(),
+        (g_large ^ embedder.expand(f_small)).item(),
+        rtol=1e-12,
+    )
+    assert np.isclose(
+        embedder.expand(f_small).integral().item(),
+        f_small.integral().item(),
+        rtol=1e-12,
+    )
+
+    pos = torch.tensor(
+        [[0.02, 0.01, -0.03], [0.97, 0.99, 0.04]],
+        dtype=torch.double,
+        device=rc.device,
+    )
+    Z = torch.tensor([1.0, -2.0], dtype=torch.double, device=rc.device)
+    dpos = torch.tensor(
+        [[0.3, -0.2, 0.4], [-0.1, 0.5, -0.2]],
+        dtype=torch.double,
+        device=rc.device,
+    )
+    pos.requires_grad_(True)
+    pos.grad = torch.zeros_like(pos)
+    coulomb_s3.ewald(pos, Z)
+    dE_ewald_a = (pos.grad * dpos).sum().item()
+    delta = 1e-6
+    pos.requires_grad_(False)
+    dE_ewald_fd = (
+        coulomb_s3.ewald(pos + delta * dpos, Z)
+        - coulomb_s3.ewald(pos - delta * dpos, Z)
+    ).item() / (2.0 * delta)
+    assert np.isclose(dE_ewald_a, dE_ewald_fd, rtol=1e-7, atol=1e-12)

@@ -32,6 +32,7 @@ def _check_central_diff(
         ("system_Si_uspp_exx", True, True),
         ("system_H2O", False, True),
         ("system_H2O_fluid", False, True),
+        ("system_H2O_isolated_fluid", False, True),
     ],
     ids=[
         "Si",
@@ -43,6 +44,7 @@ def _check_central_diff(
         "Si_uspp_exx",
         "H2O",
         "H2O_fluid",
+        "H2O_isolated_fluid",
     ],
 )
 def test_derivatives_grad_geom(

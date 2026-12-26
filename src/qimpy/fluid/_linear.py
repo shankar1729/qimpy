@@ -93,12 +93,18 @@ class Linear(LinearSolve[FieldH]):
             have_default=True,
         )
         self.zero_nyquist = zero_nyquist
-
         self.energy = Energy(name="Afluid")
-        self.phi_tilde = FieldH(self.grid)
+        self.set_grid(grid)
+
+    def set_grid(self, grid: Grid) -> None:
+        """Set solver grid and initialize potential field and preconditioner."""
+        self.grid = grid
+        self.phi_tilde = FieldH(grid)
 
         # Initialize preconditioner:
-        Gsq = grid.get_gradient_operator("H", zero_nyquist).imag.square().sum(dim=0)
+        Gsq = (
+            grid.get_gradient_operator("H", self.zero_nyquist).imag.square().sum(dim=0)
+        )
         Kinv = (self.epsilon_0 * Gsq + self.kappa_sq) / (4 * np.pi)
         KINV_CUT = 1e-12  # regularization
         self.Kkernel = torch.clamp(Kinv, min=KINV_CUT).reciprocal()
@@ -129,7 +135,7 @@ class Linear(LinearSolve[FieldH]):
         log.info(f"  Fluid: solve completed in {n_iter} iterations")
 
         # Electrostatic contributions:
-        phi_ext_tilde = self.coulomb.kernel(rho_tilde)
+        phi_ext_tilde = self.coulomb.kernel_fluid(rho_tilde)
         self.energy["Acoulomb"] = -0.5 * (
             self.phi_tilde ^ self.hessian(self.phi_tilde)
         ) + ((self.phi_tilde - 0.5 * phi_ext_tilde) ^ rho_tilde)

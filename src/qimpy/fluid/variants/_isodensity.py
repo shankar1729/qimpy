@@ -112,8 +112,12 @@ class GLSSA13(TreeNode):
         surface_area = surface_density.integral().detach()
         energy["Acavity"] = self.cavity_tension * surface_area
         if self.shape.requires_grad:
-            self.shape.grad -= self.cavity_tension * (
-                Dshape / surface_density
+            assert self.shape.grad is not None
+            inv_surface_density = torch.where(
+                surface_density.data > 0.0, 1.0 / surface_density.data, 0.0
+            )
+            self.shape.grad -= self.cavity_tension * FieldR(
+                Dshape.grid, data=Dshape.data * inv_surface_density
             ).divergence(zero_nyquist=self.zero_nyquist)
 
 
