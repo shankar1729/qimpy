@@ -205,13 +205,10 @@ class Geometry(TreeNode):
         n_cells_padded = len(cell_division.global_index)
         self.rho = material.rho0.flatten()[None, :].repeat(n_cells_padded, 1)
         if checkpoint_in and checkpoint_in.member("rho"):
-            cp, path = checkpoint_in
-            n_bands_sq = material.n_bands**2
-            self.rho[: cell_division.n_mine] = cp.read_slice(
-                cp[f"{path}/rho"],
-                (cell_division.i_start, material.k_division.i_start * n_bands_sq),
-                (cell_division.n_mine, material.k_division.n_mine * n_bands_sq),
-            )
+            k_div = material.k_division
+            self.rho[: cell_division.n_mine] = checkpoint_in.read(
+                "rho", division=(cell_division, k_div), dim=(0, 1)
+            ).flatten(1, 2)
         self.stash = Stash()
         self.stash_probe = Stash()  # coarse-grained, more frequent version
         self.material.initialize_fields(
@@ -332,15 +329,27 @@ class Geometry(TreeNode):
 
         # Observables:
         div = self.mesh.cell_division
+        k_div = self.material.k_division
+        k_root = k_div.i_proc == 0
+        obs = torch.stack(self.stash.observables)
         cp_path.write(
-            "observables", torch.stack(self.stash.observables), division=div, dim=1
+            "observables",
+            obs if k_root else obs[:, :0],
+            division=div,
+            dim=1,
+            shape=(obs.shape[0], div.n_tot, obs.shape[2]),
         )
         if self.flux_indices:
             # Flux observables live on edges: geometry + face-normal flux per frame.
             saved += ["face_flux"]
             face_div = self.mesh.face_division
+            flux = torch.stack(self.stash.flux)
             cp_path.write(
-                "face_flux", torch.stack(self.stash.flux), division=face_div, dim=1
+                "face_flux",
+                flux if k_root else flux[:, :0],
+                division=face_div,
+                dim=1,
+                shape=(flux.shape[0], face_div.n_tot, flux.shape[2]),
             )
         self.stash = Stash()  # reset now-written cached observables
 
@@ -352,13 +361,11 @@ class Geometry(TreeNode):
 
         if self.save_rho:
             # Optional full state output (large) for continuing calculations:
-            cp_path.write(
-                "rho",
-                self.rho.detach(),
-                division=div,
-                dim=0,
-                shape=(div.n_tot, self.n_kbb_mine),
+            n_bands_sq = self.material.n_bands**2
+            rho_mine = (
+                self.rho[: div.n_mine].detach().unflatten(1, (k_div.n_mine, n_bands_sq))
             )
+            cp_path.write("rho", rho_mine, division=(div, k_div), dim=(0, 1))
             saved.append("rho")
 
         return saved
