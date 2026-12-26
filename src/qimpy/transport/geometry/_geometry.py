@@ -331,23 +331,17 @@ class Geometry(TreeNode):
         ]
 
         # Observables:
-        n_stash = len(self.stash.t)
         div = self.mesh.cell_division
-        dset = cp_path.create_dataset(
-            "observables", (n_stash, div.n_tot, len(names)), np.float64
-        )
-        checkpoint.write_slice(
-            dset, (0, div.i_start, 0), torch.stack(self.stash.observables)
+        cp_path.write(
+            "observables", torch.stack(self.stash.observables), division=div, dim=1
         )
         if self.flux_indices:
             # Flux observables live on edges: geometry + face-normal flux per frame.
             saved += ["face_flux"]
             face_div = self.mesh.face_division
-            flux = torch.stack(self.stash.flux)
-            dset = cp_path.create_dataset(
-                "face_flux", (n_stash, face_div.n_tot, len(flux)), np.float64
+            cp_path.write(
+                "face_flux", torch.stack(self.stash.flux), division=face_div, dim=1
             )
-            checkpoint.write_slice(dset, (0, face_div.i_start, 0), flux)
         self.stash = Stash()  # reset now-written cached observables
 
         # Probes:
@@ -358,11 +352,13 @@ class Geometry(TreeNode):
 
         if self.save_rho:
             # Optional full state output (large) for continuing calculations:
-            rho_mine = self.rho[: div.n_mine].detach()
-            dset = cp_path.create_dataset(
-                "rho", (div.n_tot, self.n_kbb_mine), rho_mine.dtype
+            cp_path.write(
+                "rho",
+                self.rho.detach(),
+                division=div,
+                dim=0,
+                shape=(div.n_tot, self.n_kbb_mine),
             )
-            checkpoint.write_slice(dset, (div.i_start, 0), rho_mine)
             saved.append("rho")
 
         return saved

@@ -148,29 +148,9 @@ class SingleBand(Material):
         attrs["nT_above"] = self.nT_above
 
         # Write k-points, velocities and energies:
-        cp, path = cp_path
-        assert cp is not None
-        cp.write_slice(
-            cp.create_dataset(
-                f"{path}/k", (self.k_division.n_tot, 3), dtype=torch.float64
-            ),
-            (self.k_division.i_start, 0),
-            self.k,
-        )
-        cp.write_slice(
-            cp.create_dataset(
-                f"{path}/v", (self.k_division.n_tot, 3), dtype=torch.float64
-            ),
-            (self.k_division.i_start, 0),
-            self.v[:, 0, :],
-        )
-        cp.write_slice(
-            cp.create_dataset(
-                f"{path}/E", (self.k_division.n_tot,), dtype=torch.float64
-            ),
-            (self.k_division.i_start,),
-            self.E[:, 0],
-        )
+        cp_path.write("k", self.k, division=self.k_division, dim=0)
+        cp_path.write("v", self.v[:, 0, :], division=self.k_division, dim=0)
+        cp_path.write("E", self.E[:, 0], division=self.k_division, dim=0)
         return list(attrs.keys()) + ["k", "v", "E"]
 
     def initialize_fields(

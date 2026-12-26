@@ -38,16 +38,21 @@ class History(TreeNode):
             checkpoint, path = checkpoint_in
             assert checkpoint is not None
             group = checkpoint[path]
-            i_start = self.iter_division.i_start
-            i_stop = min(self.iter_division.i_stop, self.i_iter + 1)
-            n_in = i_stop - i_start  # number of iterations to be read at this process
             for name in group.keys():
                 dset = group[name]  # version in file
                 data = np.empty(
                     (self.iter_division.n_mine,) + dset.shape[1:], dtype=dset.dtype
                 )  # for version in memory, split over MPI
-                if n_in > 0:
-                    data[:n_in] = dset[i_start:i_stop]
+                data_in = rc.to_np(
+                    checkpoint_in.read(
+                        name,
+                        division=self.iter_division,
+                        dim=0,
+                        shape=(self.i_iter + 1,) + dset.shape[1:],
+                    )
+                )
+                if data_in.shape[0] > 0:
+                    data[: data_in.shape[0]] = data_in
                 self.save_map[name] = data
 
     def add(self, name: str, value: float | torch.Tensor) -> None:
@@ -74,13 +79,10 @@ class History(TreeNode):
 
     def _save(self, cp_path: CheckpointPath, data: np.ndarray) -> None:
         """Save history `data` up to `i_iter`'th iteration to `cp_path`."""
-        checkpoint, path = cp_path
-        assert checkpoint is not None
-        dset = checkpoint.create_dataset(
-            path, shape=(self.i_iter + 1,) + data.shape[1:], dtype=data.dtype
+        cp_path.write(
+            "",
+            data,
+            division=self.iter_division,
+            dim=0,
+            shape=(self.i_iter + 1,) + data.shape[1:],
         )
-        i_start = self.iter_division.i_start
-        i_stop = min(self.iter_division.i_stop, self.i_iter + 1)
-        n_out = i_stop - i_start
-        if n_out > 0:
-            dset[i_start:i_stop] = data[:n_out]

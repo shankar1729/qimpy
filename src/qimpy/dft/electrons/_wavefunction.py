@@ -176,45 +176,33 @@ class Wavefunction(Gradable["Wavefunction"]):
 
     def read(self, cp_path: CheckpointPath) -> int:
         """Read wavefunctions from `cp_path`. Return number of bands read."""
-        checkpoint, path = cp_path
-        assert checkpoint is not None
-        dset = checkpoint[path]
-        n_bands_in = min(dset.shape[2], self.n_bands())
         basis = self.basis
-        # Slice to be read on this process:
-        if basis.n_max <= basis.division.i_start:
-            return n_bands_in  # Only padded elements here; nothing to read
-        basis_n_mine = (
-            min(basis.n_max, basis.division.i_stop) - basis.division.i_start
-        )  # size without padding
-        # Read:
-        k_division = basis.kpoints.division
-        n_spins, nk_mine, _, n_spinor, _ = self.coeff.shape
-        offset = (0, k_division.i_start, 0, 0, basis.division.i_start)
-        size = (n_spins, nk_mine, n_bands_in, n_spinor, basis_n_mine)
-        self.coeff[:, :, :n_bands_in, :, :basis_n_mine] = checkpoint.read_slice(
-            dset, offset, size
+        n_spins, _, n_bands, n_spinor, _ = self.coeff.shape
+        shape = (n_spins, basis.kpoints.division.n_tot, n_bands, n_spinor, basis.n_max)
+        coeff_in = cp_path.read(
+            "",
+            division=(basis.kpoints.division, basis.division),
+            dim=(1, 4),
+            shape=shape,
         )
+        n_bands_in, basis_n_mine = coeff_in.shape[2], coeff_in.shape[4]
+        self.coeff[:, :, :n_bands_in, :, :basis_n_mine] = coeff_in
         self._proj_invalidate()
         return n_bands_in
 
     def write(self, cp_path: CheckpointPath) -> None:
         """Write wavefunctions to `cp_path`."""
-        checkpoint, path = cp_path
-        assert checkpoint is not None
         basis = self.basis
         k_division = basis.kpoints.division
-        # Create dataset with overall shape:
         n_spins, _, n_bands, n_spinor, _ = self.coeff.shape
         shape = (n_spins, k_division.n_tot, n_bands, n_spinor, basis.n_max)
-        dset = checkpoint.create_dataset(path, shape=shape, dtype=self.coeff.dtype)
-        # Slice to be written from this process:
-        basis_n_mine = max(
-            0, min(basis.n_max, basis.division.i_stop) - basis.division.i_start
-        )  # size without padding
-        if basis_n_mine or checkpoint.write_from_head:
-            offset = (0, k_division.i_start, 0, 0, basis.division.i_start)
-            checkpoint.write_slice(dset, offset, self.coeff[..., :basis_n_mine])
+        cp_path.write(
+            "",
+            self.coeff,
+            division=(k_division, basis.division),
+            dim=(1, 4),
+            shape=shape,
+        )
 
     @property
     def spinorial(self) -> bool:

@@ -240,14 +240,12 @@ class Electrons(TreeNode):
         self._n_bands_done = 0
         self.C = Wavefunction(self.basis, n_bands=self.fillings.n_bands)
         if read_wavefunction and (cp_C := checkpoint_in.member("C")):
-            log.info("Loading wavefunctions C")
             self._n_bands_done = self.C.read(cp_C)
         self.eig = torch.zeros(
             self.C.coeff.shape[:3], dtype=torch.double, device=rc.device
         )
         self.deig_max = np.nan  # eigenvalues completely wrong
         if cp_eig := checkpoint_in.member("eig"):
-            log.info("Loading band eigenvalues eig")
             if (
                 self.fillings.read_band_scalars(cp_eig, self.eig)
                 == self.fillings.n_bands

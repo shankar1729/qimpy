@@ -7,7 +7,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from qimpy import dft, log, rc
+from qimpy import dft, rc
 from qimpy.io import CheckpointPath
 from qimpy.grid import FieldH, FieldR
 from . import Wavefunction
@@ -492,7 +492,6 @@ class Density:
             V_tau.read(cp_el.relative("V_tau"))
             self.tau_tilde = ~tau
             V_tau_tilde: FieldH | None = ~V_tau
-            log.info("  Read tau and V_tau.")
             if cp_el.member("n_aug"):
                 n_aug = FieldR(system.grid, shape_batch=(n_densities,))
                 n_aug.read(cp_el.relative("n_aug"))
@@ -505,7 +504,6 @@ class Density:
             self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
             V_tau_tilde = None
         self.set_potential(system, ~V_ks, V_tau_tilde)
-        log.info("  Read n and V_ks.")
 
     def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
         """Load density and potentials from `system_H` for fixed-H calculations."""

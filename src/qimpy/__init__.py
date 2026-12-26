@@ -7,8 +7,8 @@ __all__ = (
     "MPI",
     "rc",
     "profiler",
-    "io",
     "mpi",
+    "io",
     "math",
     "TreeNode",
     "Energy",
@@ -21,7 +21,7 @@ __all__ = (
 # Module import definition
 from .pre_init import log, __version__
 from mpi4py import MPI
-from . import rc, profiler, io, mpi, math
+from . import rc, profiler, mpi, io, math
 from ._tree import TreeNode
 from ._energy import Energy
 from . import algorithms, lattice, symmetries, grid

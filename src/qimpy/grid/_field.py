@@ -10,6 +10,7 @@ from qimpy import rc
 from qimpy.algorithms import Gradable
 from qimpy.math import random
 from qimpy.io import CheckpointPath
+from qimpy.mpi import TaskDivision
 from . import Grid
 from ._change import _change_real, _change_recip
 
@@ -330,27 +331,25 @@ class Field(Gradable[FieldType]):
         """Create zero Field with same grid and batch dimensions."""
         return self.__class__(self.grid, shape_batch=self.data.shape[:-3])
 
+    def _split_division(self) -> tuple[int, TaskDivision]:
+        """Return `(dim, division)` along which this field is split over MPI."""
+        if not self.is_tilde:
+            return -3, self.grid.split0
+        return -1, (self.grid.split2 if self.is_complex else self.grid.split2H)
+
     def read(self, cp_path: CheckpointPath) -> None:
         """Read field from `cp_path`."""
-        checkpoint, path = cp_path
-        assert checkpoint is not None
-        dset = checkpoint[path]
+        dim, division = self._split_division()
         shape_batch = self.data.shape[:-3]
-        assert dset.shape == (shape_batch + self.shape_grid())
-        offset = (0,) * len(shape_batch) + self.offset_grid_mine()
-        size = shape_batch + self.shape_grid_mine()
-        self.data = checkpoint.read_slice(dset, offset, size)
+        self.data = cp_path.read(
+            "", division=division, dim=dim, shape=(shape_batch + self.shape_grid())
+        )
+        assert self.data.shape == (shape_batch + self.shape_grid_mine())
 
     def write(self, cp_path: CheckpointPath) -> None:
         """Write field to `cp_path`."""
-        checkpoint, path = cp_path
-        assert checkpoint is not None
-        shape_batch = self.data.shape[:-3]
-        dtype: torch.dtype = self.data.dtype
-        shape = shape_batch + self.shape_grid()  # global dimensions
-        offset = (0,) * len(shape_batch) + self.offset_grid_mine()
-        dset = checkpoint.create_dataset(path, shape=shape, dtype=dtype)
-        checkpoint.write_slice(dset, offset, self.data)
+        dim, division = self._split_division()
+        cp_path.write("", self.data, division=division, dim=dim)
 
     def randomize(self, seed: int = 0) -> None:
         """Initialize to MPI-reproducible standard-normal numbers, based on `seed`."""

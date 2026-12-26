@@ -319,18 +319,16 @@ class Basis(TreeNode):
         attrs["fft_block_size"] = self.fft_block_size
         attrs["mpi_block_size"] = self.mpi_block_size
 
-        # Write basis count:
-        checkpoint, path = cp_path
-        assert checkpoint is not None
+        # Write basis count and fft index:
         kdiv = self.kpoints.division
-        dset = checkpoint.create_dataset(f"{path}/n", (kdiv.n_tot,), self.n.dtype)
-        checkpoint.write_slice(dset, (kdiv.i_start,), self.n)
-
-        # Write fft index:
-        dset = checkpoint.create_dataset(
-            f"{path}/fft_index", (kdiv.n_tot, self.n_max), self.fft_index.dtype
+        cp_path.write("n", self.n, division=kdiv, dim=0)
+        cp_path.write(
+            "fft_index",
+            self.fft_index,
+            division=kdiv,
+            dim=0,
+            shape=(kdiv.n_tot, self.n_max),
         )
-        checkpoint.write_slice(dset, (kdiv.i_start, 0), self.fft_index[:, : self.n_max])
         return [*attrs.keys(), "n", "fft_index"]
 
     def _set_n(self, n: torch.Tensor) -> None:
@@ -386,15 +384,10 @@ class Basis(TreeNode):
 
     def _read_indices(self, checkpoint_in: CheckpointPath) -> None:
         """Read fft_index and n from checkpoint, and then set iG and n stats."""
-        # Read portion of n and fft_index belonging to this process
+        # Read portion of n and fft_index belonging to this process:
         kdiv = self.kpoints.division
-        cp, path = checkpoint_in
-        assert cp is not None
-        n = cp.read_slice(cp[f"{path}/n"], (kdiv.i_start,), (kdiv.n_mine,))
-        self._set_n(n)
-        fft_index = cp.read_slice(
-            cp[f"{path}/fft_index"], (kdiv.i_start, 0), (kdiv.n_mine, self.n_max)
-        )
+        self._set_n(checkpoint_in.read("n", division=kdiv, dim=0))
+        fft_index = checkpoint_in.read("fft_index", division=kdiv, dim=0)
         # Introduce padding from n_max to n_tot (which depends on parallelization)
         iG = self.grid.get_mesh("H" if self.real_wavefunctions else "G").view(-1, 3)
         n_fft = iG.shape[0]  # number of points on FFT grid

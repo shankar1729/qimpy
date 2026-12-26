@@ -310,10 +310,7 @@ class AbInitio(Material):
 
     def read_scalars(self, data_file: Checkpoint, name: str) -> torch.Tensor:
         """Read quantities that don't transform with rotations from data_file."""
-        dset = data_file[name]
-        offset = (self.k_division.i_start,) + (0,) * (len(dset.shape) - 1)
-        size = (self.nk_mine,) + dset.shape[1:]
-        return data_file.read_slice(dset, offset, size)
+        return CheckpointPath(data_file).read(name, division=self.k_division, dim=0)
 
     def read_vectors_attr(self, data_file: Checkpoint, name: str) -> torch.Tensor:
         """Read quantities that transform as a vector with rotations from data_file
@@ -332,10 +329,7 @@ class AbInitio(Material):
     def read_vectors(self, data_file: Checkpoint, name: str) -> torch.Tensor:
         """Read quantities that transform as a vector with rotations from data_file.
         The second index is assumed to be the Cartesian index."""
-        dset = data_file[name]
-        offset = (self.k_division.i_start,) + (0,) * (len(dset.shape) - 1)
-        size = (self.nk_mine,) + dset.shape[1:]
-        result = data_file.read_slice(dset, offset, size)
+        result = CheckpointPath(data_file).read(name, division=self.k_division, dim=0)
         if self.rotation is not None:
             result = torch.einsum(
                 "ij, kj... -> ki...", self.rotation.to(result.dtype), result

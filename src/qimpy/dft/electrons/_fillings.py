@@ -257,7 +257,6 @@ class Fillings(TreeNode):
             (el.n_spins, k_division.n_mine, self.n_bands), device=rc.device
         )
         if cp_f := checkpoint_in.member("f"):
-            log.info("Loading fillings f")
             self.read_band_scalars(cp_f, self.f)
         else:
             # Compute fillings
@@ -464,31 +463,22 @@ class Fillings(TreeNode):
     def write_band_scalars(self, cp_path: CheckpointPath, v: torch.Tensor) -> None:
         """Write `v` containing one scalar per band to `cp_path`.
         This is useful for writing fillings, eigenvalues etc."""
-        checkpoint, path = cp_path
-        assert checkpoint is not None
         el = self.electrons
         k_division = el.kpoints.division
         shape = (el.n_spins, k_division.n_tot, self.n_bands)
-        offset = (0, k_division.i_start, 0)
-        dset = checkpoint.create_dataset(path, shape=shape, dtype=v.dtype)
-        if el.basis.division.i_proc == 0:
-            checkpoint.write_slice(dset, offset, v[:, :, : self.n_bands])
-        elif checkpoint.write_from_head:
-            checkpoint.write_slice(dset, offset, v[:, :, :0])
+        v_out = v if (el.basis.division.i_proc == 0) else v[:, :, :0]
+        cp_path.write("", v_out, division=k_division, dim=1, shape=shape)
 
     def read_band_scalars(self, cp_path: CheckpointPath, v: torch.Tensor) -> int:
         """Read one scalar per band from `cp_path` into `v`.
         Returns number of bands read, which may be <= `self.n_bands`.
         This is useful for reading fillings, eigenvalues etc."""
-        checkpoint, path = cp_path
-        assert checkpoint is not None
         el = self.electrons
         k_division = el.kpoints.division
-        dset = checkpoint[path]
-        n_bands_in = min(dset.shape[-1], self.n_bands)
-        offset = (0, k_division.i_start, 0)
-        size = (el.n_spins, k_division.n_mine, n_bands_in)
-        v[..., :n_bands_in] = checkpoint.read_slice(dset, offset, size)
+        shape = (el.n_spins, k_division.n_tot, self.n_bands)
+        v_in = cp_path.read("", division=k_division, dim=1, shape=shape)
+        n_bands_in = v_in.shape[-1]
+        v[..., :n_bands_in] = v_in
         return n_bands_in
 
 

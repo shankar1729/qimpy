@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from qimpy import log, rc
+from qimpy.mpi import TaskDivision
 from . import Default, WithDefault, cast_default, CheckpointOverrideException
 
 T = TypeVar("T")
@@ -69,7 +70,7 @@ class Checkpoint(h5py.File):
             os.rename(filename, self.filename_move)
 
     def write_slice(
-        self, dset: Any, offset: tuple[int, ...], data: torch.Tensor
+        self, dset: Any, offset: tuple[int, ...], data: torch.Tensor | np.ndarray
     ) -> None:
         """Write a slice of data to dataset `dset` at offset `offset`
         from `data` (taking care of transfer to CPU if needed).
@@ -84,24 +85,25 @@ class Checkpoint(h5py.File):
         assert self.writable
         assert len(offset) == len(data.shape)
         assert len(offset) == len(dset.shape)
+        arr = rc.to_np(data) if isinstance(data, torch.Tensor) else data
         if self.write_from_head:
             # TODO: improve/bypass this logic to not use object communication
-            payloads = rc.comm.gather((tuple(offset), rc.to_np(data)), root=0)
+            payloads = rc.comm.gather((tuple(offset), arr), root=0)
             if rc.is_head:
-                for off, arr in payloads:
-                    if arr.size:
+                for off, payload in payloads:
+                    if payload.size:
                         dset[
                             tuple(
                                 slice(off[i], off[i] + s)
-                                for i, s in enumerate(arr.shape)
+                                for i, s in enumerate(payload.shape)
                             )
-                        ] = arr
+                        ] = payload
             return
-        if data.numel():
+        if arr.size:
             index = tuple(
-                slice(offset[i], offset[i] + s_i) for i, s_i in enumerate(data.shape)
+                slice(offset[i], offset[i] + s_i) for i, s_i in enumerate(arr.shape)
             )
-            dset[index] = rc.to_np(data)
+            dset[index] = arr
 
     def read_slice(
         self, dset: Any, offset: tuple[int, ...], size: tuple[int, ...]
@@ -146,6 +148,8 @@ class CheckpointPath(NamedTuple):
         Specifically, `relative_path` is the path of the result relative
         to `self.path`.
         """
+        if not relative_path:
+            return self
         return CheckpointPath(
             checkpoint=self.checkpoint, path="/".join((self.path, relative_path))
         )
@@ -198,27 +202,132 @@ class CheckpointPath(NamedTuple):
             "/".join((self.path, name)), shape=shape, dtype=dtype, **kwargs
         )
 
-    def write(self, name: str, data: torch.Tensor | np.ndarray) -> str:
-        """Write `data` available on all processes to `name` within current path.
-        This is convenient for small tensors that are not split over MPI.
-        Returns `name`, which is convenient for accumulating the names of
-        written datasets during reporting."""
+    def write(
+        self,
+        name: str,
+        data: torch.Tensor | np.ndarray,
+        *,
+        division: TaskDivision | Sequence[TaskDivision] | None = None,
+        sizes: Sequence[int] | Sequence[Sequence[int]] | None = None,
+        dim: int | Sequence[int] = 0,
+        shape: Sequence[int] | None = None,
+    ) -> str:
+        """Write `data` to `name` within current path and return `name`.
+
+        When `division` (`TaskDivision` or sequence thereof) or `sizes`
+        (per-rank counts along `rc.comm`) is provided for axis/axes `dim`,
+        create the global dataset collectively and write each rank's slice.
+        Optional `shape` overrides the global dataset shape and trims any
+        excess padding from `data`. Otherwise, write the full array from head.
+        """
         checkpoint, path = self.relative(name)
         assert checkpoint is not None
-        dset = checkpoint.create_dataset(path, data.shape, data.dtype)
-        if rc.is_head:
-            dset[...] = rc.to_np(data) if isinstance(data, torch.Tensor) else data
+        divided = _parse_divisions(data.ndim, division, sizes, dim)
+        if not divided:
+            # Write full array from head:
+            dset_shape = data.shape if (shape is None) else tuple(shape)
+            assert len(dset_shape) == data.ndim
+            data_out = (
+                data[tuple(slice(s) for s in dset_shape)]
+                if (shape is not None)
+                else data
+            )
+            dset = checkpoint.create_dataset(path, dset_shape, data.dtype)
+            if rc.is_head:
+                dset[...] = (
+                    rc.to_np(data_out)
+                    if isinstance(data_out, torch.Tensor)
+                    else data_out
+                )
+            return name
+
+        # Determine shape and create dataset collectively:
+        dset_shape = (
+            tuple(
+                divided[k][2] if (k in divided) else s for k, s in enumerate(data.shape)
+            )
+            if (shape is None)
+            else tuple(shape)
+        )
+        assert len(dset_shape) == data.ndim
+        dset = checkpoint.create_dataset(path, dset_shape, data.dtype)
+
+        # Determine local size and offset along each dimension:
+        offset: list[int] = []
+        local_sizes: list[int] = []
+        for k, s in enumerate(data.shape):
+            if k in divided:
+                i_start, i_stop, _ = divided[k]
+                expected = max(0, min(dset_shape[k], i_stop) - i_start)
+                if s and (s < expected):
+                    raise ValueError(
+                        f"Local slice size {s} along dim {k} is smaller than "
+                        f"expected {expected} for {path}."
+                    )
+                offset.append(min(i_start, dset_shape[k]))
+                local_sizes.append(min(s, expected))
+            else:
+                if all(data.shape) and (s < dset_shape[k]):
+                    raise ValueError(
+                        f"Local size {s} along dim {k} is smaller than "
+                        f"dataset size {dset_shape[k]} for {path}."
+                    )
+                offset.append(0)
+                local_sizes.append(min(s, dset_shape[k]))
+
+        # Write local slice:
+        data_out = data[tuple(slice(s) for s in local_sizes)]
+        checkpoint.write_slice(dset, tuple(offset), data_out)
         return name
 
-    def read(self, name: str, report: bool = True) -> torch.Tensor:
-        """Read entire dataset from `name`, reporting to log if `report`."""
+    def read(
+        self,
+        name: str,
+        report: bool = True,
+        *,
+        division: TaskDivision | Sequence[TaskDivision] | None = None,
+        sizes: Sequence[int] | Sequence[Sequence[int]] | None = None,
+        dim: int | Sequence[int] = 0,
+        shape: Sequence[int] | None = None,
+    ) -> torch.Tensor:
+        """Read full dataset or MPI slice from `name`, reporting to log if `report`.
+
+        When `division` or `sizes` is provided for axis/axes `dim`, read this
+        rank's slice along `dim`. Optional `shape` caps the maximum number of
+        elements read along each dimension (e.g., to handle extra/padded sizes).
+        """
         checkpoint, path = self.relative(name)
         assert checkpoint is not None
         assert path in checkpoint
         if report:
-            log.info(f"Loading {name}")
+            log.info(f"Loading {name or path.rsplit('/', 1)[-1]}")
         dset = checkpoint[path]
-        return rc.from_np(dset[...])
+        max_shape = (
+            dset.shape
+            if (shape is None)
+            else tuple(min(ds, sh) for ds, sh in zip(dset.shape, shape))
+        )
+        assert len(max_shape) == len(dset.shape)
+        divided = _parse_divisions(len(dset.shape), division, sizes, dim)
+        if not divided:
+            # Read full dataset on each process independently:
+            index = (
+                slice(None) if (shape is None) else tuple(slice(s) for s in max_shape)
+            )
+            return rc.from_np(dset[index])
+
+        # Read slices on each process independently:
+        offset: list[int] = []
+        local_sizes: list[int] = []
+        for k, max_s in enumerate(max_shape):
+            if k in divided:
+                i_start, i_stop, _ = divided[k]
+                offset.append(min(i_start, max_s))
+                local_sizes.append(max(0, min(max_s, i_stop) - i_start))
+            else:
+                offset.append(0)
+                local_sizes.append(max_s)
+        return checkpoint.read_slice(dset, tuple(offset), tuple(local_sizes))
 
     def read_np(self, name: str, report: bool = True) -> np.ndarray:
         """Read entire dataset from `name`, reporting to log if `report`."""
@@ -282,3 +391,53 @@ class CheckpointContext(NamedTuple):
 
     stage: str  #: Stage of calculation being checkpointed e.g. "geometry", "end"
     i_iter: int = 0  #: Iteration number of that stage
+
+
+def _parse_divisions(
+    ndim: int,
+    division: TaskDivision | Sequence[TaskDivision] | None,
+    sizes: Sequence[int] | Sequence[Sequence[int]] | None,
+    dim: int | Sequence[int],
+) -> dict[int, tuple[int, int, int]]:
+    """Resolve divided axis specs to `{axis: (i_start, i_stop, n_tot)}`."""
+    if (division is not None) and (sizes is not None):
+        raise ValueError("Specify at most one of 'division' and 'sizes'.")
+    if (division is None) and (sizes is None):
+        return {}
+
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    axes = [d % ndim for d in dims]
+    if len(set(axes)) != len(axes):
+        raise ValueError(f"Duplicate dimension in dim={dim!r}.")
+
+    if division is not None:
+        # Determine local slices and total sizes directly from TaskDivision objects:
+        divs = [division] if isinstance(division, TaskDivision) else list(division)
+        if len(divs) != len(axes):
+            raise ValueError(
+                f"Expected {len(axes)} divisions for dim={dim!r}, got {len(divs)}."
+            )
+        return {axis: (d.i_start, d.i_stop, d.n_tot) for axis, d in zip(axes, divs)}
+
+    # Compute local slices and total sizes from per-process sizes:
+    assert sizes is not None
+    sizes_list: Sequence[Sequence[int]] = (
+        [sizes]  # type: ignore[list-item]
+        if (not sizes or isinstance(sizes[0], (int, np.integer)))
+        else sizes  # type: ignore[assignment]
+    )
+    if len(sizes_list) != len(axes):
+        raise ValueError(
+            f"Expected {len(axes)} size sequences for dim={dim!r}, "
+            f"got {len(sizes_list)}."
+        )
+    divided: dict[int, tuple[int, int, int]] = {}
+    for axis, s_proc in zip(axes, sizes_list):
+        if len(s_proc) != rc.n_procs:
+            raise ValueError(
+                f"Expected {rc.n_procs} per-rank sizes, got {len(s_proc)}."
+            )
+        counts = [int(s) for s in s_proc]
+        i_start = sum(counts[: rc.i_proc])
+        divided[axis] = (i_start, i_start + counts[rc.i_proc], sum(counts))
+    return divided
