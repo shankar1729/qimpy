@@ -8,6 +8,8 @@ __all__ = [
     "Ions",
     "LocalPS",
     "Lowdin",
+    "Vdw",
+    "vdw",
 ]
 
 from . import symbols
@@ -16,3 +18,5 @@ from ._pseudopotential import Pseudopotential
 from ._ions import Ions
 from ._ions_update import LocalPS
 from ._lowdin import Lowdin
+from . import vdw
+from .vdw import Vdw

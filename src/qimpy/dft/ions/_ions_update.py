@@ -51,6 +51,8 @@ def update(self: ions.Ions, system: dft.System) -> None:
         return  # no contributions below if no ions!
     system.energy["Eewald"] = system.coulomb.ewald(self.positions, self.Z[self.types])
     system.energy["Epulay"] = _update_pulay(self, system.electrons.basis)
+    if self.vdw.enabled:
+        system.energy["EvdW"] = self.vdw(system)
 
     # Update ionic densities and potentials:
     _LocalTerms(self, system).update()
@@ -90,6 +92,8 @@ def accumulate_geometry_grad(self: ions.Ions, system: dft.System) -> None:
         self._projectors_grad(self.beta)
         _LocalTerms(self, system).update_grad()
         system.coulomb.ewald(self.positions, self.Z[self.types])
+        if self.vdw.enabled:
+            self.vdw(system)
         if system.lattice.requires_grad and self.dEtot_drho_basis:
             # Pulay stress:
             eye3 = torch.eye(3, device=rc.device)

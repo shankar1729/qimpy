@@ -121,6 +121,7 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         functional: str | None = None,
         plus_U: dict[str, float] | None = None,
         exact_exchange: dict[str, Any] | None = None,
+        vdw: dict[str, Any] | str | None = None,
         scf: dict[str, Any] | None = None,
         davidson: dict[str, Any] | None = None,
         k_path: dict[str, Any] | None = None,
@@ -184,7 +185,7 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
             lattice_cfg["compute_stress"] = True
         return System(
             lattice=lattice_cfg,
-            ions=dict(pseudopotentials=upf_file, coordinates=coords),
+            ions=dict(pseudopotentials=upf_file, coordinates=coords, vdw=vdw),
             symmetries=({} if sym_override is None else dict(override=sym_override)),
             electrons=electrons_cfg,
             process_grid_shape=process_grid_shape,
@@ -201,6 +202,13 @@ def system_Si(make_dft_system: Callable[..., System]) -> System:
 @pytest.fixture
 def system_Si_perturbed(make_dft_system: Callable[..., System]) -> System:
     return make_dft_system("Fd3m_diamond", delta=0.01, ultrasoft=True, ke_cutoff=10.0)
+
+
+@pytest.fixture
+def system_Si_vdw(make_dft_system: Callable[..., System]) -> System:
+    return make_dft_system(
+        "Fd3m_diamond", delta=0.01, ultrasoft=True, ke_cutoff=10.0, vdw="d2"
+    )
 
 
 @pytest.fixture

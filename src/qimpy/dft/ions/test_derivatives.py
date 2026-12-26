@@ -25,6 +25,7 @@ def _check_central_diff(
     [
         ("system_Si", True, False),
         ("system_Si_perturbed", True, True),
+        ("system_Si_vdw", True, True),
         ("system_Si_k_parallel_only", True, False),
         ("system_Si_mgga_U", True, True),
         ("system_Si_uspp_mgga", True, True),
@@ -37,6 +38,7 @@ def _check_central_diff(
     ids=[
         "Si",
         "Si_perturbed",
+        "Si_vdw",
         "Si_k_parallel_only",
         "Si_mgga_U",
         "Si_uspp_mgga",

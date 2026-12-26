@@ -12,6 +12,7 @@ from qimpy.symmetries import LabeledPositions
 from qimpy.grid import FieldH
 from . import Pseudopotential, _ions_projectors, _ions_atomic, _ions_update
 from ._augmentation import Augmentation
+from .vdw import Vdw
 
 
 class Ions(TreeNode):
@@ -42,6 +43,7 @@ class Ions(TreeNode):
     D_all: torch.Tensor  #: nonlocal pseudopotential matrix (all atoms)
     augmentation: Augmentation | None  #: ultrasoft augmentation (None if NC)
     dEtot_drho_basis: float  #: dE/d(basis function density) for Pulay correction
+    vdw: Vdw  #: Empirical dispersion correction (e.g., DFT-D2)
 
     _get_projectors = _ions_projectors.get_projectors
     _projectors_grad = _ions_projectors.projectors_grad
@@ -61,6 +63,7 @@ class Ions(TreeNode):
         fractional: bool = True,
         coordinates: list | None = None,
         pseudopotentials: str | list[str | None] = None,
+        vdw: Vdw | dict | str | None = None,
     ) -> None:
         """Initialize geometry and pseudopotentials.
 
@@ -96,6 +99,8 @@ class Ions(TreeNode):
             symbol of the element. The list of specified file names and
             templates is processed in order, and the first match for
             each element takes precedence.
+        vdw
+            :yaml:`Empirical dispersion correction model (e.g., 'd2').`
         """
         super().__init__()
         log.info("\n--- Initializing Ions ---")
@@ -125,6 +130,7 @@ class Ions(TreeNode):
         self.Z = torch.tensor([ps.Z for ps in self.pseudopotentials], device=rc.device)
         self.Z_tot = self.Z[self.types].sum().item()
         log.info(f"\nTotal ion charge, Z_tot: {self.Z_tot:g}")
+        self.add_child("vdw", Vdw, vdw, checkpoint_in, ions=self)
 
     @property
     def n_replicas(self) -> int:
