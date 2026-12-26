@@ -12,6 +12,8 @@ from qimpy.mpi import Waitable, globalreduce
 from qimpy.math import eighg, dagger
 from . import Wavefunction
 
+MAX_THRESHOLD = 1.0e-6  #: Upper bound on adaptive eigenvalue thresholds for stability
+
 
 class Davidson(TreeNode):
     """Davidson diagonalization of Hamiltonian in `electrons`."""
@@ -159,7 +161,9 @@ class Davidson(TreeNode):
             helper or ((n_iterations is None) and (eig_threshold is None))
         )
         n_iterations = n_iterations if n_iterations else self.n_iterations
-        eig_threshold = eig_threshold if eig_threshold else self.eig_threshold
+        eig_threshold = (
+            min(eig_threshold, MAX_THRESHOLD) if eig_threshold else self.eig_threshold
+        )
         n_eigs_target = el.fillings.n_bands_min if inner_loop else n_bands
 
         # Initialize subspace:

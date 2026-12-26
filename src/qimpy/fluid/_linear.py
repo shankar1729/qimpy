@@ -52,7 +52,7 @@ class Linear(LinearSolve[FieldH]):
         coulomb: Coulomb,
         checkpoint_in: CheckpointPath = CheckpointPath(),
         n_iterations: int = 100,
-        threshold: float = 1e-8,
+        threshold: float = 1e-10,
         epsilon_0: float | None = None,
         screening_length: float | None = None,
         solvent: str = "",

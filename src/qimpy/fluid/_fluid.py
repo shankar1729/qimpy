@@ -67,7 +67,7 @@ class Fluid(TreeNode):
         self.add_child_one_of(
             "model",
             checkpoint_in,
-            ChildOptions("null", Null, None),
+            ChildOptions("null", Null, None, grid=grid),
             ChildOptions(
                 "linear",
                 Linear,
@@ -122,11 +122,17 @@ class Fluid(TreeNode):
 class Null(TreeNode):
     """No solvation model."""
 
-    def __init__(self, *, checkpoint_in=None):
-        super().__init__()
+    grid: Grid
+    energy: Energy
+    screening_length: float | None = None
 
-    def calculate(self, n_tilde: FieldH, rho_tilde: FieldH) -> float:
-        return 0.0
+    def __init__(self, *, checkpoint_in=None, grid: Grid):
+        super().__init__()
+        self.grid = grid
+        self.energy = Energy()
+
+    def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
+        pass
 
 
 class FluidTerm:

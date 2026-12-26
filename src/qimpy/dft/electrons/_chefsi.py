@@ -7,7 +7,7 @@ from qimpy import dft
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.mpi import globalreduce
 from qimpy.math import eighg
-from ._davidson import Davidson
+from ._davidson import Davidson, MAX_THRESHOLD
 
 
 class CheFSI(Davidson):
@@ -91,7 +91,9 @@ class CheFSI(Davidson):
             helper or ((n_iterations is None) and (eig_threshold is None))
         )
         n_iterations = n_iterations if n_iterations else self.n_iterations
-        eig_threshold = eig_threshold if eig_threshold else self.eig_threshold
+        eig_threshold = (
+            min(eig_threshold, MAX_THRESHOLD) if eig_threshold else self.eig_threshold
+        )
         if el.deig_max > self.init_threshold:
             # Get initial wavefunctions and energies from Davidson:
             self._line_prefix = "ChefSI_init"

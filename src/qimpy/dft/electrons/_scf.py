@@ -170,7 +170,12 @@ class SCF(Pulay["Variable"]):
         Gsq = ((iG @ grid.lattice.Gbasis.T) ** 2).sum(dim=-1)
         # --- regularize Gsq by q_kappa or min(G!=0) as appropriate
         Gsq_min = globalreduce.min(Gsq[Gsq > 0.0], self.group)
-        q_kappa_sq = 0.0 if (self.q_kappa is None) else (self.q_kappa**2)
+        q_kappa = self.q_kappa
+        if q_kappa is None and (
+            (lambda_d := self.system.fluid.model.screening_length) is not None
+        ):
+            q_kappa = 1 / lambda_d
+        q_kappa_sq = 0.0 if (q_kappa is None) else (q_kappa**2)
         Gsq_reg = (Gsq + q_kappa_sq) if q_kappa_sq else torch.clamp(Gsq, min=Gsq_min)
         # --- compute kernels
         q_kerker_sq = self.q_kerker**2
@@ -232,7 +237,7 @@ class SCF(Pulay["Variable"]):
     def cycle(self, dEprev: float) -> torch.Tensor:
         electrons = self.system.electrons
         eig_prev = electrons.eig[..., : electrons.fillings.n_bands]
-        eig_threshold_inner = min(1e-6, 0.1 * abs(dEprev))
+        eig_threshold_inner = 0.01 * max(abs(dEprev), self.energy_threshold)
         electrons.diagonalize(
             n_iterations=self.n_eig_steps, eig_threshold=eig_threshold_inner
         )
