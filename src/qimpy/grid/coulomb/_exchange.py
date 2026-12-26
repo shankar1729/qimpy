@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Literal, TypeVar, get_args
+from typing import Any, Literal, get_args
 from collections.abc import Sequence
 import math
 
@@ -8,7 +8,7 @@ from scipy.special import expi
 import torch
 
 from qimpy import rc
-from qimpy.grid import Embedder, FieldC, FieldG, FieldH, FieldR, Grid
+from qimpy.grid import Embedder, FieldC, FieldG, FieldH, FieldR, FieldType, Grid
 from qimpy.lattice import Lattice
 from qimpy.math import special
 from ._cached import KernelCached
@@ -24,8 +24,6 @@ Regularization = Literal[
     "probe-charge-ewald",
     "none",
 ]
-
-FieldType = TypeVar("FieldType", FieldR, FieldC, FieldH, FieldG)
 
 _AUX_LEG_X, _AUX_LEG_W = np.polynomial.legendre.leggauss(15)
 
