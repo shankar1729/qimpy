@@ -87,17 +87,39 @@ class Checkpoint(h5py.File):
         assert len(offset) == len(dset.shape)
         arr = rc.to_np(data) if isinstance(data, torch.Tensor) else data
         if self.write_from_head:
-            # TODO: improve/bypass this logic to not use object communication
-            payloads = rc.comm.gather((tuple(offset), arr), root=0)
+            # Collect offset and size metadata from all processes on head:
+            ndim = len(dset.shape)
+            meta = np.array([*offset, *arr.shape], dtype=np.int64)
+            all_meta = (
+                np.empty((rc.n_procs, 2 * ndim), dtype=np.int64) if rc.is_head else None
+            )
+            rc.comm.Gather(meta, all_meta, root=0)
+
             if rc.is_head:
-                for off, payload in payloads:
-                    if payload.size:
-                        dset[
-                            tuple(
-                                slice(off[i], off[i] + s)
-                                for i, s in enumerate(payload.shape)
-                            )
-                        ] = payload
+                assert all_meta is not None
+                # Write head's own data:
+                if arr.size:
+                    index = tuple(
+                        slice(offset[k], offset[k] + s) for k, s in enumerate(arr.shape)
+                    )
+                    dset[index] = arr
+
+                # Recv and write data from non-head processes:
+                for i_proc in range(1, rc.n_procs):
+                    off_i = all_meta[i_proc, :ndim]
+                    shape_i = tuple(int(s) for s in all_meta[i_proc, ndim:])
+                    if int(np.prod(shape_i)):
+                        buf = np.empty(shape_i, dtype=dset.dtype)
+                        rc.comm.Recv(buf, source=i_proc, tag=i_proc)
+                        index = tuple(
+                            slice(int(o), int(o) + s) for o, s in zip(off_i, shape_i)
+                        )
+                        dset[index] = buf
+            elif arr.size:
+                # Send data to head for writing:
+                rc.comm.Send(
+                    np.ascontiguousarray(arr, dtype=dset.dtype), dest=0, tag=rc.i_proc
+                )
             return
         if arr.size:
             index = tuple(

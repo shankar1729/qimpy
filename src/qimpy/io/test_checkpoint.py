@@ -43,7 +43,7 @@ def test_checkpoint_path_read_write(tmp_path: Path) -> None:
             None, div_a.i_start : div_a.i_stop, div_b.i_start : div_b.i_start + b_valid
         ]
 
-    # Per-rank explicit sizes list:
+    # Per-rank explicit sizes list (with an empty rank when n_procs > 1):
     counts = [i + 1 for i in range(rc.n_procs)]
     off_sz = sum(counts[: rc.i_proc])
     n_tot_sz = sum(counts)
@@ -51,6 +51,20 @@ def test_checkpoint_path_read_write(tmp_path: Path) -> None:
         3, n_tot_sz
     )
     local_sz = data_sz[:, off_sz : off_sz + counts[rc.i_proc]]
+
+    counts_int = [
+        0 if (i == rc.n_procs - 1 and rc.n_procs > 1) else 2 for i in range(rc.n_procs)
+    ]
+    off_int = sum(counts_int[: rc.i_proc])
+    data_int = torch.arange(sum(counts_int), dtype=torch.long, device=rc.device)
+    local_int = data_int[off_int : off_int + counts_int[rc.i_proc]]
+
+    counts_int = [
+        0 if (i == rc.n_procs - 1 and rc.n_procs > 1) else 2 for i in range(rc.n_procs)
+    ]
+    off_int = sum(counts_int[: rc.i_proc])
+    data_int = torch.arange(sum(counts_int), dtype=torch.long, device=rc.device)
+    local_int = data_int[off_int : off_int + counts_int[rc.i_proc]]
 
     with Checkpoint(cp_file, writable=True, rotate=False) as cp:
         root = CheckpointPath(cp)
@@ -65,6 +79,7 @@ def test_checkpoint_path_read_write(tmp_path: Path) -> None:
             shape=(2, div_a.n_tot, n_b_unpadded),
         )
         root.write("by_sizes", local_sz, sizes=counts, dim=-1)
+        root.write("int_empty", local_int, sizes=counts_int, dim=0)
 
         with pytest.raises(ValueError, match="at most one"):
             root.write("bad", local_1d, division=div0, sizes=counts)
@@ -92,4 +107,5 @@ def test_checkpoint_path_read_write(tmp_path: Path) -> None:
 
         in_sz = root.read("by_sizes", sizes=counts, dim=-1)
         assert torch.allclose(in_sz, local_sz)
+        assert torch.equal(root.read("int_empty", sizes=counts_int, dim=0), local_int)
         assert np.array(cp["div_2d"]).shape == (2, div_a.n_tot, n_b_unpadded)

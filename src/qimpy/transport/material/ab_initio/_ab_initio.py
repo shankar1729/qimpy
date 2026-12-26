@@ -316,10 +316,7 @@ class AbInitio(Material):
         """Read quantities that transform as a vector with rotations from data_file
         (stored as attribute).
         The second index is assumed to be the Cartesian index."""
-        dset = data_file.attrs[name]
-        offset = (self.k_division.i_start,) + (0,) * (len(dset.shape) - 1)
-        size = (self.nk_mine,) + dset.shape[1:]
-        result = data_file.read_slice(dset, offset, size)
+        result = rc.from_np(data_file.attrs[name][self.k_division.mine])
         if self.rotation is not None:
             result = torch.einsum(
                 "ij, kj... -> ki...", self.rotation.to(result.dtype), result
