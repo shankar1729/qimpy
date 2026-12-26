@@ -61,12 +61,13 @@ class EwaldPeriodic:
             1.0 / 6
         )
 
-        # Create real and reciprocal space meshes:
+        # Create 3D-periodic real and reciprocal space meshes (even when used via EwaldEmbed):
+        periodic_all = (True, True, True)
         self.iR = get_mesh(
             self.sigma,
             lattice.Rbasis,
             lattice.Gbasis,
-            lattice.periodic,
+            periodic_all,
             include_margin=True,
             exclude_zero=False,
         )
@@ -74,7 +75,7 @@ class EwaldPeriodic:
             1.0 / self.sigma,  # flip sigma <-> 1/sigma for reciprocal
             lattice.Gbasis,  # flip R <-> G for reciprocal
             lattice.Rbasis,  # flip R <-> G for reciprocal
-            lattice.periodic,
+            periodic_all,
             include_margin=False,
             exclude_zero=True,
         )

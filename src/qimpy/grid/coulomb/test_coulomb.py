@@ -8,6 +8,7 @@ from qimpy.io import log_config
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from qimpy.grid import Grid, FieldR
+from qimpy.conftest import check_derivative
 from . import Coulomb
 from ._coulomb import KernelEmbed
 from .conftest import (
@@ -47,23 +48,72 @@ def _embed_gaussian(grid: Grid, pos: torch.Tensor, w: float = 0.35) -> torch.Ten
 
 
 @pytest.mark.mpi_skip
+@pytest.mark.parametrize("fluid_mode", [False, True], ids=["truncated", "fluid"])
 @pytest.mark.parametrize(
     "periodic",
     [(True, True, False), (False, False, True), (False, False, False)],
     ids=["slab", "wire", "isolated"],
 )
-def test_embed_kernel_ewald_consistency(periodic: tuple[bool, bool, bool]) -> None:
+def test_embed_kernel_ewald_consistency(
+    periodic: tuple[bool, bool, bool], fluid_mode: bool
+) -> None:
     """Verify KernelEmbed energy matches Ewald for localized Gaussians."""
     lattice = _embed_test_lattice(periodic)
     shape = tuple(32 if p else 40 for p in periodic)
     grid = Grid(
         lattice=lattice, symmetries=Symmetries(lattice=lattice), shape=shape, group=None
     )
-    coul = Coulomb(grid=grid, embed=True)
+    coul = Coulomb(grid=grid, embed=True, initialize=False)
+    coul.initialize_kernels(fluid_mode=fluid_mode)
     assert isinstance(coul.kernel, KernelEmbed)
-    assert coul.kernel.G0_correction == 0.0
+    if fluid_mode:
+        assert coul.kernel.G0_correction < 0.0
+    else:
+        assert coul.kernel.G0_correction == 0.0
     check_kernel_ewald_consistency(
         grid, [-0.12, 0.02, -0.08], [0.14, -0.05, 0.10], 0.35, [coul], tol=1e-7
+    )
+
+
+@pytest.mark.mpi_skip
+@pytest.mark.parametrize(
+    "periodic",
+    [(True, True, False), (False, False, True), (False, False, False)],
+    ids=["slab", "wire", "isolated"],
+)
+def test_embed_fluid_ewald(periodic: tuple[bool, bool, bool]) -> None:
+    """Verify EwaldEmbed forces and sigma-invariance in fluid mode."""
+    lattice = _embed_test_lattice(periodic)
+    shape = tuple(16 if p else 20 for p in periodic)
+    grid = Grid(
+        lattice=lattice, symmetries=Symmetries(lattice=lattice), shape=shape, group=None
+    )
+    coul = Coulomb(grid=grid, n_ions=2, embed=True, initialize=False)
+    coul.initialize_kernels(fluid_mode=True)
+    pos = torch.tensor(
+        [[-0.12, 0.02, -0.08], [0.14, -0.05, 0.10]],
+        dtype=torch.double,
+        device=rc.device,
+        requires_grad=True,
+    )
+    pos.grad = torch.zeros_like(pos)
+    Z = torch.tensor([1.5, -0.8], dtype=torch.double, device=rc.device)
+    E = float(coul.ewald(pos, Z))
+    # Energy must be independent of Ewald width (controlled by n_ions):
+    coul_alt = Coulomb(grid=grid, n_ions=20, embed=True, initialize=False)
+    coul_alt.initialize_kernels(fluid_mode=True)
+    assert abs(E - float(coul_alt.ewald(pos.detach(), Z))) < 1e-12
+    # Check forces against 4th-order finite differences:
+    rng = torch.Generator(device=rc.device).manual_seed(42)
+    dx = torch.empty_like(pos).normal_(generator=rng)
+    dE_a = float((pos.grad.detach() * dx).sum())
+    check_derivative(
+        lambda delta: coul.ewald(pos.detach() + delta, Z),
+        dx,
+        1e-4,
+        dE_a,
+        rtol=1e-10,
+        atol=1e-10,
     )
 
 
