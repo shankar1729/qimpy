@@ -294,15 +294,23 @@ def test_gaussian_pong(
     log.info(f"Relative error rates: {errors} (max: {errors.max():.2g})")
 
 
-def test_geometry_rho_checkpoint(tmp_path: Path) -> None:
-    """Verify `save_rho` write and reload under 2D `(r, k)` `ProcessGrid` splits."""
+@pytest.mark.parametrize(
+    "mesh_kwargs",
+    [
+        dict(line=dict(L=1.0, N=7)),
+        dict(rect=dict(Lx=3.0, Ly=2.0, Nx=4, Ny=3, contacts={})),
+    ],
+    ids=["line", "rect"],
+)
+def test_geometry_rho_checkpoint(tmp_path: Path, mesh_kwargs: dict) -> None:
+    """Verify `save_rho` write, reload, and cell-permutation redistribution."""
     shared = rc.comm.bcast(str(tmp_path), root=0) if rc.n_procs > 1 else str(tmp_path)
     if rc.n_procs > 1:
         rc.comm.Barrier()
     cp_file = str(Path(shared) / "transport_rho.h5")
 
     grid_save = (2, 2) if rc.n_procs == 4 else (-1, 1)
-    grid_load = (1, 4) if rc.n_procs == 4 else (-1, 1)
+    load_grids = [(1, 4), (4, 1)] if rc.n_procs == 4 else [(-1, 1)]
     pg_save = ProcessGrid("rk", grid_save)
     mat_kwargs = dict(
         lattice=dict(vectors=[[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 10.0]]),
@@ -312,22 +320,26 @@ def test_geometry_rho_checkpoint(tmp_path: Path) -> None:
         T=0.2,
     )
     material = SingleBand(**mat_kwargs, process_grid=pg_save)
-    mesh_kwargs = dict(line=dict(L=1.0, N=7))
     geom_kwargs = dict(mesh=mesh_kwargs, contacts={}, save_rho=True)
     geometry = Geometry(**geom_kwargs, material=material, process_grid=pg_save)
 
+    def make_rho_expected(geom: Geometry, k_div) -> torch.Tensor:
+        mesh = geom.mesh
+        c_div = mesh.cell_division
+        centroids = mesh.vertices[mesh.cells[c_div.mine, :-1]].mean(axis=1)
+        weights = np.array([1.0, 17.0])[: centroids.shape[1]]
+        cell_vals = rc.from_np(centroids @ weights)[:, None]
+        n_bands_sq = geom.material.n_bands**2
+        k_cols = torch.arange(
+            k_div.i_start * n_bands_sq,
+            k_div.i_stop * n_bands_sq,
+            dtype=torch.double,
+            device=rc.device,
+        )[None, :]
+        return cell_vals + 100.0 * k_cols
+
     cell_div = geometry.mesh.cell_division
-    k_div = material.k_division
-    n_bands_sq = material.n_bands**2
-    rho_ref = torch.arange(
-        cell_div.n_tot * k_div.n_tot * n_bands_sq,
-        dtype=torch.double,
-        device=rc.device,
-    ).reshape(cell_div.n_tot, k_div.n_tot * n_bands_sq)
-    k_cols = slice(k_div.i_start * n_bands_sq, k_div.i_stop * n_bands_sq)
-    geometry.rho[: cell_div.n_mine] = rho_ref[
-        cell_div.i_start : cell_div.i_stop, k_cols
-    ]
+    geometry.rho[: cell_div.n_mine] = make_rho_expected(geometry, material.k_division)
     geometry.update_probes(0, 0.0)
     geometry.update_observables(0, 0.0)
 
@@ -337,22 +349,38 @@ def test_geometry_rho_checkpoint(tmp_path: Path) -> None:
         rc.comm.Barrier()
 
     with Checkpoint(cp_file) as cp:
-        assert tuple(cp["rho"].shape) == (cell_div.n_tot, k_div.n_tot, n_bands_sq)
-        pg_load = ProcessGrid("rk", grid_load)
-        mat_reload = SingleBand(**mat_kwargs, process_grid=pg_load)
-        reloaded = Geometry(
-            **geom_kwargs,
-            material=mat_reload,
-            process_grid=pg_load,
-            checkpoint_in=CheckpointPath(cp),
+        assert tuple(cp["rho"].shape) == (
+            cell_div.n_tot,
+            material.k_division.n_tot,
+            material.n_bands**2,
         )
-        c_div_l = reloaded.mesh.cell_division
-        k_div_l = mat_reload.k_division
-        k_cols_l = slice(k_div_l.i_start * n_bands_sq, k_div_l.i_stop * n_bands_sq)
-        assert torch.equal(
-            reloaded.rho[: c_div_l.n_mine],
-            rho_ref[c_div_l.i_start : c_div_l.i_stop, k_cols_l],
-        )
+        for grid_load in load_grids:
+            pg_load = ProcessGrid("rk", grid_load)
+            mat_reload = SingleBand(**mat_kwargs, process_grid=pg_load)
+            reloaded = Geometry(
+                **geom_kwargs,
+                material=mat_reload,
+                process_grid=pg_load,
+                checkpoint_in=CheckpointPath(cp),
+            )
+            assert torch.equal(
+                reloaded.rho[: reloaded.mesh.cell_division.n_mine],
+                make_rho_expected(reloaded, mat_reload.k_division),
+            )
+
+        # Verify passing an already-constructed Mesh alongside checkpoint rho asserts:
+        pg_ext = ProcessGrid("rk", load_grids[-1])
+        mat_ext = SingleBand(**mat_kwargs, process_grid=pg_ext)
+        fresh_mesh = Mesh(**mesh_kwargs, group=pg_ext.get_group("r"))
+        with pytest.raises(AssertionError):
+            Geometry(
+                mesh=fresh_mesh,
+                contacts={},
+                save_rho=True,
+                material=mat_ext,
+                process_grid=pg_ext,
+                checkpoint_in=CheckpointPath(cp),
+            )
 
 
 def main():

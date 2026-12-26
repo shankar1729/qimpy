@@ -22,6 +22,7 @@ class Mesh(TreeNode):
     boundary_faces: np.ndarray  #: sorted vertex indices, ID of boundary faces (Nb, d+1)
     boundary_names: list[str]  #: names of boundary regions (for face IDs >= 0)
     cell_permutation: np.ndarray | None  #: Reordering of cells relative to the source
+    reload_permutation: np.ndarray | None  #: Incremental permutation from checkpoint
     fields: dict[str, torch.Tensor]  #: Spatial variation / sweep of material parameters
 
     # Calculated members:
@@ -61,6 +62,7 @@ class Mesh(TreeNode):
         """
         super().__init__()
         self.cell_permutation = None
+        self.reload_permutation = None
         self.fields = {}
         self.add_child_one_of(
             "source",
@@ -80,7 +82,9 @@ class Mesh(TreeNode):
             self.load(checkpoint_in)
 
         self._initialize_face_maps()
-        self.cell_division = self._partition_cells(group)
+        self.cell_division = self._partition_cells(
+            group, from_checkpoint=bool(checkpoint_in)
+        )
         self.face_division = FaceDivision(self.face_map, self.cell_division)
 
     def load(self, cp: CheckpointPath) -> None:
@@ -120,7 +124,9 @@ class Mesh(TreeNode):
     def dimension(self) -> int:
         return self.cells.shape[1] - 2  # cells coontain d + 1 vertices, 1 region index
 
-    def _partition_cells(self, group: dist.ProcessGroup | None) -> CellDivision:
+    def _partition_cells(
+        self, group: dist.ProcessGroup | None, *, from_checkpoint: bool = False
+    ) -> CellDivision:
         """Optimally partition the mesh cells for communication over `group`.
         This reorders `cells` such that contiguous ranges of cells can be owned by
         each process within `group`, and returns a `CellDivision` instance to
@@ -160,6 +166,10 @@ class Mesh(TreeNode):
             self.cell_permutation = permutation
         else:
             self.cell_permutation = self.cell_permutation[permutation]
+        if from_checkpoint and not np.array_equal(
+            permutation, np.arange(len(permutation))
+        ):
+            self.reload_permutation = permutation
 
         # Remap cell indices in face_map, and keep it sorted by cell indices:
         inv_permutation = np.full(len(permutation) + 1, -1)  # last entry maps -1 to -1
@@ -389,6 +399,36 @@ class CellDivision(TaskDivisionCustom):
             recv_buf, send_buf, self._recv_counts, self._send_counts, group=self.group
         )
         rho[self._recv_index] = recv_buf
+
+    def permute(self, data: torch.Tensor, permutation: np.ndarray) -> torch.Tensor:
+        """Redistribute owned rows of `data` from `permutation` source order."""
+        if self.n_procs == 1:
+            return data[rc.from_np(permutation)]
+        inv_perm = np.empty(self.n_tot, dtype=int)
+        inv_perm[permutation] = np.arange(self.n_tot)
+
+        # Group rows to send by destination rank (ascending target global cell):
+        dst_global = inv_perm[self.mine]
+        send_order = np.argsort(dst_global)
+        dst_ranks = np.searchsorted(
+            self.n_prev[1:], dst_global[send_order], side="right"
+        )
+        send_counts = np.bincount(dst_ranks, minlength=self.n_procs).tolist()
+        send_buf = data[rc.from_np(send_order)].contiguous()
+
+        # Receive into rows ordered by current global cell within each source rank:
+        src_ranks = np.searchsorted(
+            self.n_prev[1:], permutation[self.mine], side="right"
+        )
+        recv_counts = np.bincount(src_ranks, minlength=self.n_procs).tolist()
+        recv_order = np.argsort(src_ranks, kind="stable")
+        recv_buf = torch.empty_like(data)
+        dist.all_to_all_single(
+            recv_buf, send_buf, recv_counts, send_counts, group=self.group
+        )
+        out = torch.empty_like(data)
+        out[rc.from_np(recv_order)] = recv_buf
+        return out
 
 
 class FaceDivision(TaskDivisionCustom):

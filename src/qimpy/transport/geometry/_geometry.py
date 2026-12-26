@@ -205,10 +205,16 @@ class Geometry(TreeNode):
         n_cells_padded = len(cell_division.global_index)
         self.rho = material.rho0.flatten()[None, :].repeat(n_cells_padded, 1)
         if checkpoint_in and checkpoint_in.member("rho"):
+            assert not isinstance(mesh, Mesh) and checkpoint_in.member(
+                "mesh"
+            ), "Mesh must be loaded from checkpoint when restoring rho."
             k_div = material.k_division
-            self.rho[: cell_division.n_mine] = checkpoint_in.read(
+            rho_in = checkpoint_in.read(
                 "rho", division=(cell_division, k_div), dim=(0, 1)
             ).flatten(1, 2)
+            if (perm := self.mesh.reload_permutation) is not None:
+                rho_in = cell_division.permute(rho_in, perm)
+            self.rho[: cell_division.n_mine] = rho_in
         self.stash = Stash()
         self.stash_probe = Stash()  # coarse-grained, more frequent version
         self.material.initialize_fields(
