@@ -14,7 +14,7 @@ from qimpy.io import CheckpointPath
 from .._solvent_properties import (
     CAVITATION_PROPERTIES,
     DEFAULT_TEMPERATURE,
-    set_solvent_properties,
+    set_component_properties,
 )
 from .._nonlocal import (
     accumulate_sf_forces,
@@ -46,7 +46,7 @@ class CANDLE(TreeNode):
     R_vdw: float  #: solvent vdW radius [a0]
     P_vap: float  #: solvent vapor pressure [Eh/a0^3]
     sigma_bulk: float  #: bulk liquid surface tension [Eh/a0^2]
-    T: float  #: temperature [Eh]
+    T: float  #: temperature [Eh] (set internally by Linear)
     sigma_vdw: float  #: Gaussian width of unified solvent density [a0]
     zero_nyquist: bool  #: whether to zero Nyquist frequencies in gradient/divergence
 
@@ -96,13 +96,11 @@ class CANDLE(TreeNode):
             :yaml:`Solvent vapor pressure (in atomic units).`
         sigma_bulk
             :yaml:`Bulk solvent surface tension (in Eh/a0^2).`
-        T
-            :yaml:`Temperature (in Hartree).`
         zero_nyquist
             :yaml:`Whether to zero Nyquist frequencies in gradient/divergence.`
         """
         super().__init__()
-        set_solvent_properties(
+        set_component_properties(
             solvent,
             CANDLE_PARAMS,
             dict(
@@ -115,7 +113,7 @@ class CANDLE(TreeNode):
             ),
             self,
         )
-        set_solvent_properties(
+        set_component_properties(
             solvent,
             CAVITATION_PROPERTIES,
             dict(N_bulk=N_bulk, R_vdw=R_vdw, P_vap=P_vap, sigma_bulk=sigma_bulk),

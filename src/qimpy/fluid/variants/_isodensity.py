@@ -8,7 +8,7 @@ import numpy as np
 from qimpy import TreeNode, Energy
 from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from qimpy.grid import FieldR
-from .._solvent_properties import set_solvent_properties
+from .._solvent_properties import set_component_properties
 
 
 class LA12(TreeNode):
@@ -33,7 +33,7 @@ class LA12(TreeNode):
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
         super().__init__()
-        set_solvent_properties(solvent, LA12_PARAMS, dict(nc=nc, sigma=sigma), self)
+        set_component_properties(solvent, LA12_PARAMS, dict(nc=nc, sigma=sigma), self)
 
     def update_shape(self, n_in: FieldR, **_kwargs: Any) -> None:
         n = n_in.data[0]
@@ -96,7 +96,7 @@ class GLSSA13(TreeNode):
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
         super().__init__()
-        set_solvent_properties(
+        set_component_properties(
             solvent,
             GLSSA13_LINEAR_PARAMS if linear else GLSSA13_NONLINEAR_PARAMS,
             dict(nc=nc, sigma=sigma, cavity_tension=cavity_tension),
@@ -233,7 +233,7 @@ class SCCS(TreeNode):
                 f"{parameterization=} not supported for SCCS. "
                 f"Available options: {', '.join(SCCS_PARAMS.keys())}"
             )
-        set_solvent_properties(
+        set_component_properties(
             solvent,
             SCCS_PARAMS[parameterization],
             dict(

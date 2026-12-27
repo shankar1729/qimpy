@@ -1,6 +1,10 @@
-from typing import NamedTuple
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import math
+from typing import Any, NamedTuple
 
 from qimpy.io import Unit, InvalidInputException
+from qimpy.io._unit import UnitOrFloat
 
 
 class DielectricProperty(NamedTuple):
@@ -141,6 +145,16 @@ class IonProperty(NamedTuple):
     Rhs: float  #: Hard-sphere radius of ion (to set packing limit)
 
 
+@dataclass
+class FluidIon:
+    """Resolved fluid ion species with concentration and physical properties."""
+
+    name: str  #: Ion name (preset key or custom identifier)
+    concentration: float  #: Bulk ion number density [a0^-3]
+    Z: float  #: Ion charge [e]
+    Rhs: float  #: Hard-sphere radius [a0]
+
+
 ION_PROPERTIES: dict[str, IonProperty] = {
     "Na+": IonProperty(Z=+1.0, Rhs=0.986 * Unit.MAP["Angstrom"]),
     "K+": IonProperty(Z=+1.0, Rhs=1.433 * Unit.MAP["Angstrom"]),
@@ -150,32 +164,102 @@ ION_PROPERTIES: dict[str, IonProperty] = {
 }
 
 
-def set_solvent_properties(
-    solvent: str,
-    property_map: dict[str, NamedTuple],
-    specified_values: dict[str, float | None],
+def set_component_properties(
+    component: str,
+    property_map: Mapping[str, NamedTuple],
+    specified_values: dict[str, Any],
     model,
 ) -> None:
-    """Merge default and specified solvent properties/parameters.
-    Get default properties from `property_map` for `solvent`.
-    Replace them by any explicitly specified values from `specified_values`.
-    Ensure that every property has been set (if solvent is not specified)
-    and then set all of them as attrs of `model`."""
-    if solvent:
-        if solvent not in property_map:
-            raise InvalidInputException(
-                f"{solvent=} not parameterized for {model.__class__.__name__}."
-                f" Available options: {', '.join(property_map.keys())}"
-            )
-        defaults = property_map[solvent]
+    """Merge default and specified component properties from `property_map`.
+    Get default properties from `property_map` for `component` if present,
+    replace them by any explicitly specified values from `specified_values`,
+    ensure every property is resolved, and set them as attrs of `model`."""
+    if component in property_map:
+        defaults = property_map[component]
         for key, value in specified_values.items():
             if value is None:
                 specified_values[key] = getattr(defaults, key)
 
     for key, value in specified_values.items():
         if value is None:
+            if component:
+                raise InvalidInputException(
+                    f"{component=} not parameterized for {model.__class__.__name__}."
+                    f" Available options: {', '.join(property_map.keys())}"
+                )
             raise InvalidInputException(
                 f"{key} must be specified explicitly for {model.__class__.__name__}"
-                " when solvent is not specified."
+                " when component is not specified."
             )
         setattr(model, key, value)
+
+
+def _resolve_single_ion(
+    name: str,
+    *,
+    concentration: UnitOrFloat | None = None,
+    Z: float | None = None,
+    Rhs: UnitOrFloat | None = None,
+) -> FluidIon:
+    """Resolve one ion entry from `ION_PROPERTIES` with optional overrides."""
+    if concentration is None:
+        raise InvalidInputException(
+            f"`concentration` must be specified for ion {name!r}."
+        )
+    conc = float(concentration)
+    if conc < 0.0:
+        raise InvalidInputException(
+            f"`concentration` for ion {name!r} must be non-negative."
+        )
+    rhs_val = None if (Rhs is None) else float(Rhs)
+
+    ion = FluidIon(name=name, concentration=conc, Z=0.0, Rhs=0.0)
+    set_component_properties(name, ION_PROPERTIES, dict(Z=Z, Rhs=rhs_val), ion)
+    ion.Z = float(ion.Z)
+    ion.Rhs = float(ion.Rhs)
+    if abs(ion.Z) <= 1e-12:
+        raise InvalidInputException(f"Ion {name!r} must have non-zero charge `Z`.")
+    if ion.Rhs < 0.0:
+        raise InvalidInputException(f"`Rhs` for ion {name!r} must be non-negative.")
+    return ion
+
+
+def resolve_ions(
+    ions: Mapping[str, UnitOrFloat | Mapping[str, Any] | FluidIon] | None,
+) -> list[FluidIon]:
+    """Resolve ion mapping into validated, charge-neutral `FluidIon` entries.
+
+    Each value in `ions` may be a scalar/`Unit` concentration (loading defaults
+    from `ION_PROPERTIES`), a parameter dict with `concentration` and optional
+    `Z`/`Rhs` overrides, or a `FluidIon` instance.
+    """
+    if not ions:
+        return []
+
+    resolved: list[FluidIon] = []
+    for name, spec in ions.items():
+        if isinstance(spec, FluidIon):
+            ion = _resolve_single_ion(
+                spec.name,
+                concentration=spec.concentration,
+                Z=spec.Z,
+                Rhs=spec.Rhs,
+            )
+        elif isinstance(spec, Mapping):
+            ion = _resolve_single_ion(name, **spec)
+        else:
+            ion = _resolve_single_ion(name, concentration=spec)
+        if ion.concentration > 0.0:
+            resolved.append(ion)
+
+    net_charge = sum(ion.concentration * ion.Z for ion in resolved)
+    if abs(net_charge) > 1e-12:
+        raise InvalidInputException(
+            f"Bulk fluid ions are not charge-neutral (net charge {net_charge:.3e} a0^-3)."
+        )
+    return resolved
+
+
+def calc_kappa_sq(ions: Sequence[FluidIon], T: float) -> float:
+    """Return bulk Debye screening factor ``4*pi * sum(N_i * Z_i**2) / T`` [a0^-2]."""
+    return (4.0 * math.pi / T) * sum(ion.concentration * (ion.Z**2) for ion in ions)

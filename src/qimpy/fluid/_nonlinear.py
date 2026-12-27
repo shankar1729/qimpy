@@ -1,7 +1,9 @@
 """Nonlinear Poisson-Boltzmann / saturating dielectric + steric ion solvation model."""
 
 from __future__ import annotations
+from collections.abc import Mapping
 import math
+from typing import Any
 
 import numpy as np
 from scipy import optimize
@@ -18,9 +20,10 @@ from qimpy.profiler import stopwatch
 from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
     DIELECTRIC_PROPERTIES,
-    ION_PROPERTIES,
-    IonProperty,
-    set_solvent_properties,
+    FluidIon,
+    calc_kappa_sq,
+    resolve_ions,
+    set_component_properties,
 )
 from . import variants
 from ._linear import Variant
@@ -44,7 +47,10 @@ class Nonlinear(Minimize[FieldH]):
     p_mol: float  #: Permanent molecular dipole moment [e*a0]
     N_bulk: float  #: Bulk solvent number density [a0^-3]
     T: float  #: Temperature [Eh]
-    screening_length: float | None  #: Bulk Debye screening length [a0] (or None)
+    ions: list[FluidIon]  #: Resolved bulk electrolyte ion species
+    screening_length: (
+        float | None
+    )  #: Derived bulk Debye screening length [a0] (or None)
     variant: Variant  #: Cavity shape and cavitation variant
     zero_nyquist: bool  #: Whether to zero Nyquist frequencies in Poisson operators
     energy: Energy  #: Solvation energy components
@@ -74,10 +80,7 @@ class Nonlinear(Minimize[FieldH]):
         p_mol: float | None = None,
         N_bulk: float | None = None,
         T: float = DEFAULT_TEMPERATURE,
-        ion_concentration: float | None = None,
-        screening_length: float | None = None,
-        cation: str | dict | IonProperty = "Na+",
-        anion: str | dict | IonProperty = "Cl-",
+        ions: Mapping[str, Any] | None = None,
         linear_dielectric: bool = False,
         linear_screening: bool = False,
         solvent: str = "",
@@ -104,7 +107,7 @@ class Nonlinear(Minimize[FieldH]):
         self.coulomb = coulomb
         self.T = float(T)
         self.zero_nyquist = zero_nyquist
-        set_solvent_properties(
+        set_component_properties(
             solvent,
             DIELECTRIC_PROPERTIES,
             dict(
@@ -124,15 +127,13 @@ class Nonlinear(Minimize[FieldH]):
             eps_inf=self.epsilon_inf,
         )
 
-        # Configure optional Z:Z symmetric-valence ionic screening:
+        # Configure optional ionic screening:
+        self.ions = resolve_ions(ions)
         self._screening, self.screening_length = _init_screening(
             linear=linear_screening,
             T=self.T,
             eps_bulk=self.epsilon_0,
-            ion_concentration=ion_concentration,
-            screening_length=screening_length,
-            cation=cation,
-            anion=anion,
+            ions=self.ions,
         )
 
         self.add_child_one_of(
@@ -531,13 +532,19 @@ class _ScreeningLookup:
         *,
         linear: bool,
         T: float,
-        N_ion: float,
-        Z_anion: float,
-        Vhs_plus: float,
-        Vhs_minus: float,
+        kappa_sq: float,
+        N_ion: float = 0.0,
+        Z_anion: float = -1.0,
+        Vhs_plus: float = 0.0,
+        Vhs_minus: float = 0.0,
     ) -> None:
         """Tabulate `1 / (1 + F_ion(V)/(N_ion*T))` over `V_mapped in [-1, 1]`."""
         self.linear = bool(linear)
+        self.kappa_sq = kappa_sq
+        if linear:
+            self.poly_coeff = None
+            return
+
         self.NT = N_ion * T
         self.Z_by_T = Z_anion / T
         # Bulk hard-sphere packing fractions for cation, anion, and total:
@@ -548,10 +555,6 @@ class _ScreeningLookup:
             raise InvalidInputException(
                 "Bulk ionic concentration exceeds hard-sphere packing limit."
             )
-
-        if linear:
-            self.poly_coeff = None
-            return
 
         def f_HS(x: float) -> tuple[float, float]:
             """Return hard-sphere excess free energy density per `NT` and derivative d/dx."""
@@ -621,9 +624,8 @@ class _ScreeningLookup:
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Return `(s * F, A_phi, F_shape)` using nonlinear lookup or linear limit."""
         if self.poly_coeff is None:  # exact linear Debye screening limit
-            V = self.Z_by_T * phi
-            F = self.NT * V * V
-            A_phi = (2.0 * self.NT * self.Z_by_T * s * V) if need_phi else None
+            F = (self.kappa_sq / (8.0 * math.pi)) * (phi * phi)
+            A_phi = ((self.kappa_sq / (4.0 * math.pi)) * s * phi) if need_phi else None
             return s * F, A_phi, (F if need_shape else None)
 
         return self._kernel(
@@ -638,65 +640,44 @@ class _ScreeningLookup:
         )
 
 
-def _resolve_ion(spec: str | dict | IonProperty, role: str) -> IonProperty:
-    """Resolve cation/anion preset name, dict override, or `IonProperty`."""
-    if isinstance(spec, IonProperty):
-        return spec
-    if isinstance(spec, dict):
-        return IonProperty(**spec)
-    if spec in ION_PROPERTIES:
-        return ION_PROPERTIES[spec]
-    raise InvalidInputException(
-        f"Unknown {role} ion {spec!r}. Available options: {', '.join(ION_PROPERTIES)}"
-    )
-
-
 def _init_screening(
     *,
     linear: bool,
     T: float,
     eps_bulk: float,
-    ion_concentration: float | None,
-    screening_length: float | None,
-    cation: str | dict | IonProperty,
-    anion: str | dict | IonProperty,
+    ions: list[FluidIon],
 ) -> tuple[_ScreeningLookup | None, float | None]:
-    """Validate Z:Z electrolyte inputs and initialize optional screening evaluator."""
-    # Resolve symmetric valence pair:
-    cat = _resolve_ion(cation, "cation")
-    an = _resolve_ion(anion, "anion")
+    """Initialize optional ionic screening evaluator and derive Debye length."""
+    if not ions:
+        return None, None
+
+    kappa_sq = calc_kappa_sq(ions, T)
+    if kappa_sq <= 0.0:
+        return None, None
+    resolved_length = math.sqrt(eps_bulk / kappa_sq)
+    if linear:
+        return _ScreeningLookup(linear=True, T=T, kappa_sq=kappa_sq), resolved_length
+
+    # Steric modified PB lookup requires a single symmetric Z:Z cation/anion pair:
+    cations = [ion for ion in ions if ion.Z > 0.0]
+    anions = [ion for ion in ions if ion.Z < 0.0]
+    if (len(cations) != 1) or (len(anions) != 1):
+        raise InvalidInputException(
+            "Nonlinear steric screening requires a single cation and anion pair "
+            "(or set `linear_screening=True`)."
+        )
+    cat, an = cations[0], anions[0]
     if abs(cat.Z + an.Z) > 1e-12:
         raise InvalidInputException(
             f"Nonlinear fluid requires charge-balanced Z:Z ions; got {cat.Z} and {an.Z}."
         )
-    Z_sq = an.Z * an.Z
-
-    # Convert between bulk molarity (`ion_concentration`) and Debye length (`screening_length`):
-    if (ion_concentration is not None) and (screening_length is not None):
-        raise InvalidInputException(
-            "Specify at most one of `ion_concentration` and `screening_length`."
-        )
-    if ion_concentration is not None:
-        N_ion = float(ion_concentration)
-        if N_ion == 0.0:
-            return None, None
-        if N_ion < 0.0:
-            raise InvalidInputException("`ion_concentration` must be non-negative.")
-        resolved_length = math.sqrt(T * eps_bulk / (8.0 * math.pi * N_ion * Z_sq))
-    elif screening_length is not None:
-        resolved_length = float(screening_length)
-        if resolved_length <= 0.0:
-            raise InvalidInputException("`screening_length` must be positive.")
-        N_ion = T * eps_bulk / (8.0 * math.pi * Z_sq * (resolved_length**2))
-    else:
-        return None, None
-
     Vhs_plus = (4.0 * math.pi / 3.0) * (cat.Rhs**3)
     Vhs_minus = (4.0 * math.pi / 3.0) * (an.Rhs**3)
     lookup = _ScreeningLookup(
-        linear=linear,
+        linear=False,
         T=T,
-        N_ion=N_ion,
+        kappa_sq=kappa_sq,
+        N_ion=cat.concentration,
         Z_anion=an.Z,
         Vhs_plus=Vhs_plus,
         Vhs_minus=Vhs_minus,

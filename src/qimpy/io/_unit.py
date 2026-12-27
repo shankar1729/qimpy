@@ -128,6 +128,8 @@ def _initialize_unit_map():
     )
 
     # Derived units with non-Python-identifier/unicode names:
+    Unit.MAP["M"] = mol / Unit.MAP["L"]
+    Unit.MAP["mol/L"] = mol / Unit.MAP["L"]
     Unit.MAP["kJ/mol"] = 1e3 * J / mol
     Unit.MAP["kcal/mol"] = 4.184e3 * J / mol  # thermochemical calorie definition
     Unit.MAP["cm^-1"] = h * c / (1e-2 * m)

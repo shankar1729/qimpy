@@ -1,4 +1,6 @@
 from __future__ import annotations
+from collections.abc import Mapping
+import math
 from typing import Any, Protocol
 
 import numpy as np
@@ -11,7 +13,14 @@ from qimpy.algorithms import LinearSolve
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from qimpy.profiler import stopwatch
-from ._solvent_properties import DIELECTRIC_PROPERTIES, set_solvent_properties
+from ._solvent_properties import (
+    DEFAULT_TEMPERATURE,
+    DIELECTRIC_PROPERTIES,
+    FluidIon,
+    calc_kappa_sq,
+    resolve_ions,
+    set_component_properties,
+)
 from . import variants
 
 
@@ -38,7 +47,11 @@ class Linear(LinearSolve[FieldH]):
     grid: Grid
     coulomb: Coulomb
     epsilon_0: float  #: bulk static dielectric constant
-    screening_length: float  #: fluid (Debye) screening length; None => no screening
+    T: float  #: fluid temperature [Eh]
+    ions: list[FluidIon]  #: resolved electrolyte ion species
+    screening_length: (
+        float | None
+    )  #: derived Debye screening length; None => no screening
     variant: Variant  #: variant of cavity shape and cavitation model
     zero_nyquist: bool  #: whether to zero Nyquist frequencies in Poisson equation
 
@@ -59,7 +72,8 @@ class Linear(LinearSolve[FieldH]):
         n_iterations: int = 100,
         threshold: float = 1e-10,
         epsilon_0: float | None = None,
-        screening_length: float | None = None,
+        T: float = DEFAULT_TEMPERATURE,
+        ions: Mapping[str, Any] | None = None,
         solvent: str = "",
         GLSSA13: dict | variants.GLSSA13 | None = None,
         LA12: dict | variants.LA12 | None = None,
@@ -77,14 +91,14 @@ class Linear(LinearSolve[FieldH]):
         )
         self.grid = grid
         self.coulomb = coulomb
-        self.screening_length = screening_length
-        set_solvent_properties(
+        self.T = float(T)
+        set_component_properties(
             solvent, DIELECTRIC_PROPERTIES, dict(epsilon_0=epsilon_0), self
         )
-        self.kappa_sq = (
-            self.epsilon_0 / screening_length**2
-            if screening_length is not None
-            else 0.0
+        self.ions = resolve_ions(ions)
+        self.kappa_sq = calc_kappa_sq(self.ions, self.T)
+        self.screening_length = (
+            math.sqrt(self.epsilon_0 / self.kappa_sq) if self.kappa_sq else None
         )
         self.add_child_one_of(
             "variant",
@@ -101,6 +115,7 @@ class Linear(LinearSolve[FieldH]):
                 variants.CANDLE,
                 CANDLE,
                 solvent=solvent,
+                T=self.T,
                 zero_nyquist=zero_nyquist,
             ),
             have_default=True,

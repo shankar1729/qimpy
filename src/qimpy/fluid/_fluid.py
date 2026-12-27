@@ -1,5 +1,6 @@
 from __future__ import annotations
-from typing import Protocol
+from collections.abc import Mapping
+from typing import Any, Protocol
 
 import qimpy
 from qimpy import TreeNode, Energy
@@ -8,6 +9,7 @@ from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from ._linear import Linear
 from ._nonlinear import Nonlinear
+from ._solvent_properties import DEFAULT_TEMPERATURE
 
 
 class Model(Protocol):
@@ -54,6 +56,8 @@ class Fluid(TreeNode):
         coulomb: Coulomb,
         checkpoint_in: CheckpointPath = CheckpointPath(),
         solvent: str = "",
+        T: float = DEFAULT_TEMPERATURE,
+        ions: Mapping[str, Any] | None = None,
         linear: dict | Linear | None = None,
         nonlinear: dict | Nonlinear | None = None,
     ) -> None:
@@ -64,6 +68,10 @@ class Fluid(TreeNode):
         ----------
         solvent
             :yaml:`Name of solvent to load default model parameters.`
+        T
+            :yaml:`Fluid temperature (in Hartree, e.g. 298 K).`
+        ions
+            :yaml:`Bulk electrolyte ion concentrations and optional overrides by ion name.`
         linear
             :yaml:`Linear-response solvation model.`
         nonlinear
@@ -74,27 +82,21 @@ class Fluid(TreeNode):
         self.coulomb = coulomb
         self.embedder = None
 
+        def _model_kwargs(child: Any) -> dict[str, Any]:
+            kwargs: dict[str, Any] = dict(grid=grid, coulomb=coulomb, solvent=solvent)
+            if not (isinstance(child, dict) and ("T" in child)):
+                kwargs["T"] = T
+            if not (isinstance(child, dict) and ("ions" in child)):
+                kwargs["ions"] = ions
+            return kwargs
+
         ChildOptions = TreeNode.ChildOptions
         self.add_child_one_of(
             "model",
             checkpoint_in,
             ChildOptions("null", Null, None, grid=grid),
-            ChildOptions(
-                "linear",
-                Linear,
-                linear,
-                grid=grid,
-                coulomb=coulomb,
-                solvent=solvent,
-            ),
-            ChildOptions(
-                "nonlinear",
-                Nonlinear,
-                nonlinear,
-                grid=grid,
-                coulomb=coulomb,
-                solvent=solvent,
-            ),
+            ChildOptions("linear", Linear, linear, **_model_kwargs(linear)),
+            ChildOptions("nonlinear", Nonlinear, nonlinear, **_model_kwargs(nonlinear)),
             have_default=True,
         )
         self.enabled = not isinstance(self.model, Null)

@@ -345,14 +345,15 @@ def system_H2O_fluid(test_pseudo_dir: Path) -> System:
 
 @pytest.fixture
 def system_H2O_isolated_fluid(test_pseudo_dir: Path) -> System:
+    conc = 1.0 * Unit.MAP["M"]
     return _make_H2O_system(
         test_pseudo_dir,
         periodic=(False, False, False),
         fluid=dict(
             solvent="H2O",
+            ions={"Na+": conc, "Cl-": conc},
             linear=dict(
                 threshold=1e-11,
-                screening_length=5.0,
                 GLSSA13=dict(),
             ),
         ),
@@ -362,14 +363,15 @@ def system_H2O_isolated_fluid(test_pseudo_dir: Path) -> System:
 
 @pytest.fixture
 def system_H2O_candle(test_pseudo_dir: Path) -> System:
+    conc = 1.0 * Unit.MAP["M"]
     return _make_H2O_system(
         test_pseudo_dir,
         periodic=(False, False, False),
         fluid=dict(
             solvent="H2O",
+            ions={"Na+": conc, "Cl-": conc},
             linear=dict(
                 threshold=1e-11,
-                screening_length=5.0,
                 CANDLE=dict(),
             ),
         ),
@@ -379,15 +381,16 @@ def system_H2O_candle(test_pseudo_dir: Path) -> System:
 
 @pytest.fixture
 def system_H2O_nonlinear(test_pseudo_dir: Path) -> System:
+    conc = 1.0 * Unit.MAP["M"]
     return _make_H2O_system(
         test_pseudo_dir,
         periodic=(False, False, False),
         fluid=dict(
             solvent="H2O",
+            ions={"Na+": conc, "Cl-": conc},
             nonlinear=dict(
                 energy_threshold=1e-11,
                 grad_threshold=1e-6,
-                ion_concentration=1.0 * Unit.MAP["mol"] / Unit.MAP["L"],
                 GLSSA13=dict(),
             ),
         ),

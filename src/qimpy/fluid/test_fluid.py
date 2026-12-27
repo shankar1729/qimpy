@@ -12,12 +12,18 @@ from qimpy.grid.coulomb import Coulomb
 from qimpy.io import InvalidInputException, Unit
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
-from . import Fluid, Nonlinear
+from . import Fluid, Linear, Nonlinear
 from .variants import CANDLE, GLSSA13, LA12, SCCS
 from .variants._isodensity import (
     GLSSA13_LINEAR_PARAMS,
     GLSSA13_NONLINEAR_PARAMS,
     SCCS_PARAMS,
+)
+from ._solvent_properties import (
+    DEFAULT_TEMPERATURE,
+    ION_PROPERTIES,
+    FluidIon,
+    resolve_ions,
 )
 
 
@@ -143,7 +149,14 @@ def test_variant_shape_and_energy_gradients(
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-5, atol=1e-10)
 
 
-_N_ION_1M = 1.0 * Unit.MAP["mol"] / Unit.MAP["L"]
+_N_ION_1M = 1.0 * Unit.MAP["M"]
+_IONS_1M_NACL: dict[str, Any] = {"Na+": _N_ION_1M, "Cl-": _N_ION_1M}
+_IONS_MIX: dict[str, Any] = {
+    "Na+": 0.6 * _N_ION_1M,
+    "K+": 0.4 * _N_ION_1M,
+    "Cl-": 0.5 * _N_ION_1M,
+    "ClO4-": 0.5 * _N_ION_1M,
+}
 
 _FLUID_GRADIENT_CASES: list[
     tuple[str, tuple[bool, bool, bool], dict[str, Any], dict[str, Any], float]
@@ -154,7 +167,7 @@ _FLUID_GRADIENT_CASES: list[
         "linear",
         (True, True, True),
         {},
-        dict(threshold=1e-12, GLSSA13={}, screening_length=5.0),
+        dict(threshold=1e-12, GLSSA13={}, ions=_IONS_1M_NACL),
         0.06,
     ),
     (
@@ -178,7 +191,7 @@ _FLUID_GRADIENT_CASES: list[
         dict(
             threshold=1e-12,
             SCCS=dict(parameterization="g09beta"),
-            screening_length=5.0,
+            ions=_IONS_1M_NACL,
         ),
         0.06,
     ),
@@ -204,7 +217,7 @@ _FLUID_GRADIENT_CASES: list[
         dict(
             threshold=1e-12,
             SCCS=dict(parameterization="g09beta"),
-            screening_length=5.0,
+            ions=_IONS_MIX,
         ),
         0.06,
     ),
@@ -215,7 +228,7 @@ _FLUID_GRADIENT_CASES: list[
         dict(
             threshold=1e-12,
             SCCS=dict(parameterization="g09beta"),
-            screening_length=5.0,
+            ions=_IONS_1M_NACL,
         ),
         0.06,
     ),
@@ -224,21 +237,21 @@ _FLUID_GRADIENT_CASES: list[
         "linear",
         (True, True, True),
         {},
-        dict(threshold=1e-12, CANDLE={}, screening_length=5.0),
+        dict(threshold=1e-12, CANDLE={}, ions=_IONS_MIX),
         0.06,
     ),
     (
         "linear",
         (False, False, False),
         {},
-        dict(threshold=1e-12, CANDLE={}, screening_length=5.0),
+        dict(threshold=1e-12, CANDLE={}, ions=_IONS_1M_NACL),
         0.06,
     ),
     (
         "linear",
         (True, True, False),
         dict(embed=True),
-        dict(threshold=1e-12, CANDLE={}, screening_length=5.0),
+        dict(threshold=1e-12, CANDLE={}, ions=_IONS_1M_NACL),
         0.06,
     ),
     (
@@ -274,9 +287,7 @@ _FLUID_GRADIENT_CASES: list[
             grad_threshold=1e-7,
             n_iterations=300,
             GLSSA13={},
-            ion_concentration=_N_ION_1M,
-            cation="Na+",
-            anion="Cl-",
+            ions=_IONS_1M_NACL,
         ),
         0.15,
     ),
@@ -289,7 +300,7 @@ _FLUID_GRADIENT_CASES: list[
             grad_threshold=1e-7,
             n_iterations=300,
             GLSSA13={},
-            ion_concentration=_N_ION_1M,
+            ions=_IONS_1M_NACL,
         ),
         0.15,
     ),
@@ -302,7 +313,7 @@ _FLUID_GRADIENT_CASES: list[
             grad_threshold=1e-7,
             n_iterations=300,
             GLSSA13={},
-            screening_length=5.0,
+            ions=_IONS_1M_NACL,
         ),
         0.15,
     ),
@@ -378,9 +389,11 @@ def test_fluid_gradients(
 
 
 @pytest.mark.parametrize(
-    "screening_length", [None, 5.0], ids=["unscreened", "screened"]
+    "ions",
+    [None, _IONS_1M_NACL, _IONS_MIX],
+    ids=["unscreened", "screened", "multicomponent"],
 )
-def test_nonlinear_linear_limit(screening_length: float | None) -> None:
+def test_nonlinear_linear_limit(ions: dict[str, Any] | None) -> None:
     """Verify `Nonlinear` reproduces `Linear` exactly when both switches are linear."""
     grid = _make_test_grid(shape=(32, 32, 32), periodic=(True, True, True))
     n = _make_gaussian_field(grid, peak=0.04, width=0.85)
@@ -394,10 +407,10 @@ def test_nonlinear_linear_limit(screening_length: float | None) -> None:
         grid=grid,
         coulomb=Coulomb(grid=grid),
         solvent="H2O",
+        ions=ions,
         linear=dict(
             threshold=1e-14,
             n_iterations=300,
-            screening_length=screening_length,
             GLSSA13=dict(nc=3.7e-4, sigma=1.0, cavity_tension=5.4e-6),
         ),
     )
@@ -405,17 +418,18 @@ def test_nonlinear_linear_limit(screening_length: float | None) -> None:
         grid=grid,
         coulomb=Coulomb(grid=grid),
         solvent="H2O",
+        ions=ions,
         nonlinear=dict(
             linear_dielectric=True,
             linear_screening=True,
             energy_threshold=1e-14,
             grad_threshold=1e-8,
             n_iterations=300,
-            screening_length=screening_length,
             GLSSA13=dict(nc=3.7e-4, sigma=1.0, cavity_tension=5.4e-6),
         ),
     )
     assert isinstance(f_nl.model, Nonlinear)
+    assert f_lin.model.screening_length == f_nl.model.screening_length
     f_lin.update(n, rho_tilde, phi_o_offset=0.12)
     e_lin = float(f_lin.model.energy)
     n_grad_lin = n.grad.clone()
@@ -483,6 +497,38 @@ def test_fluid_null_and_validation() -> None:
     with pytest.raises(InvalidInputException):
         Coulomb(grid=grid_iso, embed=True, embed_scale=1)
 
+    # Concentration units and ion preset resolution + override checks:
+    assert np.isclose(float(Unit.parse("1.0 M")), _N_ION_1M)
+    assert np.isclose(float(Unit.parse("1.0 mol/L")), _N_ION_1M)
+    resolved_override = resolve_ions(
+        {
+            "Na+": dict(
+                concentration=Unit.parse("1.0 M"), Rhs=Unit.parse("1.2 Angstrom")
+            ),
+            "Cl-": Unit.parse("1.0 mol/L"),
+        }
+    )
+    assert resolved_override == [
+        FluidIon("Na+", _N_ION_1M, +1.0, 1.2 * Unit.MAP["Angstrom"]),
+        FluidIon("Cl-", _N_ION_1M, -1.0, ION_PROPERTIES["Cl-"].Rhs),
+    ]
+    custom_resolved = resolve_ions(
+        {
+            "Mg2+": dict(concentration=0.5 * _N_ION_1M, Z=2.0, Rhs=1.5),
+            "Cl-": _N_ION_1M,
+        }
+    )
+    assert custom_resolved[0] == FluidIon("Mg2+", 0.5 * _N_ION_1M, 2.0, 1.5)
+    assert resolve_ions({"Na+": 0.0, "Cl-": 0.0}) == []
+
+    # Derived Debye length matches 1M NaCl in water at 298 K:
+    f_screened = Fluid(
+        grid=grid, coulomb=coulomb, solvent="H2O", ions=_IONS_1M_NACL, linear={}
+    )
+    assert f_screened.model.screening_length is not None
+    expected_lambda = np.sqrt(78.4 * DEFAULT_TEMPERATURE / (8.0 * np.pi * _N_ION_1M))
+    assert np.isclose(f_screened.model.screening_length, expected_lambda, rtol=1e-12)
+
     # Nonlinear parameter & ion validation checks:
     gl_nl = GLSSA13(solvent="H2O", linear=False)
     assert gl_nl.nc == GLSSA13_NONLINEAR_PARAMS["H2O"].nc
@@ -498,31 +544,40 @@ def test_fluid_null_and_validation() -> None:
             grid=grid,
             coulomb=coulomb,
             solvent="H2O",
-            ion_concentration=100.0 * _N_ION_1M,
+            ions={"Na+": 100.0 * _N_ION_1M, "Cl-": 100.0 * _N_ION_1M},
         )  # x0 >= 1 packing overflow
     with pytest.raises(InvalidInputException):
         Nonlinear(
             grid=grid,
             coulomb=coulomb,
             solvent="H2O",
-            ion_concentration=_N_ION_1M,
-            anion=dict(Z=-2.0, Rhs=3.0),
-        )  # Z_cat + Z_an != 0
+            ions={
+                "Na+": 2.0 * _N_ION_1M,
+                "X2-": dict(concentration=_N_ION_1M, Z=-2.0, Rhs=3.0),
+            },
+        )  # steric Nonlinear requires |Z_cat| == |Z_an|
     with pytest.raises(InvalidInputException):
         Nonlinear(
             grid=grid,
             coulomb=coulomb,
             solvent="H2O",
-            ion_concentration=_N_ION_1M,
-            screening_length=5.0,
-        )
+            ions=_IONS_MIX,
+        )  # steric Nonlinear rejects multi-ion mixture (requires linear_screening=True)
     with pytest.raises(InvalidInputException):
-        Nonlinear(
-            grid=grid,
-            coulomb=coulomb,
-            solvent="H2O",
-            screening_length=5.0,
-            cation="Mg2+",
+        resolve_ions({"Na+": _N_ION_1M, "Cl-": 0.5 * _N_ION_1M})  # non-neutral
+    with pytest.raises(InvalidInputException):
+        resolve_ions({"Na+": -_N_ION_1M, "Cl-": -_N_ION_1M})  # negative concentration
+    with pytest.raises(InvalidInputException):
+        resolve_ions({"Mg2+": _N_ION_1M, "Cl-": 2.0 * _N_ION_1M})  # missing Z/Rhs
+    with pytest.raises(InvalidInputException):
+        resolve_ions({"ZeroZ": dict(concentration=_N_ION_1M, Z=0.0, Rhs=1.0)})
+    with pytest.raises(TypeError):
+        Linear(grid=grid, coulomb=coulomb, solvent="H2O", screening_length=5.0)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        Nonlinear(grid=grid, coulomb=coulomb, solvent="H2O", screening_length=5.0)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        Fluid(
+            grid=grid, coulomb=coulomb, solvent="H2O", linear=dict(CANDLE=dict(T=0.001))
         )
 
     # Check Embedder(scale=3) adjointness and EwaldEmbed FD forces across boundary:

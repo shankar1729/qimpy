@@ -4,10 +4,14 @@
 __all__ = (
     "DielectricProperty",
     "CavitationProperty",
+    "IonProperty",
+    "FluidIon",
     "DIELECTRIC_PROPERTIES",
     "CAVITATION_PROPERTIES",
+    "ION_PROPERTIES",
     "DEFAULT_TEMPERATURE",
-    "set_solvent_properties",
+    "set_component_properties",
+    "resolve_ions",
     "Linear",
     "Nonlinear",
     "Fluid",
@@ -17,10 +21,14 @@ __all__ = (
 from ._solvent_properties import (
     DielectricProperty,
     CavitationProperty,
+    IonProperty,
+    FluidIon,
     DIELECTRIC_PROPERTIES,
     CAVITATION_PROPERTIES,
+    ION_PROPERTIES,
     DEFAULT_TEMPERATURE,
-    set_solvent_properties,
+    set_component_properties,
+    resolve_ions,
 )
 from ._linear import Linear
 from ._nonlinear import Nonlinear
