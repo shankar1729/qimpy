@@ -33,6 +33,15 @@ class LA12(TreeNode):
         solvent: str = "",
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
+        """Initialize LA12 isodensity cavity variant.
+
+        Parameters
+        ----------
+        nc
+            :yaml:`Threshold electron density for dielectric cavity.`
+        sigma
+            :yaml:`Transition width of cavity in log(n).`
+        """
         super().__init__()
         set_component_properties(solvent, LA12_PARAMS, dict(nc=nc, sigma=sigma), self)
 
@@ -98,6 +107,19 @@ class GLSSA13(TreeNode):
         linear: bool = True,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
+        """Initialize GLSSA13 / SS17 isodensity + surface-tension cavity variant.
+
+        Parameters
+        ----------
+        nc
+            :yaml:`Threshold electron density for dielectric cavity.`
+        sigma
+            :yaml:`Transition width of cavity in log(n).`
+        cavity_tension
+            :yaml:`Effective surface tension for cavitation energy (Eh/a0^2).`
+        zero_nyquist
+            :yaml:`Whether to zero Nyquist frequencies in cavitation gradient/divergence.`
+        """
         super().__init__()
         set_component_properties(
             solvent,

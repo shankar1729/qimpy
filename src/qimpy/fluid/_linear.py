@@ -65,6 +65,37 @@ class Linear(LinearSolve[FieldH]):
         zero_nyquist: bool = True,
         verbose: bool = False,
     ):
+        """Initialize linear Poisson-Boltzmann solvation solver.
+
+        Parameters
+        ----------
+        n_iterations
+            :yaml:`Maximum number of linear-solve iterations.`
+        threshold
+            :yaml:`Convergence threshold on residual norm.`
+        epsilon_0
+            :yaml:`Bulk static dielectric constant (overrides solvent default).`
+        T
+            :yaml:`Fluid temperature (in Hartree, overrides parent Fluid value).`
+        ions
+            :yaml:`Bulk electrolyte ion concentrations/overrides (overrides parent Fluid).`
+        GLSSA13
+            :yaml:`GLSSA13 isodensity cavity variant (default).`
+        SS17
+            :yaml:`SS17 refit isodensity cavity variant.`
+        LA12
+            :yaml:`LA12 purely electrostatic isodensity cavity variant.`
+        SCCS
+            :yaml:`SCCS electron-density switching cavity variant.`
+        CANDLE
+            :yaml:`CANDLE nonlocal charge-asymmetric cavity variant.`
+        SoftSphere
+            :yaml:`Soft-sphere atomic-radii cavity variant.`
+        zero_nyquist
+            :yaml:`Whether to zero Nyquist frequencies in Poisson operator.`
+        verbose
+            :yaml:`Whether to log linear-solver iteration progress.`
+        """
         super().__init__(
             checkpoint_in=checkpoint_in,
             group=grid.group,

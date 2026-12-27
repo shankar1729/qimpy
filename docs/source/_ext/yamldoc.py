@@ -64,9 +64,12 @@ class ClassInputDoc:
                     typenames = []
                     # Recur down on compound objects:
                     param_class: ClassInputDoc | None = None
-                    for cls_option in get_args(param_type):
-                        if inspect.isclass(cls_option) and issubclass(
-                            cls_option, constructable
+                    type_args = get_args(param_type)
+                    for cls_option in type_args:
+                        if (
+                            (dict in type_args)
+                            and inspect.isclass(cls_option)
+                            and issubclass(cls_option, constructable)
                         ):
                             # Check if already documented cls_option:
                             cls_option_path = get_path_from_class(cls_option)
@@ -110,11 +113,13 @@ class ClassInputDoc:
             fp.write(self.header)
             fp.write(f"\n\nUsed to initialize class :class:`{self.path}`.\n\n")
             # Template:
-            write_title(fp, "YAML template:", "-")
-            fp.write(".. parsed-literal::\n\n")
-            for line in self.get_yaml_template():
-                fp.write(f"   {line}\n")
-            fp.write("\n")
+            yaml_template = self.get_yaml_template()
+            if yaml_template:
+                write_title(fp, "YAML template:", "-")
+                fp.write(".. parsed-literal::\n\n")
+                for line in yaml_template:
+                    fp.write(f"   {line}\n")
+                fp.write("\n")
             # Component classes:
             component_classdocs = [
                 param.classdoc for param in self.params if (param.classdoc is not None)
@@ -126,21 +131,22 @@ class ClassInputDoc:
                     fp.write(f"    {classdoc.cls.__qualname__}" f" <{classdoc.path}>\n")
                 fp.write("\n")
             # Parameter detailed docs:
-            write_title(fp, "Parameters:", "-")
-            for param in self.params:
-                write_title(fp, param.name, "+")
-                if param.classdoc is None:
-                    fp.write(f"*Type:* {param.typename}")
-                else:
-                    fp.write(
-                        f"*Type:* :doc:`{param.classdoc.cls.__qualname__}"
-                        f" <{param.classdoc.path}>`"
-                    )
-                if param.default:
-                    fp.write(f", *Default:* {param.default}")
-                fp.write("\n\n")
-                fp.write(param.doc)
-                fp.write("\n\n")
+            if self.params:
+                write_title(fp, "Parameters:", "-")
+                for param in self.params:
+                    write_title(fp, param.name, "+")
+                    if param.classdoc is None:
+                        fp.write(f"*Type:* {param.typename}")
+                    else:
+                        fp.write(
+                            f"*Type:* :doc:`{param.classdoc.cls.__qualname__}"
+                            f" <{param.classdoc.path}>`"
+                        )
+                    if param.default:
+                        fp.write(f", *Default:* {param.default}")
+                    fp.write("\n\n")
+                    fp.write(param.doc)
+                    fp.write("\n\n")
 
     @lru_cache
     def get_yaml_template(self, linkprefix="") -> list[str]:

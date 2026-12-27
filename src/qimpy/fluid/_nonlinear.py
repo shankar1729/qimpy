@@ -91,7 +91,55 @@ class Nonlinear(Minimize[FieldH]):
         zero_nyquist: bool = True,
         verbose: bool = False,
     ) -> None:
-        """Initialize nonlinear Poisson-Boltzmann solvation solver."""
+        """Initialize nonlinear Poisson-Boltzmann solvation solver.
+
+        Parameters
+        ----------
+        n_iterations
+            :yaml:`Maximum number of conjugate-gradient minimization iterations.`
+        energy_threshold
+            :yaml:`Convergence threshold on free-energy change.`
+        grad_threshold
+            :yaml:`Convergence threshold on preconditioned gradient norm.`
+        n_consecutive
+            :yaml:`Number of consecutive iterations thresholds must hold.`
+        method
+            :yaml:`Minimization algorithm ('cg' or 'l-bfgs').`
+        cg_type
+            :yaml:`Conjugate-gradient update formula.`
+        line_minimize
+            :yaml:`Line-minimization scheme ('auto', 'constant', 'quadratic', or 'wolfe').`
+        epsilon_0
+            :yaml:`Bulk static dielectric constant (overrides solvent default).`
+        epsilon_inf
+            :yaml:`Optical dielectric constant for electronic polarizability.`
+        p_mol
+            :yaml:`Molecular dipole moment in e*a0 (overrides solvent default).`
+        N_bulk
+            :yaml:`Bulk solvent molecular number density in a0^-3.`
+        T
+            :yaml:`Fluid temperature (in Hartree, overrides parent Fluid value).`
+        ions
+            :yaml:`Bulk electrolyte ion concentrations/overrides (overrides parent Fluid).`
+        linear_dielectric
+            :yaml:`Use linearized dielectric response instead of rotational saturation.`
+        linear_screening
+            :yaml:`Use linearized Debye screening instead of steric hard-sphere ions.`
+        GLSSA13
+            :yaml:`GLSSA13 isodensity cavity variant (default).`
+        SS17
+            :yaml:`SS17 refit isodensity cavity variant.`
+        LA12
+            :yaml:`LA12 purely electrostatic isodensity cavity variant.`
+        SoftSphere
+            :yaml:`Soft-sphere atomic-radii (NESS) cavity variant.`
+        CANON
+            :yaml:`CANON nonlocal charge-asymmetric cavity variant.`
+        zero_nyquist
+            :yaml:`Whether to zero Nyquist frequencies in Poisson-Boltzmann operator.`
+        verbose
+            :yaml:`Whether to log nonlinear-solver iteration progress.`
+        """
         super().__init__(
             checkpoint_in=checkpoint_in,
             group=grid.group,
