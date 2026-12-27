@@ -24,7 +24,7 @@ def test_d3_xc_params_and_validation() -> None:
     assert pbe_bj == D3.XCParams(1.0, 0.7875, 0.4289, 4.4407)
     assert D3.get_xc_params("gga-xc-pbe", "bj") == pbe_bj
     assert D3.get_xc_params("mgga-r2scan", "bj") == D3.XCParams(
-        1.0, 0.7898, 0.4948, 5.7308
+        1.0, 0.78981345, 0.49484001, 5.73083694
     )
     assert D3.get_xc_params("hyb-hse06", "bj") == D3.XCParams(
         1.0, 2.3100, 0.3830, 5.6850
@@ -215,3 +215,140 @@ def test_vdw_d3_fluid_isolated_and_checkpoint(
     assert np.isclose(
         float(sys_reloaded.energy["EvdW"]), float(sys.energy["EvdW"]), rtol=1e-12
     )
+
+
+@pytest.mark.importorskip("tad_dftd3", "tad_mctc")
+def test_vdw_d3_tad_dftd3_tables() -> None:
+    """Verify D3 elemental/XC parameter tables against tad-dftd3."""
+    td3 = pytest.importorskip("tad_dftd3")
+    tad_mctc = pytest.importorskip("tad_mctc")
+    from qimpy.dft.ions.vdw._d3 import _D3_XC_BJ, _D3_XC_ZERO, _load_d3_data
+
+    qdata = _load_d3_data()
+    r4r2_ref = td3.data.R4R2(dtype=torch.double)[1:95]
+    cov_ref = tad_mctc.data.radii.COV_D3(dtype=torch.double)[1:95]
+    assert np.allclose(qdata["sqrtQ"], r4r2_ref.numpy(), rtol=0.0, atol=1e-6)
+    assert np.allclose(qdata["k2Rcov"], cov_ref.numpy(), rtol=0.0, atol=1e-6)
+
+    ref = td3.reference.Reference(dtype=torch.double)
+    for z1 in range(1, 88):
+        sel1 = np.where(qdata["cn_Z"] == z1)[0]
+        cn_t1 = ref.cn[z1][ref.cn[z1] >= 0].numpy()
+        assert np.allclose(
+            np.sort(qdata["cn_ref"][sel1]), np.sort(cn_t1), rtol=0.0, atol=1e-12
+        )
+        for z2 in range(z1, 87):
+            sel2 = np.where(qdata["cn_Z"] == z2)[0]
+            i1, i2 = np.meshgrid(sel1, sel2, indexing="ij")
+            lo, hi = np.minimum(i1, i2), np.maximum(i1, i2)
+            c6_q = qdata["c6_coeff"][(hi * (hi + 1)) // 2 + lo]
+            c6_t = ref.c6[z1, z2, : len(sel1), : len(sel2)].numpy()
+            assert np.allclose(
+                np.sort(c6_q.ravel()), np.sort(c6_t.ravel()), rtol=0.0, atol=1e-12
+            )
+
+    for mode, table in (("bj", _D3_XC_BJ), ("zero", _D3_XC_ZERO)):
+        for name, vals in table.items():
+            try:
+                tp = td3.param.get_functional_params(
+                    name.replace("_", ""), mode, dtype=torch.double
+                )
+            except (KeyError, ValueError):
+                continue
+            ref_vals = (
+                (float(tp["s6"]), float(tp["s8"]), float(tp["a1"]), float(tp["a2"]))
+                if mode == "bj"
+                else (
+                    float(tp["s6"]),
+                    float(tp["s8"]),
+                    float(tp["rs6"]),
+                    float(tp["rs8"]),
+                )
+            )
+            assert np.allclose(vals, ref_vals, rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.importorskip("tad_dftd3")
+@pytest.mark.parametrize(
+    ("qimpy_xc", "tad_xc", "damping"),
+    [
+        ("gga-pbe", "pbe", "bj"),
+        ("mgga-r2scan", "r2scan", "bj"),
+        ("hyb-hse06", "hse06", "bj"),
+        ("hyb-gga-xc-b3lyp", "b3lyp", "bj"),
+        ("gga-pbe", "pbe", "zero"),
+    ],
+)
+def test_vdw_d3_tad_dftd3_parity(
+    qimpy_xc: str,
+    tad_xc: str,
+    damping: Literal["bj", "zero"],
+    get_test_pseudo: Callable[..., str],
+) -> None:
+    """Verify 2-body D3 energies and forces against tad-dftd3."""
+    td3 = pytest.importorskip("tad_dftd3")
+
+    coords = [
+        ["Ag", 2.8, -1.6, 0.4],
+        ["H", 0.0, -1.43, 0.99],
+        ["H", 0.0, 1.43, 0.99],
+        ["O", 0.0, 0.0, -0.12],
+        ["Si", -2.9, 1.1, -0.7],
+        ["Si", -3.4, -2.5, 1.8],
+    ]
+    z_map = {"Ag": 47, "H": 1, "O": 8, "Si": 14}
+    sys = System(
+        lattice=dict(system=dict(name="cubic", a=24.0), periodic=[False, False, False]),
+        ions=dict(
+            pseudopotentials=[get_test_pseudo(s) for s in ("Ag", "H", "O", "Si")],
+            fractional=False,
+            coordinates=coords,
+            vdw=dict(d3=dict(damping=damping)),
+        ),
+        electrons=dict(
+            xc=dict(functional=qimpy_xc),
+            basis=dict(ke_cutoff=2.0),
+            fillings=dict(smearing=None),
+        ),
+    )
+    ions = sys.ions
+    ions.positions.requires_grad_(True)
+    ions.positions.grad = torch.zeros_like(ions.positions)
+    E_qimpy = float(ions.vdw(sys))
+    F_qimpy = (-ions.positions.grad.detach() @ sys.lattice.invRbasis).cpu()
+    ions.positions.requires_grad_(False)
+
+    numbers = torch.tensor([z_map[c[0]] for c in coords], dtype=torch.long)
+    pos = torch.tensor([c[1:] for c in coords], dtype=torch.double, requires_grad=True)
+    param = td3.param.get_functional_params(tad_xc, damping, dtype=torch.double)
+    param["s9"] = torch.tensor(0.0, dtype=torch.double)
+    cutoff = td3.Cutoff(cn=50.0, disp2=200.0, disp3=40.0, dtype=torch.double)
+
+    d3_kwargs: dict[str, object] = {}
+    if damping == "zero":
+        assert isinstance(ions.vdw.model, D3)
+        R0_mat = ions.vdw.model.R0_pair_types[
+            ions.types[:, None], ions.types[None, :]
+        ].cpu()
+
+        def _zero_damping(
+            order: int,
+            distances: torch.Tensor,
+            _qq: torch.Tensor,
+            p: dict[str, torch.Tensor],
+        ) -> torch.Tensor:
+            alp_n = p["alp"] if order == 6 else p["alp"] + 2.0
+            rs_n = p["rs6"] if order == 6 else p["rs8"]
+            return 1.0 / (
+                distances.pow(order)
+                + 6.0 * (rs_n * R0_mat).pow(alp_n) / distances.pow(alp_n - order)
+            )
+
+        d3_kwargs["damping_function"] = _zero_damping
+
+    E_tad = td3.dftd3(numbers, pos, param, cutoff=cutoff, **d3_kwargs).sum()
+    (grad_tad,) = torch.autograd.grad(E_tad, pos)
+    F_tad = (-grad_tad).detach()
+
+    assert np.isclose(E_qimpy, float(E_tad.detach()), rtol=1e-7, atol=1e-9)
+    assert torch.allclose(F_qimpy, F_tad, rtol=1e-7, atol=1e-9)
