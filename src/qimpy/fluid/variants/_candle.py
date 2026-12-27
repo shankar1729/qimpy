@@ -6,11 +6,10 @@ from typing import NamedTuple
 
 import torch
 
-import qimpy
 from qimpy import Energy, TreeNode
-from qimpy.grid import Embedder, FieldH, FieldR, Grid
-from qimpy.grid.coulomb import Coulomb
+from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.io import CheckpointPath
+from .._cavity import CavityFields
 from .._solvent_properties import (
     CAVITATION_PROPERTIES,
     DEFAULT_TEMPERATURE,
@@ -136,14 +135,11 @@ class CANDLE(TreeNode):
             self._kernels = (grid, Gmag, w_vdw, w_eta, w_cavity)
         return self._kernels[1:]
 
-    def update_shape(
-        self,
-        n_in: FieldR,
-        *,
-        phi_ext_tilde: FieldH | None = None,
-        ions: qimpy.dft.ions.Ions | None = None,
-        embedder: Embedder | None = None,
-    ) -> None:
+    def update_shape(self, fields: CavityFields) -> None:
+        n_in = fields.n
+        phi_ext_tilde = fields.phi_ext_tilde
+        ions = fields.ions
+        embedder = fields.embedder
         grid = n_in.grid
         _, w_vdw, w_eta, _ = self._get_kernels(grid)
 
@@ -208,13 +204,9 @@ class CANDLE(TreeNode):
         # Expand vdW cavity by spherical shell w_eta to obtain dielectric cavity:
         self.shape = self._shape_vdw.convolve(w_eta)
 
-    def update_energy(
-        self,
-        energy: Energy,
-        *,
-        ions: qimpy.dft.ions.Ions | None = None,
-        embedder: Embedder | None = None,
-    ) -> None:
+    def update_energy(self, energy: Energy, fields: CavityFields) -> None:
+        ions = fields.ions
+        embedder = fields.embedder
         grid = self._shape_vdw.grid
         Gmag, w_vdw, _, w_cavity = self._get_kernels(grid)
         need_forces = (ions is not None) and ions.positions.requires_grad
@@ -242,14 +234,16 @@ class CANDLE(TreeNode):
             Gmag=Gmag,
         )
 
-    def propagate_shape_grad(
-        self,
-        n_in: FieldR,
-        *,
-        rho_tilde_grad: FieldH | None = None,
-        coulomb: Coulomb | None = None,
-        ions: qimpy.dft.ions.Ions | None = None,
-    ) -> None:
+    def propagate_shape_grad(self, fields: CavityFields) -> None:
+        n_in = fields.n
+        ions = fields.ions
+        coulomb = fields.coulomb
+        rho_tilde = fields.rho_tilde
+        rho_tilde_grad = (
+            rho_tilde.grad
+            if ((rho_tilde is not None) and rho_tilde.requires_grad)
+            else None
+        )
         grid = self._shape_vdw.grid
         _, w_vdw, w_eta, _ = self._get_kernels(grid)
 

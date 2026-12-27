@@ -30,6 +30,28 @@ def spherical_shell_kernel(Gmag: torch.Tensor, radius: float) -> torch.Tensor:
     return torch.sinc((radius / np.pi) * Gmag)
 
 
+def smoothed_ball_kernel(
+    Gmag: torch.Tensor, radius: float, sigma: float
+) -> torch.Tensor:
+    """Return FT of Gaussian-smoothed indicator ball of `radius` and width `sigma`."""
+    x = Gmag * radius
+    x_sq = x * x
+    small = x < 0.1
+    x_safe = torch.where(small, 1.0, x)
+    ball_large = (
+        3.0
+        * (torch.sin(x_safe) - x_safe * torch.cos(x_safe))
+        / (x_safe * x_safe * x_safe)
+    )
+    ball_small = 1.0 + x_sq * (-0.1 + x_sq * (1.0 / 280.0 - x_sq / 15120.0))
+    prefac = (4.0 * math.pi / 3.0) * (radius**3)
+    return (
+        prefac
+        * torch.where(small, ball_small, ball_large)
+        * torch.exp((-0.5 * (sigma**2)) * Gmag.square())
+    )
+
+
 def gaussian_kernel(Gmag: torch.Tensor, sigma: float) -> torch.Tensor:
     """Return `exp(-0.5 * (sigma * G)^2)`, FT of normalized Gaussian of width `sigma`."""
     return torch.exp((-0.5 * (sigma**2)) * Gmag.square())

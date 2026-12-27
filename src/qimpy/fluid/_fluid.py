@@ -7,6 +7,7 @@ from qimpy import TreeNode, Energy
 from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
+from ._cavity import CavityFields
 from ._linear import Linear
 from ._nonlinear import Nonlinear
 from ._solvent_properties import DEFAULT_TEMPERATURE
@@ -18,25 +19,16 @@ class Model(Protocol):
     grid: Grid
     energy: Energy  #: energy components
     screening_length: float | None  #: Debye screening length, if any
+    need_sigma: bool  #: whether cavity variant uses |grad n|^2 from DFT
 
     def set_grid(self, grid: Grid) -> None:
         """Configure grid-dependent allocations and preconditioners for `grid`."""
         ...
 
-    def update(
-        self,
-        n: FieldR,
-        rho_tilde: FieldH,
-        phi_o_offset: float,
-        ions: qimpy.dft.ions.Ions | None = None,
-        embedder: Embedder | None = None,
-    ) -> None:
-        """Update fluid given real-space electron density `n` to determine
-        cavity and total solute charge density `rho_tilde`.
-        Use offset `phi_o_offset` when calculating solute potential
-        to account for the finite ionic width used in `rho_tilde`.
-        Update `energy` and accumulate gradients to `n.grad`,
-        `rho_tilde.grad`, and `ions.positions.grad` if requested."""
+    def update(self, fields: CavityFields) -> None:
+        """Update fluid from `fields`, updating `energy` and accumulating requested
+        gradients into `fields.n.grad`, `fields.sigma.grad`,
+        `fields.rho_tilde.grad`, and `fields.ions.positions.grad`."""
         ...
 
 
@@ -120,10 +112,20 @@ class Fluid(TreeNode):
         rho_tilde: FieldH,
         phi_o_offset: float,
         ions: qimpy.dft.ions.Ions | None = None,
+        *,
+        sigma: FieldR | None = None,
     ) -> None:
         """Evaluate fluid model on `n` and `rho_tilde`, embedding if configured."""
         if self.embedder is None:
-            self.model.update(n, rho_tilde, phi_o_offset, ions=ions, embedder=None)
+            self.model.update(
+                CavityFields(
+                    n=n,
+                    sigma=sigma,
+                    rho_tilde=rho_tilde,
+                    phi_o_offset=phi_o_offset,
+                    ions=ions,
+                )
+            )
             return
 
         # Expand input fields to larger grid:
@@ -133,16 +135,35 @@ class Fluid(TreeNode):
             n_large.requires_grad_(True, clear=True)
         if rho_tilde.requires_grad:
             rho_tilde_large.requires_grad_(True, clear=True)
+        sigma_large: FieldR | None = None
+        if sigma is not None:
+            sigma_large = self.embedder.expand(sigma)
+            if sigma.requires_grad:
+                sigma_large.requires_grad_(True, clear=True)
 
         # Update model on larger grid:
         self.model.update(
-            n_large, rho_tilde_large, phi_o_offset, ions=ions, embedder=self.embedder
+            CavityFields(
+                n=n_large,
+                sigma=sigma_large,
+                rho_tilde=rho_tilde_large,
+                phi_o_offset=phi_o_offset,
+                ions=ions,
+                embedder=self.embedder,
+            )
         )
 
         # Shrink gradients back to original grid:
         if n.requires_grad:
             assert (n.grad is not None) and (n_large.grad is not None)
             n.grad.data[:1] += self.embedder.shrink(n_large.grad).data
+        if (sigma is not None) and sigma.requires_grad:
+            assert (
+                (sigma.grad is not None)
+                and (sigma_large is not None)
+                and (sigma_large.grad is not None)
+            )
+            sigma.grad += self.embedder.shrink(sigma_large.grad)
         if rho_tilde.requires_grad:
             assert (rho_tilde.grad is not None) and (rho_tilde_large.grad is not None)
             rho_tilde.grad += ~self.embedder.shrink(~rho_tilde_large.grad)
@@ -154,27 +175,20 @@ class Null(TreeNode):
     grid: Grid
     energy: Energy
     screening_length: float | None = None
+    need_sigma: bool = False
 
     def __init__(self, *, checkpoint_in=None, grid: Grid):
         super().__init__()
         self.grid = grid
         self.energy = Energy()
 
-    def update(
-        self,
-        n: FieldR,
-        rho_tilde: FieldH,
-        phi_o_offset: float,
-        ions: qimpy.dft.ions.Ions | None = None,
-        embedder: Embedder | None = None,
-    ) -> None:
+    def update(self, fields: CavityFields) -> None:
         pass
 
 
 class FluidTerm:
     """DensityTerm adapter coupling `Fluid` solvation to electron density."""
 
-    need_sigma: bool = False
     need_lap: bool = False
     need_tau: bool = False
     fluid: Fluid
@@ -186,6 +200,10 @@ class FluidTerm:
     def need_n(self) -> bool:
         return self.fluid.enabled
 
+    @property
+    def need_sigma(self) -> bool:
+        return self.fluid.enabled and self.fluid.model.need_sigma
+
     def _evaluate(
         self,
         system: qimpy.dft.System,
@@ -194,11 +212,27 @@ class FluidTerm:
         requires_grad: bool,
     ) -> FieldH:
         assert fields.n is not None
+        sigma: FieldR | None = None
+        if self.need_sigma:
+            assert fields.Dn is not None
+            sigma = FieldR(fields.n.grid, data=fields.Dn.data[0].square().sum(dim=0))
+            sigma.requires_grad_(requires_grad, clear=True)
         rho_tilde = fields.n_tilde[0] + system.ions.rho_tilde  # total solute charge
         rho_tilde.requires_grad_(requires_grad, clear=True)
         self.fluid.update(
-            fields.n, rho_tilde, system.ions.phi_o_offset, ions=system.ions
+            fields.n,
+            rho_tilde,
+            system.ions.phi_o_offset,
+            ions=system.ions,
+            sigma=sigma,
         )
+        if requires_grad and (sigma is not None):
+            assert (
+                (sigma.grad is not None)
+                and (fields.Dn is not None)
+                and (fields.Dn.grad is not None)
+            )
+            fields.Dn.grad.data[0] += (2.0 * sigma.grad.data) * fields.Dn.data[0]
         return rho_tilde
 
     def update(

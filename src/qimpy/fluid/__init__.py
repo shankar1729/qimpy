@@ -14,6 +14,9 @@ __all__ = (
     "resolve_ions",
     "Linear",
     "Nonlinear",
+    "CavityFields",
+    "Variant",
+    "Model",
     "Fluid",
     "FluidTerm",
 )
@@ -30,6 +33,7 @@ from ._solvent_properties import (
     set_component_properties,
     resolve_ions,
 )
+from ._cavity import CavityFields, Variant
 from ._linear import Linear
 from ._nonlinear import Nonlinear
-from ._fluid import Fluid, FluidTerm
+from ._fluid import Fluid, FluidTerm, Model

@@ -13,8 +13,8 @@ from qimpy.grid.coulomb import Coulomb
 from qimpy.io import InvalidInputException, Unit
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
-from . import Fluid, Linear, Nonlinear
-from .variants import CANDLE, GLSSA13, LA12, SCCS, SS17, SoftSphere
+from . import CavityFields, Fluid, Linear, Nonlinear
+from .variants import CANDLE, CANON, GLSSA13, LA12, SCCS, SS17, SoftSphere
 from .variants._isodensity import (
     GLSSA13_LINEAR_PARAMS,
     GLSSA13_NONLINEAR_PARAMS,
@@ -90,6 +90,7 @@ _VARIANT_CASES: list[tuple[type, dict[str, Any]]] = [
     (SS17, {}),
     (CANDLE, {}),
     (SoftSphere, {}),
+    (CANON, {}),
     *[(SCCS, {"parameterization": p, "epsilon_0": 78.4}) for p in SCCS_PARAMS.keys()],
 ]
 _VARIANT_IDS = [
@@ -98,6 +99,7 @@ _VARIANT_IDS = [
     "SS17",
     "CANDLE",
     "SoftSphere",
+    "CANON",
     *[f"SCCS-{p}" for p in SCCS_PARAMS.keys()],
 ]
 
@@ -113,34 +115,57 @@ def test_variant_shape_and_energy_gradients(
     variant = variant_cls(solvent="H2O", **variant_kwargs)
     n = _make_gaussian_field(grid)
     w = _make_gaussian_field(grid, peak=1.0, width=1.8).data[0]
-    dn = _make_gaussian_field(grid, peak=1e-3, width=2.0)
+    need_sigma = bool(getattr(variant, "need_sigma", False))
+    sigma = (
+        FieldR(
+            grid,
+            data=FieldR(grid, data=n.data[0])
+            .gradient(zero_nyquist=True)
+            .data.square()
+            .sum(dim=0),
+        )
+        if need_sigma
+        else None
+    )
+    dn = (
+        FieldR(grid, data=_make_gaussian_field(grid, peak=1e-5, width=2.0).data[0])
+        if need_sigma
+        else _make_gaussian_field(grid, peak=1e-3, width=2.0)
+    )
 
-    def eval_fn(field_n: FieldR, *, need_grad: bool = False) -> float:
-        variant.update_shape(field_n)
+    def eval_fn(field_in: FieldR, *, need_grad: bool = False) -> float:
+        fields = CavityFields(
+            n=(n if need_sigma else field_in),
+            sigma=(field_in if need_sigma else None),
+        )
+        variant.update_shape(fields)
         energy = Energy(name="Atest")
         # Include proxy shape functional so shape.grad propagation is exercised:
         variant.shape.requires_grad_(need_grad)
         if need_grad:
             variant.shape.grad = FieldR(grid, data=w.clone())
         energy["proxy"] = (variant.shape * FieldR(grid, data=w)).integral()
-        variant.update_energy(energy)
+        variant.update_energy(energy, fields)
         if need_grad:
-            field_n.requires_grad_(True, clear=True)
-            variant.propagate_shape_grad(field_n)
+            field_in.requires_grad_(True, clear=True)
+            variant.propagate_shape_grad(fields)
         return float(energy)
 
     # Check shape limits and variant-specific energy terms:
-    variant.update_shape(n)
+    fields0 = CavityFields(n=n, sigma=sigma)
+    variant.update_shape(fields0)
     shape_data = variant.shape.data
     assert torch.all((shape_data >= -1e-2) & (shape_data <= 1.0 + 1e-2))
-    if not isinstance(variant, CANDLE):
+    if not isinstance(variant, (CANDLE, CANON)):
         assert torch.all((shape_data >= 0.0) & (shape_data <= 1.0))
 
     energy0 = Energy(name="Atest")
-    variant.update_energy(energy0)
+    variant.update_energy(energy0, fields0)
     if isinstance(variant, LA12):
         assert len(energy0) == 0
     elif isinstance(variant, GLSSA13):
+        assert "Acavity" in energy0
+    elif isinstance(variant, CANON):
         assert "Acavity" in energy0
     elif isinstance(variant, CANDLE):
         assert "Acavity" in energy0
@@ -152,11 +177,13 @@ def test_variant_shape_and_energy_gradients(
         assert ("Apressure" in energy0) == bool(variant.cavity_pressure)
 
     # Check analytic gradient against 2nd-order central finite differences:
-    E_zero = eval_fn(n, need_grad=True)
+    x0 = sigma if need_sigma else n
+    assert x0 is not None
+    E_zero = eval_fn(x0, need_grad=True)
     assert np.isfinite(E_zero)
-    dE_analytic = (n.grad ^ dn).item()
+    dE_analytic = (x0.grad ^ dn).item()
     delta = 1e-6
-    dE_fd = (eval_fn(n + delta * dn) - eval_fn(n - delta * dn)) / (2.0 * delta)
+    dE_fd = (eval_fn(x0 + delta * dn) - eval_fn(x0 - delta * dn)) / (2.0 * delta)
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-5, atol=1e-10)
 
 
@@ -356,6 +383,32 @@ _FLUID_GRADIENT_CASES: list[
         ),
         0.15,
     ),
+    (
+        "nonlinear",
+        (True, True, True),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            CANON={},
+            ions=_IONS_1M_NACL,
+        ),
+        0.15,
+    ),
+    (
+        "nonlinear",
+        (False, False, False),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            CANON=dict(ion_spacing=0.6, cavity_pressure=-1e-5),
+            ions=_IONS_1M_NACL,
+        ),
+        0.15,
+    ),
 ]
 _FLUID_GRADIENT_IDS = [
     "LA12",
@@ -382,6 +435,8 @@ _FLUID_GRADIENT_IDS = [
     "NL-GLSSA13-slab-screened",
     "NL-SS17",
     "NL-SoftSphere",
+    "NL-CANON",
+    "NL-CANON-ionspacing-embed",
 ]
 
 
@@ -412,21 +467,41 @@ def test_fluid_gradients(
     n, rho_tilde, dn, drho_tilde = _make_solute_fields(grid)
     # Add net charge so ionic/CANDLE asymmetry and dielectric saturation are active:
     rho_tilde = rho_tilde + ~(_make_gaussian_field(grid, peak=extra_peak, width=0.9)[0])
+    need_sigma = fluid.model.need_sigma
+    sigma = (
+        FieldR(
+            grid,
+            data=FieldR(grid, data=n.data[0])
+            .gradient(zero_nyquist=True)
+            .data.square()
+            .sum(dim=0),
+        )
+        if need_sigma
+        else None
+    )
+    dsigma = FieldR(grid, data=_make_gaussian_field(grid, peak=1e-5, width=1.6).data[0])
 
     def eval_fluid(
-        cur_n: FieldR, cur_rho_tilde: FieldH, *, need_grad: bool = False
+        cur_x: FieldR, cur_rho_tilde: FieldH, *, need_grad: bool = False
     ) -> float:
-        cur_n.requires_grad_(need_grad, clear=True)
+        cur_n = n if need_sigma else cur_x
+        cur_sigma = cur_x if need_sigma else None
+        cur_n.requires_grad_(need_grad and (not need_sigma), clear=True)
+        if cur_sigma is not None:
+            cur_sigma.requires_grad_(need_grad, clear=True)
         cur_rho_tilde.requires_grad_(need_grad, clear=True)
-        fluid.update(cur_n, cur_rho_tilde, phi_o_offset=0.15)
+        fluid.update(cur_n, cur_rho_tilde, phi_o_offset=0.15, sigma=cur_sigma)
         return float(fluid.model.energy)
 
-    eval_fluid(n, rho_tilde, need_grad=True)
-    dE_analytic = ((n.grad ^ dn) + (rho_tilde.grad ^ drho_tilde)).item()
+    x0 = sigma if need_sigma else n
+    dx = dsigma if need_sigma else dn
+    assert x0 is not None
+    eval_fluid(x0, rho_tilde, need_grad=True)
+    dE_analytic = ((x0.grad ^ dx) + (rho_tilde.grad ^ drho_tilde)).item()
     delta = 1e-6
     dE_fd = (
-        eval_fluid(n + delta * dn, rho_tilde + delta * drho_tilde)
-        - eval_fluid(n - delta * dn, rho_tilde - delta * drho_tilde)
+        eval_fluid(x0 + delta * dx, rho_tilde + delta * drho_tilde)
+        - eval_fluid(x0 - delta * dx, rho_tilde - delta * drho_tilde)
     ) / (2.0 * delta)
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-4, atol=1e-9)
 
@@ -506,18 +581,31 @@ def test_fluid_null_and_validation() -> None:
         epsilon_0=1.0,
     )
     n_mid = FieldR(grid, data=torch.full((1, *grid.shapeR_mine), np.sqrt(1e-4 * 2e-3)))
-    sccs.update_shape(n_mid)
+    sccs.update_shape(CavityFields(n=n_mid))
     assert torch.allclose(sccs.shape.data, torch.full_like(sccs.shape.data, 0.5))
 
     # Validation checks across fluid models and variants:
     with pytest.raises(InvalidInputException):
         SCCS(parameterization="invalid", solvent="H2O")  # type: ignore[arg-type]
 
-    for cls in (LA12, GLSSA13, SS17, SCCS, SoftSphere):
+    for cls in (LA12, GLSSA13, SS17, SCCS, SoftSphere, CANON):
         with pytest.raises(InvalidInputException):
             cls()  # missing explicit parameters when solvent=""
         with pytest.raises(InvalidInputException):
             cls(solvent="DMF")  # unparameterized solvent for these variants
+
+    with pytest.raises(InvalidInputException):
+        CANON(solvent="CH3CN")  # only H2O is parameterized for CANON
+    with pytest.raises(InvalidInputException):
+        CANON(solvent="H2O", sigma=0.0)
+    with pytest.raises(InvalidInputException):
+        CANON(solvent="H2O", eta_w_diel=0.0)
+    with pytest.raises(InvalidInputException):
+        CANON(solvent="H2O", R_vdw=0.4)
+    with pytest.raises(InvalidInputException):
+        CANON(solvent="H2O", ion_spacing=-0.1)
+    with pytest.raises(TypeError):
+        Fluid(grid=grid, coulomb=coulomb, solvent="H2O", linear=dict(CANON={}))
 
     assert (
         SoftSphere(solvent="Ethanol").cavity_scale

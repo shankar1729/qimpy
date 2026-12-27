@@ -1,0 +1,338 @@
+"""CANON (Charge-Asymmetric Nonlinear Optimally-Nonlocal) fluid variant."""
+
+from __future__ import annotations
+import math
+from typing import NamedTuple
+
+import torch
+
+from qimpy import Energy, TreeNode
+from qimpy.grid import FieldH, FieldR, Grid
+from qimpy.io import CheckpointPath, InvalidInputException
+from .._cavity import CavityFields
+from .._nonlocal import (
+    get_fluid_Gmag,
+    smoothed_ball_kernel,
+    spherical_shell_kernel,
+)
+from .._solvent_properties import CAVITATION_PROPERTIES, set_component_properties
+from ._isodensity import surface_cavitation
+
+
+class CANON(TreeNode):
+    """Charge-Asymmetric Nonlinear Optimally-Nonlocal (CANON) variant (Nonlinear only):
+
+    R. Vasdev, K. A. Schwarz, and R. Sundararaman,
+    under preparation (2026).
+    """
+
+    _BALL_SIGMA: float = 0.25  #: Gaussian smoothing width of ball kernel [a0]
+    _SIGMA_C_SCALE: float = 7.1e-5  #: Empirical prefactor for |grad n|^2 threshold
+    _R_REF: float = 0.436  #: Reference radius [a0] for |grad n|^2 threshold
+    need_sigma: bool = True  #: Use DFT DensityFields.Dn to compute |grad n|^2
+
+    sigma: float  #: Transition width of vdW cavity in log(|grad n|^2)
+    eta_w_diel: float  #: Radial expansion width [a0] from vdW to dielectric cavity
+    cavity_tension: (
+        float  #: Effective surface tension for cavitation/dispersion [Eh/a0^2]
+    )
+    phi_cavity: float  #: Effective cavity potential for charge asymmetry [Eh]
+    R_vdw: float  #: Solvent van der Waals radius [a0]
+    cavity_pressure: float  #: Effective pressure for cavitation volume [Eh/a0^3]
+    ion_spacing: float  #: Extra radius offset from solvent to ionic cavity [a0]
+    zero_nyquist: bool  #: Whether to zero Nyquist frequencies in gradient/divergence
+
+    shape: FieldR  #: Dielectric cavity shape function
+    _shape_vdw: FieldR  #: Base vdW/cavitation cavity shape function
+    _shape_ion: FieldR | None  #: Optional expanded ionic exclusion cavity
+    _rho_tilde: FieldH | None  #: Total solute charge cached for `Aasym`
+    _kernels: tuple[Grid, torch.Tensor, torch.Tensor | None, torch.Tensor] | None
+
+    def __init__(
+        self,
+        *,
+        sigma: float | None = None,
+        eta_w_diel: float | None = None,
+        cavity_tension: float | None = None,
+        phi_cavity: float | None = None,
+        R_vdw: float | None = None,
+        cavity_pressure: float = 0.0,
+        ion_spacing: float = 0.0,
+        zero_nyquist: bool = True,
+        solvent: str = "",
+        checkpoint_in: CheckpointPath = CheckpointPath(),
+    ) -> None:
+        """Initialize CANON cavity variant.
+
+        Parameters
+        ----------
+        sigma
+            :yaml:`Width of the vdW cavity transition in log(|grad n|^2).`
+        eta_w_diel
+            :yaml:`Spherical-shell expansion width (Bohr) from vdW to dielectric cavity.`
+        cavity_tension
+            :yaml:`Effective surface tension for cavitation/dispersion energy (Eh/a0^2).`
+        phi_cavity
+            :yaml:`Effective cavity potential for charge asymmetry (Eh).`
+        R_vdw
+            :yaml:`Solvent van der Waals radius (Bohr) setting nonlocal kernel range.`
+        cavity_pressure
+            :yaml:`Effective pressure for cavitation volume energy (Eh/a0^3).`
+        ion_spacing
+            :yaml:`Extra radial spacing from solvent to ionic cavity (Bohr).`
+        zero_nyquist
+            :yaml:`Whether to zero Nyquist frequencies in gradient/divergence.`
+        """
+        super().__init__()
+        set_component_properties(
+            solvent,
+            CANON_PARAMS,
+            dict(
+                sigma=sigma,
+                eta_w_diel=eta_w_diel,
+                cavity_tension=cavity_tension,
+                phi_cavity=phi_cavity,
+            ),
+            self,
+        )
+        set_component_properties(
+            solvent, CAVITATION_PROPERTIES, dict(R_vdw=R_vdw), self
+        )
+        self.sigma = float(self.sigma)
+        self.eta_w_diel = float(self.eta_w_diel)
+        self.cavity_tension = float(self.cavity_tension)
+        self.phi_cavity = float(self.phi_cavity)
+        self.R_vdw = float(self.R_vdw)
+        self.cavity_pressure = float(cavity_pressure)
+        self.ion_spacing = float(ion_spacing)
+        self.zero_nyquist = bool(zero_nyquist)
+
+        if self.sigma <= 0.0:
+            raise InvalidInputException("CANON `sigma` must be positive.")
+        if self.eta_w_diel <= 0.0:
+            raise InvalidInputException("CANON `eta_w_diel` must be positive.")
+        if self.R_vdw <= self._R_REF:
+            raise InvalidInputException(f"CANON `R_vdw` must exceed {self._R_REF} a0.")
+        if self.ion_spacing < 0.0:
+            raise InvalidInputException("CANON `ion_spacing` must be non-negative.")
+
+        self._inv_s_cut = self.eta_w_diel / self._BALL_SIGMA
+        self._sigma_bar_c0 = self._SIGMA_C_SCALE * math.log(self.R_vdw / self._R_REF)
+        self._sigma_bar_c1 = (
+            self._SIGMA_C_SCALE
+            * math.log((self.R_vdw + self.ion_spacing) / self._R_REF)
+            if (self.ion_spacing > 0.0)
+            else 0.0
+        )
+        self._shape_ion = None
+        self._rho_tilde = None
+        self._kernels = None
+
+    @property
+    def shape_ion(self) -> FieldR:
+        """Cavity shape seen by ionic screening (`shape` if `ion_spacing == 0`)."""
+        return self.shape if (self._shape_ion is None) else self._shape_ion
+
+    def _get_kernels(
+        self, grid: Grid
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Return cached `(w_expand0, w_expand1, w_eta)` kernels on `grid`."""
+        if (self._kernels is None) or (self._kernels[0] is not grid):
+            Gmag = get_fluid_Gmag(grid)
+            w_expand0 = smoothed_ball_kernel(Gmag, self.R_vdw, self._BALL_SIGMA)
+            w_expand1 = (
+                smoothed_ball_kernel(
+                    Gmag, self.R_vdw + self.ion_spacing, self._BALL_SIGMA
+                )
+                if (self.ion_spacing > 0.0)
+                else None
+            )
+            w_eta = spherical_shell_kernel(Gmag, self.eta_w_diel)
+            self._kernels = (grid, w_expand0, w_expand1, w_eta)
+        return self._kernels[1:]
+
+    def update_shape(self, fields: CavityFields) -> None:
+        """Update nonlocal gradient-squared vdW, dielectric, and ionic cavities."""
+        assert fields.sigma is not None
+        sigma_cav = fields.sigma
+        grid = sigma_cav.grid
+        w_expand0, w_expand1, w_eta = self._get_kernels(grid)
+
+        # Base vdW cavity from expanded |grad n|^2 and erf-activated dielectric cavity:
+        sigma_ex0 = sigma_cav.convolve(w_expand0).data
+        s_vdw_data, active0, comb0, sign0 = _eval_log_erfc(
+            sigma_ex0, self._sigma_bar_c0, self.sigma
+        )
+        self._shape_vdw = FieldR(grid, data=s_vdw_data)
+        x_act = self._shape_vdw.convolve(w_eta).data * self._inv_s_cut
+        self.shape = FieldR(grid, data=torch.erf(x_act))
+        activation_prime = (
+            (2.0 / math.sqrt(math.pi)) * self._inv_s_cut * torch.exp(-x_act * x_act)
+        )
+
+        # Optional separate expanded ionic exclusion cavity:
+        if (self.ion_spacing > 0.0) and (w_expand1 is not None):
+            sigma_ex1 = sigma_cav.convolve(w_expand1).data
+            s_ion_data, active1, comb1, sign1 = _eval_log_erfc(
+                sigma_ex1, self._sigma_bar_c1, self.sigma
+            )
+            self._shape_ion = FieldR(grid, data=s_ion_data)
+        else:
+            self._shape_ion = None
+            active1 = comb1 = sign1 = None
+
+        self._rho_tilde = fields.rho_tilde
+        self._grad_cache = (
+            activation_prime,
+            active0,
+            comb0,
+            sign0,
+            active1,
+            comb1,
+            sign1,
+        )
+
+    def update_energy(self, energy: Energy, fields: CavityFields) -> None:
+        """Compute cavitation tension/pressure and charge-asymmetry cavity potential terms."""
+        need_grad = self.shape.requires_grad or (
+            (self._shape_ion is not None) and self._shape_ion.requires_grad
+        )
+        self._shape_vdw.requires_grad_(need_grad, clear=True)
+        surface_cavitation(
+            self._shape_vdw,
+            cavity_tension=self.cavity_tension,
+            energy=energy,
+            zero_nyquist=self.zero_nyquist,
+            cavity_pressure=self.cavity_pressure,
+        )
+        if (self._rho_tilde is not None) and self.phi_cavity:
+            rho_r = ~self._rho_tilde
+            energy["Aasym"] = (
+                self.phi_cavity
+                * (
+                    FieldR(self._shape_vdw.grid, data=1.0 - self._shape_vdw.data)
+                    ^ rho_r
+                )
+            ).detach()
+            if need_grad:
+                assert self._shape_vdw.grad is not None
+                self._shape_vdw.grad.data -= self.phi_cavity * rho_r.data
+
+    def propagate_shape_grad(self, fields: CavityFields) -> None:
+        """Propagate cavity and charge-asymmetry gradients to `sigma` and `rho_tilde`."""
+        grid = self._shape_vdw.grid
+        rho_tilde = fields.rho_tilde
+        if (rho_tilde is not None) and rho_tilde.requires_grad and self.phi_cavity:
+            assert rho_tilde.grad is not None
+            grad_rho = self.phi_cavity * (
+                ~FieldR(grid, data=1.0 - self._shape_vdw.data)
+            )
+            if self.zero_nyquist:
+                grad_rho.zero_nyquist()
+            rho_tilde.grad += grad_rho
+
+        sigma = fields.sigma
+        assert sigma is not None
+        if not sigma.requires_grad:
+            self._shape_vdw.requires_grad_(False, clear=True)
+            return
+
+        w_expand0, w_expand1, w_eta = self._get_kernels(grid)
+        (
+            activation_prime,
+            active0,
+            comb0,
+            sign0,
+            active1,
+            comb1,
+            sign1,
+        ) = self._grad_cache
+
+        A_shape_vdw = (
+            self._shape_vdw.grad.data.clone()
+            if (self._shape_vdw.grad is not None)
+            else torch.zeros_like(self._shape_vdw.data)
+        )
+        if self.shape.grad is not None:
+            A_shape_vdw += (
+                FieldR(grid, data=self.shape.grad.data * activation_prime)
+                .convolve(w_eta)
+                .data
+            )
+        self._shape_vdw.requires_grad_(False, clear=True)
+
+        A_sigma_ex0 = FieldR(
+            grid,
+            data=A_shape_vdw
+            * _d_log_erfc(active0, comb0, sign0, self._sigma_bar_c0, self.sigma),
+        )
+        A_sigma_cav = A_sigma_ex0.convolve(w_expand0).data
+        if (
+            (self._shape_ion is not None)
+            and (w_expand1 is not None)
+            and self._shape_ion.requires_grad
+            and (self._shape_ion.grad is not None)
+        ):
+            assert (active1 is not None) and (comb1 is not None) and (sign1 is not None)
+            A_sigma_ex1 = FieldR(
+                grid,
+                data=self._shape_ion.grad.data
+                * _d_log_erfc(active1, comb1, sign1, self._sigma_bar_c1, self.sigma),
+            )
+            A_sigma_cav += A_sigma_ex1.convolve(w_expand1).data
+
+        assert sigma.grad is not None
+        sigma.grad.data += A_sigma_cav
+
+
+# --- Log-erfc shape helper and solvent parameter table ---
+
+
+def _eval_log_erfc(
+    val: torch.Tensor, threshold: float, sigma: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return `(0.5 * erfc(eta * log(|val|/threshold)), active, comb, sign)`."""
+    eta = math.sqrt(0.5) / sigma
+    val_abs = val.abs()
+    active = val_abs > 1e-30
+    safe_abs = torch.where(active, val_abs, threshold)
+    comb = eta * torch.log(safe_abs / threshold)
+    shape = torch.where(active, 0.5 * torch.erfc(comb), 1.0)
+    return shape, active, comb, val.sign()
+
+
+def _d_log_erfc(
+    active: torch.Tensor,
+    comb: torch.Tensor,
+    sign: torch.Tensor,
+    threshold: float,
+    sigma: float,
+) -> torch.Tensor:
+    """Return analytical derivative `d(shape)/d(val)` corresponding to `_eval_log_erfc`."""
+    eta = math.sqrt(0.5) / sigma
+    return torch.where(
+        active,
+        (-eta / (threshold * math.sqrt(math.pi)))
+        * sign
+        * torch.exp(-comb * (comb + 1.0 / eta)),
+        0.0,
+    )
+
+
+class CANON_Params(NamedTuple):
+    """Parameters for the CANON nonlinear solvation model."""
+
+    sigma: float  #: Transition width in log(|grad n|^2)
+    eta_w_diel: float  #: Dielectric cavity expansion width [a0]
+    cavity_tension: float  #: Cavitation + dispersion surface tension [Eh/a0^2]
+    phi_cavity: float  #: Cavity potential for charge asymmetry [Eh]
+
+
+CANON_PARAMS: dict[str, CANON_Params] = {
+    "H2O": CANON_Params(
+        sigma=0.5**0.5,
+        eta_w_diel=2.4,
+        cavity_tension=5.0e-5,
+        phi_cavity=-0.035,
+    ),
+}
