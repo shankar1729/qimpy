@@ -13,11 +13,13 @@ from qimpy.io import InvalidInputException, Unit
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from . import Fluid, Linear, Nonlinear
-from .variants import CANDLE, GLSSA13, LA12, SCCS
+from .variants import CANDLE, GLSSA13, LA12, SCCS, SS17
 from .variants._isodensity import (
     GLSSA13_LINEAR_PARAMS,
     GLSSA13_NONLINEAR_PARAMS,
     SCCS_PARAMS,
+    SS17_LINEAR_PARAMS,
+    SS17_NONLINEAR_PARAMS,
 )
 from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
@@ -80,12 +82,14 @@ def _make_solute_fields(
 _VARIANT_CASES: list[tuple[type, dict[str, Any]]] = [
     (LA12, {}),
     (GLSSA13, {}),
+    (SS17, {}),
     (CANDLE, {}),
     *[(SCCS, {"parameterization": p, "epsilon_0": 78.4}) for p in SCCS_PARAMS.keys()],
 ]
 _VARIANT_IDS = [
     "LA12",
     "GLSSA13",
+    "SS17",
     "CANDLE",
     *[f"SCCS-{p}" for p in SCCS_PARAMS.keys()],
 ]
@@ -163,6 +167,7 @@ _FLUID_GRADIENT_CASES: list[
 ] = [
     ("linear", (True, True, True), {}, dict(threshold=1e-12, LA12={}), 0.06),
     ("linear", (True, True, True), {}, dict(threshold=1e-12, GLSSA13={}), 0.06),
+    ("linear", (True, True, True), {}, dict(threshold=1e-12, SS17={}), 0.06),
     (
         "linear",
         (True, True, True),
@@ -317,10 +322,24 @@ _FLUID_GRADIENT_CASES: list[
         ),
         0.15,
     ),
+    (
+        "nonlinear",
+        (True, True, True),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            SS17={},
+            ions=_IONS_1M_NACL,
+        ),
+        0.15,
+    ),
 ]
 _FLUID_GRADIENT_IDS = [
     "LA12",
     "GLSSA13",
+    "SS17",
     "GLSSA13-screened",
     "SCCS-g09",
     "SCCS-g09beta",
@@ -339,6 +358,7 @@ _FLUID_GRADIENT_IDS = [
     "NL-GLSSA13-screened",
     "NL-GLSSA13-isolated-autoembed",
     "NL-GLSSA13-slab-screened",
+    "NL-SS17",
 ]
 
 
@@ -470,13 +490,28 @@ def test_fluid_null_and_validation() -> None:
     with pytest.raises(InvalidInputException):
         SCCS(parameterization="invalid", solvent="H2O")  # type: ignore[arg-type]
 
-    for cls in (LA12, GLSSA13, SCCS):
+    for cls in (LA12, GLSSA13, SS17, SCCS):
         with pytest.raises(InvalidInputException):
             cls()  # missing explicit parameters when solvent=""
         with pytest.raises(InvalidInputException):
             cls(solvent="DMF")  # unparameterized solvent for these variants
 
     assert GLSSA13(solvent="CH3CN").nc == GLSSA13_LINEAR_PARAMS["CH3CN"].nc
+    assert SS17(solvent="H2O").nc == SS17_LINEAR_PARAMS["H2O"].nc
+    assert (
+        Fluid(
+            grid=grid, coulomb=coulomb, solvent="H2O", linear=dict(SS17={})
+        ).model.variant.cavity_tension
+        == SS17_LINEAR_PARAMS["H2O"].cavity_tension
+    )
+    ss_nl = Fluid(grid=grid, coulomb=coulomb, solvent="H2O", nonlinear=dict(SS17={}))
+    assert ss_nl.model.variant.nc == SS17_NONLINEAR_PARAMS["H2O"].nc
+    assert (
+        ss_nl.model.variant.cavity_tension
+        == SS17_NONLINEAR_PARAMS["H2O"].cavity_tension
+    )
+    with pytest.raises(InvalidInputException):
+        SS17(solvent="CH3CN")  # SS17 is H2O-only
     with pytest.raises(InvalidInputException):
         GLSSA13(
             solvent="CCl4", linear=False

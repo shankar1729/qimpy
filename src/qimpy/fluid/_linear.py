@@ -76,6 +76,7 @@ class Linear(LinearSolve[FieldH]):
         ions: Mapping[str, Any] | None = None,
         solvent: str = "",
         GLSSA13: dict | variants.GLSSA13 | None = None,
+        SS17: dict | variants.SS17 | None = None,
         LA12: dict | variants.LA12 | None = None,
         SCCS: dict | variants.SCCS | None = None,
         CANDLE: dict | variants.CANDLE | None = None,
@@ -106,6 +107,7 @@ class Linear(LinearSolve[FieldH]):
             TreeNode.ChildOptions(
                 "GLSSA13", variants.GLSSA13, GLSSA13, solvent=solvent
             ),
+            TreeNode.ChildOptions("SS17", variants.SS17, SS17, solvent=solvent),
             TreeNode.ChildOptions("LA12", variants.LA12, LA12, solvent=solvent),
             TreeNode.ChildOptions(
                 "SCCS", variants.SCCS, SCCS, solvent=solvent, epsilon_0=self.epsilon_0

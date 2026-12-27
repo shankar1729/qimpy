@@ -98,11 +98,15 @@ class GLSSA13(TreeNode):
         super().__init__()
         set_component_properties(
             solvent,
-            GLSSA13_LINEAR_PARAMS if linear else GLSSA13_NONLINEAR_PARAMS,
+            self._get_params(linear),
             dict(nc=nc, sigma=sigma, cavity_tension=cavity_tension),
             self,
         )
         self.zero_nyquist = zero_nyquist
+
+    @staticmethod
+    def _get_params(linear: bool) -> dict[str, "GLSSA13_Params"]:
+        return GLSSA13_LINEAR_PARAMS if linear else GLSSA13_NONLINEAR_PARAMS
 
     # Share cavity definition with LA12 (only differs in fit nc values):
     update_shape = LA12.update_shape
@@ -124,8 +128,20 @@ class GLSSA13(TreeNode):
             ).divergence(zero_nyquist=self.zero_nyquist)
 
 
+class SS17(GLSSA13):
+    """Refit GLSSA13 linear and nonlinear solvation models, as defined in:
+
+    R. Sundararaman and K. A. Schwarz,
+    J. Chem. Phys. 146, 084111 (2017) (arXiv:1612.00931).
+    """
+
+    @staticmethod
+    def _get_params(linear: bool) -> dict[str, "GLSSA13_Params"]:
+        return SS17_LINEAR_PARAMS if linear else SS17_NONLINEAR_PARAMS
+
+
 class GLSSA13_Params(NamedTuple):
-    """Parameters for the LA12 model"""
+    """Parameters for GLSSA13-family isodensity + surface-tension models."""
 
     nc: float  #: threshold electron density
     sigma: float  #: transition width in log(n)
@@ -160,6 +176,14 @@ GLSSA13_LINEAR_PARAMS: dict[str, GLSSA13_Params] = {
 GLSSA13_NONLINEAR_PARAMS: dict[str, GLSSA13_Params] = {
     "H2O": GLSSA13_Params(nc=1.0e-3, sigma=0.6, cavity_tension=9.5e-6),
     **_GLSSA13_SHARED_PARAMS,
+}
+
+SS17_LINEAR_PARAMS: dict[str, GLSSA13_Params] = {
+    "H2O": GLSSA13_Params(nc=1.4e-3, sigma=0.6, cavity_tension=4.2e-5),
+}
+
+SS17_NONLINEAR_PARAMS: dict[str, GLSSA13_Params] = {
+    "H2O": GLSSA13_Params(nc=2.2e-3, sigma=0.6, cavity_tension=2.6e-5),
 }
 
 
