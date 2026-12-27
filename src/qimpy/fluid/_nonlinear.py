@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+from scipy import optimize
 import torch
 
 import qimpy
@@ -169,6 +170,7 @@ class Nonlinear(Minimize[FieldH]):
         self._Kdiag[Kinv < cut] = 0.0
 
     def constrain(self, v: FieldH) -> FieldH:
+        """Apply Nyquist zeroing and zero `G=0` for unscreened fluids."""
         if self.zero_nyquist:
             v.zero_nyquist()
         if self._screening is None:
@@ -176,9 +178,11 @@ class Nonlinear(Minimize[FieldH]):
         return v
 
     def step(self, direction: FieldH, step_size: float) -> None:
+        """Advance potential state along `direction` by `step_size`."""
         self.phi_tilde += step_size * direction
 
     def report(self, i_iter: int) -> bool:
+        """Record latest iteration count for logging."""
         self._n_iter_last = i_iter
         return False
 
@@ -186,9 +190,12 @@ class Nonlinear(Minimize[FieldH]):
         """Evaluate variational Poisson-Boltzmann objective `PhiPB` and gradient."""
         phi_tilde = self.phi_tilde
         s = self.variant.shape.data
+
+        # Vacuum electrostatic energy and external solute coupling:
         Kinv_phi = FieldH(self.grid, data=(self._Gsq / (4.0 * np.pi)) * phi_tilde.data)
         A_vac_minus_coul = (0.5 * Kinv_phi - self._rho_tilde) ^ phi_tilde
 
+        # Solvent dielectric and optional ionic screening contributions:
         Dphi = (~phi_tilde.gradient(zero_nyquist=self.zero_nyquist)).data
         A_diel, A_Dphi, _ = self._dielectric.apply(
             s, Dphi, need_dphi=(not energy_only), need_shape=False
@@ -206,6 +213,7 @@ class Nonlinear(Minimize[FieldH]):
         A_int = FieldR(self.grid, data=A).integral()
         state.energy["PhiPB"] = (self._A0 + A_vac_minus_coul + A_int).detach()
 
+        # Assemble constrained gradient (and preconditioned gradient):
         if not energy_only:
             assert A_Dphi is not None
             grad_phi_tilde = -(~FieldR(self.grid, data=A_Dphi)).divergence(
@@ -229,6 +237,7 @@ class Nonlinear(Minimize[FieldH]):
         ions: qimpy.dft.ions.Ions | None = None,
         embedder: Embedder | None = None,
     ) -> None:
+        """Solve nonlinear Poisson-Boltzmann equation and update energy and gradients."""
         if self.zero_nyquist:
             rho_tilde.zero_nyquist()
         phi_ext_tilde = self.coulomb.kernel_fluid(rho_tilde)
@@ -237,7 +246,7 @@ class Nonlinear(Minimize[FieldH]):
         )
         shape = self.variant.shape
 
-        # Store current solute charge and minimize variational PB functional:
+        # Store solute charge and minimize variational Poisson-Boltzmann functional:
         self._rho_tilde = rho_tilde
         self._A0 = 0.5 * (rho_tilde ^ phi_ext_tilde)
         self.constrain(self.phi_tilde)
@@ -344,10 +353,13 @@ def _dielectric_kernel(
     need_shape: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Fused kernel for nonlinear dipolar saturation + optical polarizability."""
+    # Map dimensionless field x = p*|grad phi|/T onto bounded [0, 1] spline domain:
     E_sq = Dphi.square().sum(dim=0)
     x = p_by_T * E_sq.sqrt()
     inv_xp1 = 1.0 / (1.0 + x)
     x_mapped = (x * inv_xp1).clamp(max=1.0 - 1e-13)
+
+    # Evaluate splined F(x)/x^2 and assemble energy + field/shape derivatives:
     f_by_x_sq, df_by_x_sq = _eval_poly_01(x_mapped, inv_dx, poly_coeff, need_dphi)
     F = f_by_x_sq * (x * x)
     A_Dphi: torch.Tensor | None = None
@@ -370,10 +382,13 @@ def _screening_kernel(
     need_shape: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Fused kernel for asymmetric hard-sphere-packing ionic screening."""
+    # Map dimensionless potential V = Z*phi/T onto [0, 2] coordinate (V_mapped + 1):
     V = Z_by_T * phi
     sqrt_term = torch.sqrt(1.0 + 4.0 * V * V)
     inv_1p_sqrt = 1.0 / (1.0 + sqrt_term)
     V_mapped_p1 = (1.0 + 2.0 * V * inv_1p_sqrt).clamp(min=1e-13, max=2.0 - 1e-13)
+
+    # Spline stores 1 / (1 + F/(N_ion*T)) so both V -> +/-inf tails decay smoothly to 0:
     E_inv, dE_inv = _eval_poly_01(V_mapped_p1, inv_dx, poly_coeff, need_phi)
     E = 1.0 / E_inv
     F = (E - 1.0) * NT
@@ -390,7 +405,9 @@ def _screening_kernel(
 class _DielectricLookup:
     """Rotational dipole saturation + optical polarizability energy evaluator."""
 
-    _DX: float = 1.0 / 512.0
+    _DX: float = (
+        1.0 / 512.0
+    )  #: Uniform grid spacing in mapped variable x/(1+x) in [0, 1]
 
     def __init__(
         self,
@@ -402,6 +419,7 @@ class _DielectricLookup:
         eps_bulk: float,
         eps_inf: float,
     ) -> None:
+        """Tabulate nonlinear dielectric response `F(|nabla phi|)/x^2` as a quintic spline."""
         if p_mol <= 0.0:
             raise InvalidInputException(
                 "Nonlinear fluid requires positive dipole moment `p_mol`."
@@ -411,6 +429,7 @@ class _DielectricLookup:
         Np = N_mol * p_mol
         self.p_by_T = p_mol / T
         NT = N_mol * T
+        # Self-consistent Kirkwood-like local-field correlation parameter alpha and optical term X:
         alpha = 3.0 - 4.0 * math.pi * Np * p_mol / (T * (eps_bulk - eps_inf))
         if alpha < 0.0:
             raise InvalidInputException(
@@ -423,6 +442,7 @@ class _DielectricLookup:
         X = (eps_inf - 1.0) * T / (4.0 * math.pi * Np * p_mol)
 
         def calc_functions(eps: float) -> tuple[float, float]:
+            """Return `(L(eps)/eps, ln(sinh(eps)/eps))` with small/large-`eps` asymptotics."""
             eps_sq = eps * eps
             if eps < 0.1:
                 frac = 1.0 / 3.0 + eps_sq * (
@@ -441,25 +461,23 @@ class _DielectricLookup:
             return frac, logsinch
 
         def x_from_eps(eps: float) -> float:
+            """Evaluate external field parameter `x` from local effective field `eps`."""
             frac, _ = calc_functions(eps)
             return eps * (1.0 - alpha * frac)
 
         def eps_from_x(x: float) -> float:
-            eps_lo = x
-            while x_from_eps(eps_lo) > x:
-                eps_lo *= 0.95
-            eps_hi = eps_lo
-            while x_from_eps(eps_hi) < x:
-                eps_hi *= 1.05
-            eps = 0.5 * (eps_hi + eps_lo)
-            while (eps_hi - eps_lo) > (eps * 1e-13):
-                if x_from_eps(eps) < x:
-                    eps_lo = eps
-                else:
-                    eps_hi = eps
-                eps = 0.5 * (eps_hi + eps_lo)
-            return eps
+            """Invert `x_from_eps` using analytic bounds `[x, x + alpha + 1]`."""
+            return float(
+                optimize.brentq(
+                    lambda eps: x_from_eps(eps) - x,
+                    x,
+                    x + alpha + 1.0,
+                    xtol=1e-15,
+                    rtol=1e-14,
+                )
+            )
 
+        # Sample F(x)/x^2 across xm = x/(1+x) in [0, 1] including analytic limits:
         n_samples = 513  # x_mapped in [0, 1] at dx = 1/512
         samples = np.empty(n_samples, dtype=np.float64)
         for i in range(n_samples):
@@ -506,7 +524,7 @@ class _DielectricLookup:
 class _ScreeningLookup:
     """Hard-sphere-packing modified Poisson-Boltzmann ionic screening evaluator."""
 
-    _DX: float = 1.0 / 512.0
+    _DX: float = 1.0 / 512.0  #: Uniform spacing in 1 + V_mapped on [0, 2]
 
     def __init__(
         self,
@@ -518,9 +536,11 @@ class _ScreeningLookup:
         Vhs_plus: float,
         Vhs_minus: float,
     ) -> None:
+        """Tabulate `1 / (1 + F_ion(V)/(N_ion*T))` over `V_mapped in [-1, 1]`."""
         self.linear = bool(linear)
         self.NT = N_ion * T
         self.Z_by_T = Z_anion / T
+        # Bulk hard-sphere packing fractions for cation, anion, and total:
         x0_plus = N_ion * Vhs_plus
         x0_minus = N_ion * Vhs_minus
         x0 = x0_plus + x0_minus
@@ -534,6 +554,7 @@ class _ScreeningLookup:
             return
 
         def f_HS(x: float) -> tuple[float, float]:
+            """Return hard-sphere excess free energy density per `NT` and derivative d/dx."""
             den = 1.0 / (1.0 - x)
             den0 = 1.0 / (1.0 - x0)
             comb = (x - x0) * den * den0
@@ -542,6 +563,7 @@ class _ScreeningLookup:
             return prefac * comb * comb, prefac * 2.0 * comb * comb_x
 
         def root_func(x: float, V: float) -> float:
+            """Residual of self-consistent total ion packing fraction `x(V)`."""
             _, f_x = f_HS(x)
             return x - (
                 x0_plus * math.exp(-V - f_x * x0_plus)
@@ -549,21 +571,21 @@ class _ScreeningLookup:
             )
 
         def x_from_V(V: float) -> float:
+            """Solve for local packing fraction `x in (0, 1)` at dimensionless potential `V`."""
+            # Expand bracket outward from bulk fraction x0 to avoid exp overflow near x -> 0:
             x_lo = x0
             while root_func(x_lo, V) > 0.0:
                 x_lo *= 0.5
             x_hi = x_lo
             while root_func(x_hi, V) < 0.0:
                 x_hi = 0.5 * (1.0 + x_hi)
-            x = 0.5 * (x_hi + x_lo)
-            while (x_hi - x_lo) > (x * 1e-13):
-                if root_func(x, V) < 0.0:
-                    x_lo = x
-                else:
-                    x_hi = x
-                x = 0.5 * (x_hi + x_lo)
-            return x
+            return float(
+                optimize.brentq(
+                    root_func, x_lo, x_hi, args=(V,), xtol=1e-15, rtol=1e-14
+                )
+            )
 
+        # Sample reciprocal screening free energy on mapped domain V_mapped in [-1, 1]:
         n_samples = 1025  # V_mapped in [-1, 1] shifted to [0, 2] at dx = 1/512
         samples = np.empty(n_samples, dtype=np.float64)
         for i in range(n_samples):
@@ -617,6 +639,7 @@ class _ScreeningLookup:
 
 
 def _resolve_ion(spec: str | dict | IonProperty, role: str) -> IonProperty:
+    """Resolve cation/anion preset name, dict override, or `IonProperty`."""
     if isinstance(spec, IonProperty):
         return spec
     if isinstance(spec, dict):
@@ -638,6 +661,8 @@ def _init_screening(
     cation: str | dict | IonProperty,
     anion: str | dict | IonProperty,
 ) -> tuple[_ScreeningLookup | None, float | None]:
+    """Validate Z:Z electrolyte inputs and initialize optional screening evaluator."""
+    # Resolve symmetric valence pair:
     cat = _resolve_ion(cation, "cation")
     an = _resolve_ion(anion, "anion")
     if abs(cat.Z + an.Z) > 1e-12:
@@ -646,6 +671,7 @@ def _init_screening(
         )
     Z_sq = an.Z * an.Z
 
+    # Convert between bulk molarity (`ion_concentration`) and Debye length (`screening_length`):
     if (ion_concentration is not None) and (screening_length is not None):
         raise InvalidInputException(
             "Specify at most one of `ion_concentration` and `screening_length`."
