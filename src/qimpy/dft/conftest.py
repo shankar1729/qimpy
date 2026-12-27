@@ -357,3 +357,20 @@ def system_H2O_isolated_fluid(test_pseudo_dir: Path) -> System:
         ),
         scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
     )
+
+
+@pytest.fixture
+def system_H2O_candle(test_pseudo_dir: Path) -> System:
+    return _make_H2O_system(
+        test_pseudo_dir,
+        periodic=(False, False, False),
+        fluid=dict(
+            solvent="H2O",
+            linear=dict(
+                threshold=1e-11,
+                screening_length=5.0,
+                CANDLE=dict(),
+            ),
+        ),
+        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
+    )

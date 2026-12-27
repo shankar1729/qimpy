@@ -13,7 +13,7 @@ from qimpy.io import InvalidInputException, Unit
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from . import Fluid
-from .variants import GLSSA13, LA12, SCCS
+from .variants import CANDLE, GLSSA13, LA12, SCCS
 from .variants._isodensity import SCCS_PARAMS
 
 
@@ -70,11 +70,13 @@ def _make_solute_fields(
 _VARIANT_CASES: list[tuple[type, dict[str, Any]]] = [
     (LA12, {}),
     (GLSSA13, {}),
+    (CANDLE, {}),
     *[(SCCS, {"parameterization": p, "epsilon_0": 78.4}) for p in SCCS_PARAMS.keys()],
 ]
 _VARIANT_IDS = [
     "LA12",
     "GLSSA13",
+    "CANDLE",
     *[f"SCCS-{p}" for p in SCCS_PARAMS.keys()],
 ]
 
@@ -109,7 +111,9 @@ def test_variant_shape_and_energy_gradients(
     # Check shape limits and variant-specific energy terms:
     variant.update_shape(n)
     shape_data = variant.shape.data
-    assert torch.all((shape_data >= 0.0) & (shape_data <= 1.0))
+    assert torch.all((shape_data >= -1e-2) & (shape_data <= 1.0 + 1e-2))
+    if not isinstance(variant, CANDLE):
+        assert torch.all((shape_data >= 0.0) & (shape_data <= 1.0))
 
     energy0 = Energy(name="Atest")
     variant.update_energy(energy0)
@@ -117,6 +121,9 @@ def test_variant_shape_and_energy_gradients(
         assert len(energy0) == 0
     elif isinstance(variant, GLSSA13):
         assert "Acavity" in energy0
+    elif isinstance(variant, CANDLE):
+        assert "Acavity" in energy0
+        assert "Adisp" in energy0
     elif isinstance(variant, SCCS):
         assert torch.all(shape_data[n.data[0] <= variant.rho_min] == 1.0)
         assert torch.all(shape_data[n.data[0] >= variant.rho_max] == 0.0)
@@ -156,6 +163,14 @@ _LINEAR_CASES: list[tuple[tuple[bool, bool, bool], dict[str, Any], dict[str, Any
         dict(embed_scale=3),
         dict(SCCS=dict(parameterization="g09beta"), screening_length=5.0),
     ),
+    ((True, True, True), {}, dict(CANDLE={})),
+    ((True, True, True), {}, dict(CANDLE={}, screening_length=5.0)),
+    ((False, False, False), {}, dict(CANDLE={}, screening_length=5.0)),
+    (
+        (True, True, False),
+        dict(embed=True),
+        dict(CANDLE={}, screening_length=5.0),
+    ),
 ]
 _LINEAR_IDS = [
     "LA12",
@@ -169,6 +184,10 @@ _LINEAR_IDS = [
     "GLSSA13-isolated-autoembed",
     "SCCS-slab-screened",
     "SCCS-isolated-scale3",
+    "CANDLE",
+    "CANDLE-screened",
+    "CANDLE-isolated-autoembed",
+    "CANDLE-slab-screened",
 ]
 
 
@@ -195,6 +214,8 @@ def test_linear_fluid_gradients(
     assert fluid.enabled
     assert coulomb.embed == (not all(periodic))
     n, rho_tilde, dn, drho_tilde = _make_solute_fields(grid)
+    # Give solute net negative charge (anion-like) so CANDLE asymmetry x > 0 is active:
+    rho_tilde = rho_tilde + ~(_make_gaussian_field(grid, peak=0.06, width=0.9)[0])
 
     def eval_fluid(
         cur_n: FieldR, cur_rho_tilde: FieldH, *, need_grad: bool = False
@@ -242,6 +263,11 @@ def test_fluid_null_and_validation() -> None:
             cls()  # missing explicit parameters when solvent=""
         with pytest.raises(InvalidInputException):
             cls(solvent="CH3CN")  # unsupported solvent
+
+    with pytest.raises(InvalidInputException):
+        CANDLE()  # missing explicit parameters when solvent=""
+    candle_ch3cn = CANDLE(solvent="CH3CN")
+    assert candle_ch3cn.p_cavity == -31.0
 
     # Non-periodic fluid must fail if embed=False is explicitly forced:
     grid_iso = _make_test_grid((8, 8, 8), periodic=(False, False, False))

@@ -1,6 +1,6 @@
 """Isodensity-cavity solvation model variants."""
 
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import torch
 import numpy as np
@@ -35,15 +35,17 @@ class LA12(TreeNode):
         super().__init__()
         set_solvent_properties(solvent, LA12_PARAMS, dict(nc=nc, sigma=sigma), self)
 
-    def update_shape(self, n_in: FieldR) -> None:
+    def update_shape(self, n_in: FieldR, **_kwargs: Any) -> None:
         n = n_in.data[0]
         eta = np.sqrt(0.5) / self.sigma
         self._n_sign = n.sign()
         self._erfc_arg = eta * (n.abs() / self.nc).log()
         self.shape = FieldR(n_in.grid, data=0.5 * torch.erfc(self._erfc_arg))
 
-    def propagate_shape_grad(self, n_in: FieldR) -> None:
-        assert (self.shape.grad is not None) and (n_in.grad is not None)
+    def propagate_shape_grad(self, n_in: FieldR, **_kwargs: Any) -> None:
+        if n_in.grad is None:
+            return
+        assert self.shape.grad is not None
         eta = np.sqrt(0.5) / self.sigma
         prefactor = (
             (-eta / (self.nc * np.sqrt(np.pi))) * self.shape.grad.data * self._n_sign
@@ -51,7 +53,7 @@ class LA12(TreeNode):
         exp_arg = -self._erfc_arg * (self._erfc_arg + 1.0 / eta)
         n_in.grad.data[0] += prefactor * torch.exp(exp_arg)
 
-    def update_energy(self, energy: Energy) -> None:
+    def update_energy(self, energy: Energy, **_kwargs: Any) -> None:
         pass  # purely electrostatic model
 
 
@@ -105,7 +107,7 @@ class GLSSA13(TreeNode):
     update_shape = LA12.update_shape
     propagate_shape_grad = LA12.propagate_shape_grad
 
-    def update_energy(self, energy: Energy) -> None:
+    def update_energy(self, energy: Energy, **_kwargs: Any) -> None:
         """Surface-area based cavitation energy."""
         Dshape = self.shape.gradient(zero_nyquist=self.zero_nyquist)
         surface_density = FieldR(Dshape.grid, data=Dshape.data.norm(dim=0))
@@ -250,13 +252,13 @@ class SCCS(TreeNode):
         )
         return shape, dshape
 
-    def update_shape(self, n_in: FieldR) -> None:
+    def update_shape(self, n_in: FieldR, **_kwargs: Any) -> None:
         n = n_in.data[0]
         self._n = FieldR(n_in.grid, data=n)
         shape_data, _ = self._eval_shape(n)
         self.shape = FieldR(n_in.grid, data=shape_data)
 
-    def update_energy(self, energy: Energy) -> None:
+    def update_energy(self, energy: Energy, **_kwargs: Any) -> None:
         """Quantum-surface tension and cavitation volume energy."""
         if self.cavity_pressure:
             volume = self.shape.grid.lattice.volume - self.shape.integral().detach()
@@ -294,8 +296,10 @@ class SCCS(TreeNode):
                     - Dn_grad.divergence(zero_nyquist=self.zero_nyquist).data
                 )
 
-    def propagate_shape_grad(self, n_in: FieldR) -> None:
-        assert (self.shape.grad is not None) and (n_in.grad is not None)
+    def propagate_shape_grad(self, n_in: FieldR, **_kwargs: Any) -> None:
+        if n_in.grad is None:
+            return
+        assert self.shape.grad is not None
         _, dshape = self._eval_shape(n_in.data[0], need_grad=True)
         assert dshape is not None
         n_in.grad.data[0] += self.shape.grad.data * dshape

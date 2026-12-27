@@ -3,7 +3,10 @@
 # List exported symbols for doc generation
 __all__ = (
     "DielectricProperty",
+    "CavitationProperty",
     "DIELECTRIC_PROPERTIES",
+    "CAVITATION_PROPERTIES",
+    "DEFAULT_TEMPERATURE",
     "set_solvent_properties",
     "Linear",
     "Fluid",
@@ -12,7 +15,10 @@ __all__ = (
 
 from ._solvent_properties import (
     DielectricProperty,
+    CavitationProperty,
     DIELECTRIC_PROPERTIES,
+    CAVITATION_PROPERTIES,
+    DEFAULT_TEMPERATURE,
     set_solvent_properties,
 )
 from ._linear import Linear

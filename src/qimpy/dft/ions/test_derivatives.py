@@ -35,6 +35,7 @@ def _check_central_diff(
         ("system_H2O", False, True),
         ("system_H2O_fluid", False, True),
         ("system_H2O_isolated_fluid", False, True),
+        ("system_H2O_candle", False, True),
     ],
     ids=[
         "Si",
@@ -49,6 +50,7 @@ def _check_central_diff(
         "H2O",
         "H2O_fluid",
         "H2O_isolated_fluid",
+        "H2O_candle",
     ],
 )
 def test_derivatives_grad_geom(

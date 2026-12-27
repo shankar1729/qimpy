@@ -16,6 +16,43 @@ DIELECTRIC_PROPERTIES: dict[str, DielectricProperty] = {
     "H2O": DielectricProperty(
         epsilon_0=78.4, epsilon_inf=1.77, p_mol=0.92466, N_bulk=4.9383e-3
     ),
+    "CH3CN": DielectricProperty(
+        epsilon_0=38.8, epsilon_inf=1.81, p_mol=1.89, N_bulk=1.709e-3
+    ),
+}
+
+
+def antoine_pvap(T: float, A: float, B: float, C: float) -> float:
+    """Return vapor pressure in atomic units via Antoine equation ``10**(A - B / (C + T_K))`` [kPa]."""
+    T_K = T / Unit.MAP["K"]
+    return Unit.MAP["kPa"] * (10.0 ** (A - B / (C + T_K)))
+
+
+DEFAULT_TEMPERATURE: float = 298.0 * Unit.MAP["K"]
+
+
+class CavitationProperty(NamedTuple):
+    """Solvent cavitation parameters for nonlocal WDA fluid models."""
+
+    N_bulk: float  #: Bulk number density of solvent molecules
+    R_vdw: float  #: Solvent van der Waals radius [a0]
+    P_vap: float  #: Solvent vapor pressure at default T [Eh/a0^3]
+    sigma_bulk: float  #: Bulk liquid surface tension [Eh/a0^2]
+
+
+CAVITATION_PROPERTIES: dict[str, CavitationProperty] = {
+    "H2O": CavitationProperty(
+        N_bulk=4.9383e-3,
+        R_vdw=1.385 * Unit.MAP["Angstrom"],
+        P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 7.31549, 1794.88, -34.764),
+        sigma_bulk=4.62e-5,
+    ),
+    "CH3CN": CavitationProperty(
+        N_bulk=1.709e-3,
+        R_vdw=2.12 * Unit.MAP["Angstrom"],
+        P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 6.52111, 1492.375, -24.208),
+        sigma_bulk=1.88e-5,
+    ),
 }
 
 

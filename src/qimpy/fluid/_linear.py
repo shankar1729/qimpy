@@ -1,12 +1,14 @@
-from typing import Protocol
+from __future__ import annotations
+from typing import Any, Protocol
 
 import numpy as np
 import torch
 
+import qimpy
 from qimpy import log, Energy, TreeNode
 from qimpy.io import CheckpointPath
 from qimpy.algorithms import LinearSolve
-from qimpy.grid import Grid, FieldH, FieldR
+from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from qimpy.profiler import stopwatch
 from . import variants, set_solvent_properties, DIELECTRIC_PROPERTIES
@@ -17,15 +19,15 @@ class Variant(Protocol):
 
     shape: FieldR  #: cavity shape function
 
-    def update_shape(self, n: FieldR) -> None:
+    def update_shape(self, n: FieldR, **kwargs: Any) -> None:
         """Update `shape` from real-space electron density `n`."""
         ...
 
-    def propagate_shape_grad(self, n: FieldR) -> None:
+    def propagate_shape_grad(self, n: FieldR, **kwargs: Any) -> None:
         """Propagate gradient from `shape.grad` to `n.grad` (accumulate)."""
         ...
 
-    def update_energy(self, energy: Energy) -> None:
+    def update_energy(self, energy: Energy, **kwargs: Any) -> None:
         """Update shape-dependent energy terms, e.g., cavitation and dispersion.
         If `shape.requires_grad`, accumulate corresponding gradient to `shape.grad`."""
         ...
@@ -61,6 +63,7 @@ class Linear(LinearSolve[FieldH]):
         GLSSA13: dict | variants.GLSSA13 | None = None,
         LA12: dict | variants.LA12 | None = None,
         SCCS: dict | variants.SCCS | None = None,
+        CANDLE: dict | variants.CANDLE | None = None,
         zero_nyquist: bool = True,
         verbose: bool = False,
     ):
@@ -91,6 +94,13 @@ class Linear(LinearSolve[FieldH]):
             TreeNode.ChildOptions("LA12", variants.LA12, LA12, solvent=solvent),
             TreeNode.ChildOptions(
                 "SCCS", variants.SCCS, SCCS, solvent=solvent, epsilon_0=self.epsilon_0
+            ),
+            TreeNode.ChildOptions(
+                "CANDLE",
+                variants.CANDLE,
+                CANDLE,
+                solvent=solvent,
+                zero_nyquist=zero_nyquist,
             ),
             have_default=True,
         )
@@ -140,23 +150,33 @@ class Linear(LinearSolve[FieldH]):
         return (~(self.eps_inv * r_bar)).convolve(self.Kkernel)
 
     @stopwatch(name="Linear.calculate")
-    def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
-        self.variant.update_shape(n)
+    def update(
+        self,
+        n: FieldR,
+        rho_tilde: FieldH,
+        phi_o_offset: float,
+        ions: qimpy.dft.ions.Ions | None = None,
+        embedder: Embedder | None = None,
+    ) -> None:
+        if self.zero_nyquist:
+            rho_tilde.zero_nyquist()
+        phi_ext_tilde = self.coulomb.kernel_fluid(rho_tilde)
+        self.variant.update_shape(
+            n, phi_ext_tilde=phi_ext_tilde, ions=ions, embedder=embedder
+        )
         shape = self.variant.shape
         self.epsilon = 1.0 + (self.epsilon_0 - 1.0) * shape
         self._update_preconditioner()
 
-        if self.zero_nyquist:
-            rho_tilde.zero_nyquist()
         n_iter = self.solve(rho_tilde, self.phi_tilde)
         log.info(f"  Fluid: solve completed in {n_iter} iterations")
 
         # Electrostatic contributions:
-        phi_ext_tilde = self.coulomb.kernel_fluid(rho_tilde)
         self.energy["Acoulomb"] = -0.5 * (
             self.phi_tilde ^ self.hessian(self.phi_tilde)
         ) + ((self.phi_tilde - 0.5 * phi_ext_tilde) ^ rho_tilde)
-        if n.requires_grad:
+        need_forces = (ions is not None) and ions.positions.requires_grad
+        if n.requires_grad or need_forces:
             grad_phi_sq = (
                 (~self.phi_tilde.gradient(zero_nyquist=self.zero_nyquist))
                 .data.square()
@@ -171,16 +191,21 @@ class Linear(LinearSolve[FieldH]):
                 phi_sq = (~self.phi_tilde).data.square()
                 shape.grad.data -= (self.kappa_sq / (8 * np.pi)) * phi_sq
 
-        # Cavitation terms:
-        self.variant.update_energy(self.energy)
+        # Cavitation / dispersion terms:
+        self.variant.update_energy(self.energy, ions=ions, embedder=embedder)
 
         # Corrections due to ion width:
         phi_ext_tilde.o += phi_o_offset
         self.energy["muShift"] = -phi_o_offset * rho_tilde.integral()
 
         # Propagate gradients as needed:
-        if n.requires_grad:
-            self.variant.propagate_shape_grad(n)
+        if n.requires_grad or need_forces or rho_tilde.requires_grad:
+            self.variant.propagate_shape_grad(
+                n,
+                rho_tilde_grad=(rho_tilde.grad if rho_tilde.requires_grad else None),
+                coulomb=self.coulomb,
+                ions=ions,
+            )
         if rho_tilde.requires_grad:
             grad_rho = self.phi_tilde - phi_ext_tilde
             if self.zero_nyquist:

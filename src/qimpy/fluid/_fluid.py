@@ -20,13 +20,20 @@ class Model(Protocol):
         """Configure grid-dependent allocations and preconditioners for `grid`."""
         ...
 
-    def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
+    def update(
+        self,
+        n: FieldR,
+        rho_tilde: FieldH,
+        phi_o_offset: float,
+        ions: qimpy.dft.ions.Ions | None = None,
+        embedder: Embedder | None = None,
+    ) -> None:
         """Update fluid given real-space electron density `n` to determine
         cavity and total solute charge density `rho_tilde`.
         Use offset `phi_o_offset` when calculating solute potential
         to account for the finite ionic width used in `rho_tilde`.
-        Update `energy` and accumulate gradients to `n.grad`
-        and `rho_tilde.grad` if corresponding requires_grad is set."""
+        Update `energy` and accumulate gradients to `n.grad`,
+        `rho_tilde.grad`, and `ions.positions.grad` if requested."""
         ...
 
 
@@ -93,10 +100,16 @@ class Fluid(TreeNode):
         if grid_fluid is not self.model.grid:
             self.model.set_grid(grid_fluid)
 
-    def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
+    def update(
+        self,
+        n: FieldR,
+        rho_tilde: FieldH,
+        phi_o_offset: float,
+        ions: qimpy.dft.ions.Ions | None = None,
+    ) -> None:
         """Evaluate fluid model on `n` and `rho_tilde`, embedding if configured."""
         if self.embedder is None:
-            self.model.update(n, rho_tilde, phi_o_offset)
+            self.model.update(n, rho_tilde, phi_o_offset, ions=ions, embedder=None)
             return
 
         # Expand input fields to larger grid:
@@ -108,7 +121,9 @@ class Fluid(TreeNode):
             rho_tilde_large.requires_grad_(True, clear=True)
 
         # Update model on larger grid:
-        self.model.update(n_large, rho_tilde_large, phi_o_offset)
+        self.model.update(
+            n_large, rho_tilde_large, phi_o_offset, ions=ions, embedder=self.embedder
+        )
 
         # Shrink gradients back to original grid:
         if n.requires_grad:
@@ -131,7 +146,14 @@ class Null(TreeNode):
         self.grid = grid
         self.energy = Energy()
 
-    def update(self, n: FieldR, rho_tilde: FieldH, phi_o_offset: float) -> None:
+    def update(
+        self,
+        n: FieldR,
+        rho_tilde: FieldH,
+        phi_o_offset: float,
+        ions: qimpy.dft.ions.Ions | None = None,
+        embedder: Embedder | None = None,
+    ) -> None:
         pass
 
 
@@ -160,7 +182,9 @@ class FluidTerm:
         assert fields.n is not None
         rho_tilde = fields.n_tilde[0] + system.ions.rho_tilde  # total solute charge
         rho_tilde.requires_grad_(requires_grad, clear=True)
-        self.fluid.update(fields.n, rho_tilde, system.ions.phi_o_offset)
+        self.fluid.update(
+            fields.n, rho_tilde, system.ions.phi_o_offset, ions=system.ions
+        )
         return rho_tilde
 
     def update(
