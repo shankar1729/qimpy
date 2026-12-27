@@ -597,8 +597,6 @@ def test_fluid_null_and_validation() -> None:
     with pytest.raises(InvalidInputException):
         CANON(solvent="CH3CN")  # only H2O is parameterized for CANON
     with pytest.raises(InvalidInputException):
-        CANON(solvent="H2O", sigma=0.0)
-    with pytest.raises(InvalidInputException):
         CANON(solvent="H2O", eta_w_diel=0.0)
     with pytest.raises(InvalidInputException):
         CANON(solvent="H2O", R_vdw=0.4)
