@@ -38,7 +38,7 @@ class D2(TreeNode):
         s6: float | None = None,
         r_cut: float = 200.0,
         overrides: (
-            Mapping[str, Mapping[str, float] | Sequence[float] | Params] | str | None
+            Mapping[str, Mapping[str, float] | Sequence[float] | D2.Params] | str | None
         ) = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
@@ -139,9 +139,9 @@ class D2(TreeNode):
     @staticmethod
     def get_params(
         atomic_number: int,
-        overrides: Mapping[str, Params] | None = None,
+        overrides: Mapping[str, D2.Params] | None = None,
         symbol: str | None = None,
-    ) -> Params:
+    ) -> D2.Params:
         """Return DFT-D2 `(C6, R0)` parameters in atomic units for `atomic_number`."""
         if atomic_number == -1:  # Unit particle used by fluid dispersion models
             return D2.Params(_SI_TO_C6_AU, 0.0)
