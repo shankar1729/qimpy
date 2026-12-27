@@ -212,6 +212,18 @@ def system_Si_vdw(make_dft_system: Callable[..., System]) -> System:
 
 
 @pytest.fixture
+def system_Si_d3(make_dft_system: Callable[..., System]) -> System:
+    return make_dft_system(
+        "Fd3m_diamond",
+        delta=0.01,
+        ultrasoft=True,
+        ke_cutoff=10.0,
+        functional="mgga-r2scan",
+        vdw="d3",
+    )
+
+
+@pytest.fixture
 def system_Si_k_parallel_only(make_dft_system: Callable[..., System]) -> System:
     return make_dft_system(
         "Fd3m_diamond",
