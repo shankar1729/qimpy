@@ -30,10 +30,8 @@ def spherical_shell_kernel(Gmag: torch.Tensor, radius: float) -> torch.Tensor:
     return torch.sinc((radius / np.pi) * Gmag)
 
 
-def smoothed_ball_kernel(
-    Gmag: torch.Tensor, radius: float, sigma: float
-) -> torch.Tensor:
-    """Return FT of Gaussian-smoothed indicator ball of `radius` and width `sigma`."""
+def _normalized_ball_kernel(Gmag: torch.Tensor, radius: float) -> torch.Tensor:
+    """Return `j_0(G*radius) + j_2(G*radius)`, normalized ball FT (`1` at `G=0`)."""
     x = Gmag * radius
     x_sq = x * x
     small = x < 0.1
@@ -44,12 +42,24 @@ def smoothed_ball_kernel(
         / (x_safe * x_safe * x_safe)
     )
     ball_small = 1.0 + x_sq * (-0.1 + x_sq * (1.0 / 280.0 - x_sq / 15120.0))
+    return torch.where(small, ball_small, ball_large)
+
+
+def smoothed_ball_kernel(
+    Gmag: torch.Tensor, radius: float, sigma: float
+) -> torch.Tensor:
+    """Return FT of Gaussian-smoothed indicator ball of `radius` and width `sigma`."""
     prefac = (4.0 * math.pi / 3.0) * (radius**3)
     return (
         prefac
-        * torch.where(small, ball_small, ball_large)
+        * _normalized_ball_kernel(Gmag, radius)
         * torch.exp((-0.5 * (sigma**2)) * Gmag.square())
     )
+
+
+def ball_expansion_kernel(Gmag: torch.Tensor, radius: float) -> torch.Tensor:
+    """Return `(2/3) * (j_0(G*radius) + j_2(G*radius))`, FT of `theta(R-r)/(2*pi*R^3)`."""
+    return (2.0 / 3.0) * _normalized_ball_kernel(Gmag, radius)
 
 
 def gaussian_kernel(Gmag: torch.Tensor, sigma: float) -> torch.Tensor:
@@ -239,6 +249,8 @@ def fluid_dispersion(
 
     E_disp = torch.zeros((), dtype=torch.double, device=rc.device)
     for Z_site, w_site in site_weights:
+        if Z_site == 0:
+            continue
         N_tilde_j = FieldH(grid, data=N_bulk * (w_site * s_tilde_data))
         A_N_tilde_j_data = torch.zeros_like(s_tilde_data)
         for i_sp, ps in enumerate(ions.pseudopotentials):

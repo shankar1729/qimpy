@@ -62,6 +62,7 @@ class Linear(LinearSolve[FieldH]):
         SCCS: dict | variants.SCCS | None = None,
         CANDLE: dict | variants.CANDLE | None = None,
         SoftSphere: dict | variants.SoftSphere | None = None,
+        SGA13: dict | variants.SGA13 | None = None,
         zero_nyquist: bool = True,
         verbose: bool = False,
     ):
@@ -91,6 +92,8 @@ class Linear(LinearSolve[FieldH]):
             :yaml:`CANDLE nonlocal charge-asymmetric cavity variant.`
         SoftSphere
             :yaml:`Soft-sphere atomic-radii cavity variant.`
+        SGA13
+            :yaml:`SGA13 nonlocal WDA cavitation and dispersion cavity variant.`
         zero_nyquist
             :yaml:`Whether to zero Nyquist frequencies in Poisson operator.`
         verbose
@@ -135,6 +138,9 @@ class Linear(LinearSolve[FieldH]):
             ),
             TreeNode.ChildOptions(
                 "SoftSphere", variants.SoftSphere, SoftSphere, solvent=solvent
+            ),
+            TreeNode.ChildOptions(
+                "SGA13", variants.SGA13, SGA13, solvent=solvent, T=self.T
             ),
             have_default=True,
         )

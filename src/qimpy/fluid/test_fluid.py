@@ -14,7 +14,7 @@ from qimpy.io import InvalidInputException, Unit
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from . import CavityFields, Fluid, Linear, Nonlinear
-from .variants import CANDLE, CANON, GLSSA13, LA12, SCCS, SS17, SoftSphere
+from .variants import CANDLE, CANON, GLSSA13, LA12, SCCS, SGA13, SS17, SoftSphere
 from .variants._isodensity import (
     GLSSA13_LINEAR_PARAMS,
     GLSSA13_NONLINEAR_PARAMS,
@@ -91,6 +91,7 @@ _VARIANT_CASES: list[tuple[type, dict[str, Any]]] = [
     (CANDLE, {}),
     (SoftSphere, {}),
     (CANON, {}),
+    (SGA13, {}),
     *[(SCCS, {"parameterization": p, "epsilon_0": 78.4}) for p in SCCS_PARAMS.keys()],
 ]
 _VARIANT_IDS = [
@@ -100,6 +101,7 @@ _VARIANT_IDS = [
     "CANDLE",
     "SoftSphere",
     "CANON",
+    "SGA13",
     *[f"SCCS-{p}" for p in SCCS_PARAMS.keys()],
 ]
 
@@ -167,7 +169,7 @@ def test_variant_shape_and_energy_gradients(
         assert "Acavity" in energy0
     elif isinstance(variant, CANON):
         assert "Acavity" in energy0
-    elif isinstance(variant, CANDLE):
+    elif isinstance(variant, (CANDLE, SGA13)):
         assert "Acavity" in energy0
         assert "Adisp" in energy0
     elif isinstance(variant, SCCS):
@@ -409,6 +411,26 @@ _FLUID_GRADIENT_CASES: list[
         ),
         0.15,
     ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(threshold=1e-12, SGA13={}, ions=_IONS_1M_NACL),
+        0.06,
+    ),
+    (
+        "nonlinear",
+        (False, False, False),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            SGA13={},
+            ions=_IONS_1M_NACL,
+        ),
+        0.15,
+    ),
 ]
 _FLUID_GRADIENT_IDS = [
     "LA12",
@@ -437,6 +459,8 @@ _FLUID_GRADIENT_IDS = [
     "NL-SoftSphere",
     "NL-CANON",
     "NL-CANON-ionspacing-embed",
+    "SGA13",
+    "NL-SGA13-isolated-embed",
 ]
 
 
@@ -588,11 +612,24 @@ def test_fluid_null_and_validation() -> None:
     with pytest.raises(InvalidInputException):
         SCCS(parameterization="invalid", solvent="H2O")  # type: ignore[arg-type]
 
-    for cls in (LA12, GLSSA13, SS17, SCCS, SoftSphere, CANON):
+    for cls in (LA12, GLSSA13, SS17, SCCS, SoftSphere, CANON, SGA13):
         with pytest.raises(InvalidInputException):
             cls()  # missing explicit parameters when solvent=""
         with pytest.raises(InvalidInputException):
             cls(solvent="DMF")  # unparameterized solvent for these variants
+
+    for sol in ("H2O", "CHCl3", "CCl4", "CH3CN"):
+        assert SGA13(solvent=sol).vdw_scale > 0.0
+    with pytest.raises(InvalidInputException):
+        SGA13(solvent="H2O", nc=0.0)
+    with pytest.raises(InvalidInputException):
+        SGA13(solvent="H2O", sigma=0.0)
+    with pytest.raises(InvalidInputException):
+        SGA13(solvent="H2O", R_es=0.0)
+    with pytest.raises(InvalidInputException):
+        SGA13(solvent="H2O", R_vdw=1.0)
+    with pytest.raises(InvalidInputException):
+        SGA13(solvent="H2O", vdw_scale=-0.1)
 
     with pytest.raises(InvalidInputException):
         CANON(solvent="CH3CN")  # only H2O is parameterized for CANON

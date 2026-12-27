@@ -88,6 +88,7 @@ class Nonlinear(Minimize[FieldH]):
         LA12: dict | variants.LA12 | None = None,
         SoftSphere: dict | variants.SoftSphere | None = None,
         CANON: dict | variants.CANON | None = None,
+        SGA13: dict | variants.SGA13 | None = None,
         zero_nyquist: bool = True,
         verbose: bool = False,
     ) -> None:
@@ -135,6 +136,8 @@ class Nonlinear(Minimize[FieldH]):
             :yaml:`Soft-sphere atomic-radii (NESS) cavity variant.`
         CANON
             :yaml:`CANON nonlocal charge-asymmetric cavity variant.`
+        SGA13
+            :yaml:`SGA13 nonlocal WDA cavitation and dispersion cavity variant.`
         zero_nyquist
             :yaml:`Whether to zero Nyquist frequencies in Poisson-Boltzmann operator.`
         verbose
@@ -212,6 +215,9 @@ class Nonlinear(Minimize[FieldH]):
                 linear=False,
             ),
             TreeNode.ChildOptions("CANON", variants.CANON, CANON, solvent=solvent),
+            TreeNode.ChildOptions(
+                "SGA13", variants.SGA13, SGA13, solvent=solvent, T=self.T
+            ),
             have_default=True,
         )
         self.energy = Energy(name="Afluid")

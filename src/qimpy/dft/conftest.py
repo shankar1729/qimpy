@@ -434,3 +434,22 @@ def system_H2O_canon(test_pseudo_dir: Path) -> System:
         ),
         scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
     )
+
+
+@pytest.fixture
+def system_H2O_sga13(test_pseudo_dir: Path) -> System:
+    conc = 1.0 * Unit.MAP["M"]
+    return _make_H2O_system(
+        test_pseudo_dir,
+        periodic=(False, False, False),
+        fluid=dict(
+            solvent="H2O",
+            ions={"Na+": conc, "Cl-": conc},
+            nonlinear=dict(
+                energy_threshold=1e-11,
+                grad_threshold=1e-6,
+                SGA13={},
+            ),
+        ),
+        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
+    )
