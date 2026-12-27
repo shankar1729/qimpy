@@ -87,6 +87,7 @@ class Nonlinear(Minimize[FieldH]):
         GLSSA13: dict | variants.GLSSA13 | None = None,
         SS17: dict | variants.SS17 | None = None,
         LA12: dict | variants.LA12 | None = None,
+        SoftSphere: dict | variants.SoftSphere | None = None,
         zero_nyquist: bool = True,
         verbose: bool = False,
     ) -> None:
@@ -155,6 +156,13 @@ class Nonlinear(Minimize[FieldH]):
                 linear=False,
             ),
             TreeNode.ChildOptions("LA12", variants.LA12, LA12, solvent=solvent),
+            TreeNode.ChildOptions(
+                "SoftSphere",
+                variants.SoftSphere,
+                SoftSphere,
+                solvent=solvent,
+                linear=False,
+            ),
             have_default=True,
         )
         self.energy = Energy(name="Afluid")
@@ -213,9 +221,10 @@ class Nonlinear(Minimize[FieldH]):
 
         A_phi: torch.Tensor | None = None
         if self._screening is not None:
+            s_ion = getattr(self.variant, "shape_ion", self.variant.shape).data
             phi_r = (~phi_tilde).data
             A_ion, A_phi, _ = self._screening.apply(
-                s, phi_r, need_phi=(not energy_only), need_shape=False
+                s_ion, phi_r, need_phi=(not energy_only), need_shape=False
             )
             A = A + A_ion
 
@@ -267,6 +276,8 @@ class Nonlinear(Minimize[FieldH]):
         # Evaluate electrostatic energy and cavity/solute gradients at solution:
         phi_tilde = self.phi_tilde
         s = shape.data
+        shape_ion = getattr(self.variant, "shape_ion", shape)
+        s_ion = shape_ion.data
         need_forces = (ions is not None) and ions.positions.requires_grad
         need_shape_grad = n.requires_grad or need_forces
 
@@ -278,13 +289,18 @@ class Nonlinear(Minimize[FieldH]):
         )
         F = F_diel
         F_shape = F_shape_diel
+        F_shape_ion: torch.Tensor | None = None
         if self._screening is not None:
             phi_r = (~phi_tilde).data
             F_ion, _, F_shape_ion = self._screening.apply(
-                s, phi_r, need_phi=False, need_shape=need_shape_grad
+                s_ion, phi_r, need_phi=False, need_shape=need_shape_grad
             )
             F = F + F_ion
-            if (F_shape is not None) and (F_shape_ion is not None):
+            if (
+                (F_shape is not None)
+                and (F_shape_ion is not None)
+                and (shape_ion is shape)
+            ):
                 F_shape = F_shape + F_shape_ion
 
         self.energy["Acoulomb"] = (
@@ -298,6 +314,9 @@ class Nonlinear(Minimize[FieldH]):
             assert F_shape is not None
             shape.requires_grad_(True)
             shape.grad = FieldR(self.grid, data=-F_shape)
+            if (shape_ion is not shape) and (F_shape_ion is not None):
+                shape_ion.requires_grad_(True)
+                shape_ion.grad = FieldR(self.grid, data=-F_shape_ion)
 
         # Cavitation terms:
         self.variant.update_energy(self.energy, ions=ions, embedder=embedder)

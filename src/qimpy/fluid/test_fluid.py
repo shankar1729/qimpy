@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -13,13 +14,17 @@ from qimpy.io import InvalidInputException, Unit
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from . import Fluid, Linear, Nonlinear
-from .variants import CANDLE, GLSSA13, LA12, SCCS, SS17
+from .variants import CANDLE, GLSSA13, LA12, SCCS, SS17, SoftSphere
 from .variants._isodensity import (
     GLSSA13_LINEAR_PARAMS,
     GLSSA13_NONLINEAR_PARAMS,
     SCCS_PARAMS,
     SS17_LINEAR_PARAMS,
     SS17_NONLINEAR_PARAMS,
+)
+from .variants._soft_sphere import (
+    SOFT_SPHERE_LINEAR_PARAMS,
+    SOFT_SPHERE_NONLINEAR_PARAMS,
 )
 from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
@@ -84,6 +89,7 @@ _VARIANT_CASES: list[tuple[type, dict[str, Any]]] = [
     (GLSSA13, {}),
     (SS17, {}),
     (CANDLE, {}),
+    (SoftSphere, {}),
     *[(SCCS, {"parameterization": p, "epsilon_0": 78.4}) for p in SCCS_PARAMS.keys()],
 ]
 _VARIANT_IDS = [
@@ -91,6 +97,7 @@ _VARIANT_IDS = [
     "GLSSA13",
     "SS17",
     "CANDLE",
+    "SoftSphere",
     *[f"SCCS-{p}" for p in SCCS_PARAMS.keys()],
 ]
 
@@ -168,6 +175,7 @@ _FLUID_GRADIENT_CASES: list[
     ("linear", (True, True, True), {}, dict(threshold=1e-12, LA12={}), 0.06),
     ("linear", (True, True, True), {}, dict(threshold=1e-12, GLSSA13={}), 0.06),
     ("linear", (True, True, True), {}, dict(threshold=1e-12, SS17={}), 0.06),
+    ("linear", (True, True, True), {}, dict(threshold=1e-12, SoftSphere={}), 0.06),
     (
         "linear",
         (True, True, True),
@@ -335,11 +343,25 @@ _FLUID_GRADIENT_CASES: list[
         ),
         0.15,
     ),
+    (
+        "nonlinear",
+        (True, True, True),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            SoftSphere={},
+            ions=_IONS_1M_NACL,
+        ),
+        0.15,
+    ),
 ]
 _FLUID_GRADIENT_IDS = [
     "LA12",
     "GLSSA13",
     "SS17",
+    "SoftSphere",
     "GLSSA13-screened",
     "SCCS-g09",
     "SCCS-g09beta",
@@ -359,6 +381,7 @@ _FLUID_GRADIENT_IDS = [
     "NL-GLSSA13-isolated-autoembed",
     "NL-GLSSA13-slab-screened",
     "NL-SS17",
+    "NL-SoftSphere",
 ]
 
 
@@ -490,11 +513,30 @@ def test_fluid_null_and_validation() -> None:
     with pytest.raises(InvalidInputException):
         SCCS(parameterization="invalid", solvent="H2O")  # type: ignore[arg-type]
 
-    for cls in (LA12, GLSSA13, SS17, SCCS):
+    for cls in (LA12, GLSSA13, SS17, SCCS, SoftSphere):
         with pytest.raises(InvalidInputException):
             cls()  # missing explicit parameters when solvent=""
         with pytest.raises(InvalidInputException):
             cls(solvent="DMF")  # unparameterized solvent for these variants
+
+    assert (
+        SoftSphere(solvent="Ethanol").cavity_scale
+        == SOFT_SPHERE_LINEAR_PARAMS["Ethanol"].cavity_scale
+    )
+    assert (
+        Fluid(
+            grid=grid, coulomb=coulomb, solvent="H2O", nonlinear=dict(SoftSphere={})
+        ).model.variant.cavity_scale
+        == SOFT_SPHERE_NONLINEAR_PARAMS["H2O"].cavity_scale
+    )
+    with pytest.raises(InvalidInputException):
+        SoftSphere(solvent="H2O", sigma=0.0)
+    with pytest.raises(InvalidInputException):
+        SoftSphere(solvent="H2O", cavity_scale=0.0)
+    with pytest.raises(InvalidInputException):
+        SoftSphere(solvent="H2O", ion_spacing=-0.1)
+    with pytest.raises(InvalidInputException):
+        SoftSphere(solvent="H2O", radii={"H": -1.0})
 
     assert GLSSA13(solvent="CH3CN").nc == GLSSA13_LINEAR_PARAMS["CH3CN"].nc
     assert SS17(solvent="H2O").nc == SS17_LINEAR_PARAMS["H2O"].nc
@@ -657,3 +699,106 @@ def test_fluid_null_and_validation() -> None:
         - coulomb_s3.ewald(pos - delta * dpos, Z)
     ).item() / (2.0 * delta)
     assert np.isclose(dE_ewald_a, dE_ewald_fd, rtol=1e-7, atol=1e-12)
+
+
+@dataclass
+class _MockPS:
+    atomic_number: int
+
+
+@dataclass
+class _MockIons:
+    n_ions: int
+    positions: torch.Tensor
+    symbols: list[str]
+    pseudopotentials: list[_MockPS]
+    slices: list[slice]
+
+
+@pytest.mark.parametrize(
+    ("model_key", "periodic", "coulomb_kwargs", "ion_spacing", "radii"),
+    [
+        ("linear", (True, True, True), {}, 0.0, {"O": 1.6}),
+        ("linear", (False, False, False), {}, 0.6, {}),
+        ("nonlinear", (True, True, False), dict(embed=True), 0.5, {}),
+    ],
+    ids=[
+        "linear-periodic-override",
+        "linear-isolated-ionspacing",
+        "nonlinear-slab-ionspacing",
+    ],
+)
+def test_soft_sphere_positions_and_ion_spacing(
+    model_key: str,
+    periodic: tuple[bool, bool, bool],
+    coulomb_kwargs: dict[str, Any],
+    ion_spacing: float,
+    radii: dict[str, float],
+) -> None:
+    """Verify `SoftSphere` cavity shape, `ion_spacing`, caching, and position FD gradients."""
+    grid = _make_test_grid(shape=(16, 16, 16), periodic=periodic)
+    coulomb = Coulomb(grid=grid, **coulomb_kwargs)
+    model_kwargs: dict[str, Any] = dict(
+        ions=_IONS_1M_NACL,
+        SoftSphere=dict(
+            ion_spacing=ion_spacing,
+            cavity_pressure=-1e-5,
+            radii=radii,
+        ),
+    )
+    if model_key == "linear":
+        model_kwargs.update(threshold=1e-12, n_iterations=200)
+    else:
+        model_kwargs.update(
+            energy_threshold=1e-13, grad_threshold=1e-7, n_iterations=300
+        )
+    fluid = Fluid(
+        grid=grid, coulomb=coulomb, solvent="H2O", **{model_key: model_kwargs}
+    )
+    assert isinstance(fluid.model.variant, SoftSphere)
+
+    # Offset charges slightly from atomic centers to break symmetry cleanly:
+    pos0 = torch.tensor(
+        [[0.46, 0.48, 0.47], [0.57, 0.49, 0.53], [0.43, 0.56, 0.52]],
+        dtype=torch.double,
+        device=rc.device,
+    )
+    dpos = torch.tensor(
+        [[0.2, -0.3, 0.1], [-0.4, 0.2, 0.3], [0.1, 0.2, -0.3]],
+        dtype=torch.double,
+        device=rc.device,
+    )
+    ions = _MockIons(
+        n_ions=3,
+        positions=pos0.clone(),
+        symbols=["O", "H"],
+        pseudopotentials=[_MockPS(8), _MockPS(1)],
+        slices=[slice(0, 1), slice(1, 3)],
+    )
+    n, rho_tilde, _, _ = _make_solute_fields(grid)
+    rho_tilde = rho_tilde + ~(_make_gaussian_field(grid, peak=0.12, width=0.75)[0])
+
+    def eval_energy(pos: torch.Tensor, *, need_grad: bool = False) -> float:
+        ions.positions = pos.detach().clone()
+        ions.positions.requires_grad_(need_grad)
+        if need_grad:
+            ions.positions.grad = torch.zeros_like(ions.positions)
+        fluid.update(n, rho_tilde, phi_o_offset=0.1, ions=ions)  # type: ignore[arg-type]
+        return float(fluid.model.energy)
+
+    # Run once to populate shape cache, then run with gradients to exercise cache hit + grad:
+    e0 = eval_energy(pos0, need_grad=False)
+    variant = fluid.model.variant
+    shape_cached = variant.shape
+    e1 = eval_energy(pos0, need_grad=True)
+    assert np.isclose(e0, e1, rtol=1e-12, atol=1e-13)
+    assert variant.shape is shape_cached
+    assert (variant.shape_ion is variant.shape) == (ion_spacing == 0.0)
+    assert ions.positions.grad is not None
+    dE_analytic = (ions.positions.grad * dpos).sum().item()
+
+    delta = 1e-4
+    dE_fd = (eval_energy(pos0 + delta * dpos) - eval_energy(pos0 - delta * dpos)) / (
+        2.0 * delta
+    )
+    assert np.isclose(dE_analytic, dE_fd, rtol=1e-4, atol=1e-7)

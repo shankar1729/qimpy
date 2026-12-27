@@ -80,6 +80,7 @@ class Linear(LinearSolve[FieldH]):
         LA12: dict | variants.LA12 | None = None,
         SCCS: dict | variants.SCCS | None = None,
         CANDLE: dict | variants.CANDLE | None = None,
+        SoftSphere: dict | variants.SoftSphere | None = None,
         zero_nyquist: bool = True,
         verbose: bool = False,
     ):
@@ -120,6 +121,9 @@ class Linear(LinearSolve[FieldH]):
                 T=self.T,
                 zero_nyquist=zero_nyquist,
             ),
+            TreeNode.ChildOptions(
+                "SoftSphere", variants.SoftSphere, SoftSphere, solvent=solvent
+            ),
             have_default=True,
         )
         self.zero_nyquist = zero_nyquist
@@ -159,7 +163,8 @@ class Linear(LinearSolve[FieldH]):
         ).divergence(zero_nyquist=self.zero_nyquist)
         if self.kappa_sq:
             # Screening (ionic) term, per fluid screening length:
-            kappa_sq_r = self.kappa_sq * self.variant.shape  # fieldR
+            shape_ion = getattr(self.variant, "shape_ion", self.variant.shape)
+            kappa_sq_r = self.kappa_sq * shape_ion  # fieldR
             result -= ~(kappa_sq_r * (~phi_tilde))
         return (-1 / (4 * np.pi)) * result
 
@@ -206,8 +211,14 @@ class Linear(LinearSolve[FieldH]):
             )
             if self.kappa_sq:
                 # Ionic contribution to the shape gradient (backprop):
+                shape_ion = getattr(self.variant, "shape_ion", shape)
                 phi_sq = (~self.phi_tilde).data.square()
-                shape.grad.data -= (self.kappa_sq / (8 * np.pi)) * phi_sq
+                ion_grad = (-(self.kappa_sq / (8 * np.pi))) * phi_sq
+                if shape_ion is shape:
+                    shape.grad.data += ion_grad
+                else:
+                    shape_ion.requires_grad_(True)
+                    shape_ion.grad = FieldR(self.grid, data=ion_grad)
 
         # Cavitation / dispersion terms:
         self.variant.update_energy(self.energy, ions=ions, embedder=embedder)
