@@ -49,12 +49,10 @@ class Nonlinear(Minimize[FieldH]):
     energy: Energy  #: Solvation energy components
 
     phi_tilde: FieldH  #: Total electrostatic potential (variational solver state)
-    epsilon: FieldR  #: Zero-field local dielectric profile (for preconditioner/logs)
-    _eps_inv: FieldR  #: Inverse local dielectric for spatial preconditioner
     _dielectric: _DielectricLookup
     _screening: _ScreeningLookup | None
     _Gsq: torch.Tensor  #: Squared G-vector magnitudes on grid
-    _Kkernel: torch.Tensor  #: Square-root G-space preconditioner kernel
+    _Kdiag: torch.Tensor  #: Diagonal G-space preconditioner kernel
     _n_iter_last: int
 
     def __init__(
@@ -154,33 +152,21 @@ class Nonlinear(Minimize[FieldH]):
         self.set_grid(grid)
 
     def set_grid(self, grid: Grid) -> None:
-        """Configure potential field and G-space preconditioner on `grid`."""
+        """Configure potential field and diagonal G-space preconditioner on `grid`."""
         self.grid = grid
         self.phi_tilde = FieldH(grid)
         self._Gsq = (
             grid.get_gradient_operator("H", self.zero_nyquist).imag.square().sum(dim=0)
         )
         if self._screening is None:
-            self._set_kernel(0.0)
-
-    def _set_kernel(self, k_eff_sq: float) -> None:
-        """Compute square-root G-space preconditioner kernel for `k_eff_sq`."""
-        Kinv = (self._Gsq + k_eff_sq) / (4.0 * np.pi)
-        cut = 1e-12
-        self._Kkernel = torch.clamp(Kinv, min=cut).rsqrt()
-        self._Kkernel[Kinv < cut] = 0.0
-
-    def _update_preconditioner(self) -> None:
-        """Update spatial inverse dielectric and effective G-space kernel."""
-        self._eps_inv = FieldR(self.grid, data=self.epsilon.data.reciprocal())
-        if self._screening is not None:
+            kappa_sq = 0.0
+        else:
             assert self.screening_length is not None
             kappa_sq = self.epsilon_0 / (self.screening_length**2)
-            shape_mean = (
-                self.variant.shape.integral() / self.grid.lattice.volume
-            ).item()
-            eps_mean = 1.0 + (self.epsilon_0 - 1.0) * shape_mean
-            self._set_kernel((kappa_sq * shape_mean) / eps_mean)
+        Kinv = (self.epsilon_0 * self._Gsq + kappa_sq) / (4.0 * np.pi)
+        cut = 1e-12
+        self._Kdiag = torch.clamp(Kinv, min=cut).reciprocal()
+        self._Kdiag[Kinv < cut] = 0.0
 
     def constrain(self, v: FieldH) -> FieldH:
         if self.zero_nyquist:
@@ -229,8 +215,7 @@ class Nonlinear(Minimize[FieldH]):
                 grad_phi_tilde += ~FieldR(self.grid, data=A_phi)
             grad_phi_tilde += Kinv_phi - self._rho_tilde
             grad = self.constrain(grad_phi_tilde)
-            r_bar = ~grad.convolve(self._Kkernel)
-            K_grad = self.constrain((~(self._eps_inv * r_bar)).convolve(self._Kkernel))
+            K_grad = self.constrain(grad.convolve(self._Kdiag))
             state.gradient = grad
             state.K_gradient = K_grad
             state.extra = grad.vdot(K_grad).clamp(min=0.0).sqrt()[None]
@@ -251,8 +236,6 @@ class Nonlinear(Minimize[FieldH]):
             n, phi_ext_tilde=phi_ext_tilde, ions=ions, embedder=embedder
         )
         shape = self.variant.shape
-        self.epsilon = 1.0 + (self.epsilon_0 - 1.0) * shape
-        self._update_preconditioner()
 
         # Store current solute charge and minimize variational PB functional:
         self._rho_tilde = rho_tilde
