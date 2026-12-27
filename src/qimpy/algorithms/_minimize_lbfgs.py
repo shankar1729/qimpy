@@ -3,7 +3,7 @@ from typing import Generic, Deque
 from collections import deque
 from dataclasses import dataclass
 
-from qimpy import log, Energy, algorithms
+from qimpy import Energy, algorithms
 from ._minimize_line import LINE_MINIMIZE, Vector
 from ._minimize_cg import initialize_convergence_checks, check_convergence
 
@@ -34,7 +34,7 @@ def lbfgs(self: algorithms.Minimize[Vector]) -> Energy:
     for i_iter in range(self.i_iter_start, self.n_iterations + 1):
         # Optional reporting:
         if self.report(i_iter):
-            log.info(f"{self.name}: State modified externally:" " resetting history.")
+            self._log("State modified externally: resetting history.")
             E = self._compute(state, energy_only=False)
             history.clear()
 
@@ -67,19 +67,19 @@ def lbfgs(self: algorithms.Minimize[Vector]) -> Energy:
         g_prev, Kg_prev = state.gradient, state.K_gradient
         E, step_size, success = line_minimize(self, direction, step_size_test, state)
         if not success:
-            log.info(f"{self.name}: Undoing step.")
+            self._log("Undoing step.")
             self.step(direction, -step_size)
             E = self._compute(state, energy_only=False)
             if len(history):
                 # Step failed, but not along gradient direction:
-                log.info(f"{self.name}: Step failed: resetting history.")
+                self._log("Step failed: resetting history.")
                 history.clear()
                 gamma = 0.0
                 continue
             else:
                 # Step failed along gradient direction:
-                log.info(
-                    f"{self.name}: Step failed along gradient: likely"
+                self._log(
+                    "Step failed along gradient: likely"
                     " at roundoff / inner-solve accuracy limit."
                 )
                 return state.energy
@@ -94,5 +94,5 @@ def lbfgs(self: algorithms.Minimize[Vector]) -> Energy:
         history.append(HistoryEntry(s=direction, Ky=Ky, rho=1.0 / y_s))
         del y, Ky, direction  # minimize # of gradient-like objects in memory
 
-    log.info(f"{self.name}: Not converged in {self.n_iterations}" " iterations.")
+    self._log(f"Not converged in {self.n_iterations} iterations.")
     return state.energy

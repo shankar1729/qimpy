@@ -3,7 +3,7 @@ from typing import TypeVar, Callable
 
 import numpy as np
 
-from qimpy import log, algorithms
+from qimpy import algorithms
 from ._optimizable import Optimizable
 
 Vector = TypeVar("Vector", bound=Optimizable)
@@ -26,9 +26,7 @@ def constant(
     self.step(direction, step_size)
     E = self._compute(state, energy_only=False)
     if not np.isfinite(E):
-        log.info(
-            f"{self.name}: Constant step failed with" f" {state.energy.name} = {E}"
-        )
+        self._log(f"Constant step failed with {state.energy.name} = {E}")
         return E, step_size, False
     return E, step_size, True
 
@@ -48,14 +46,14 @@ def quadratic(
     E_orig = E
     g_d = self._sync(state.gradient.vdot(direction)).item()
     if g_d >= 0.0:
-        log.info(f"{self.name}: Bad step direction with positive gradient component")
+        self._log("Bad step direction with positive gradient component")
         return E_orig, step_size_prev, False
 
     # Test step and quadratic step size prediction:
     for i_step in range(self.step_size.n_adjust):
         # Check test step size:
         if step_size_test < self.step_size.minimum:
-            log.info(f"{self.name}: Test step size below threshold.")
+            self._log("Test step size below threshold.")
             return E, step_size_prev, False
         # Try test step:
         self.step(direction, step_size_test - step_size_prev)
@@ -65,9 +63,8 @@ def quadratic(
         if not np.isfinite(E_test):
             # Back off from difficult region
             step_size_test *= self.step_size.reduce_factor
-            log.info(
-                f"{self.name}: Test step failed with"
-                f" {state.energy.name} = {E_test:.3e};"
+            self._log(
+                f"Test step failed with {state.energy.name} = {E_test:.3e};"
                 f" reducing test step size to {step_size_test:.3e}."
             )
             continue
@@ -80,35 +77,30 @@ def quadratic(
             # Curvature has wrong sign, but E_test < E, so accept step
             # for now and try descending further next time:
             step_size_test *= self.step_size.grow_factor
-            log.info(
-                f"{self.name}: Wrong curvature in test step,"
+            self._log(
+                f"Wrong curvature in test step,"
                 f" growing test step size to {step_size_test:.3e}."
             )
             E = self._compute(state, energy_only=False)
             return E, step_size_prev, True
         if step_size / step_size_test > self.step_size.grow_factor:
             step_size_test *= self.step_size.grow_factor
-            log.info(
-                f"{self.name}: Predicted step size growth"
-                f" > {self.step_size.grow_factor},"
+            self._log(
+                f"Predicted step size growth > {self.step_size.grow_factor},"
                 f" growing test step size to {step_size_test:.3e}."
             )
             continue
         if step_size / step_size_test < self.step_size.reduce_factor:
             step_size_test *= self.step_size.reduce_factor
-            log.info(
-                f"{self.name}: Predicted step size reduction"
-                f" < {self.step_size.reduce_factor},"
+            self._log(
+                f"Predicted step size reduction < {self.step_size.reduce_factor},"
                 f" reducing test step size to {step_size_test:.3e}."
             )
             continue
         # Successful test step:
         break
     if not np.isfinite(E_test):
-        log.info(
-            f"{self.name}: Test step failed {self.step_size.n_adjust}"
-            " times. Quitting step."
-        )
+        self._log(f"Test step failed {self.step_size.n_adjust} times. Quitting step.")
         return E_orig, step_size_prev, False
 
     # Actual step:
@@ -119,27 +111,24 @@ def quadratic(
         E = self._compute(state, energy_only=False)
         if not np.isfinite(E):
             step_size *= self.step_size.reduce_factor
-            log.info(
-                f"{self.name}: Step failed with"
-                f" {state.energy.name} = {E:.3e};"
+            self._log(
+                f"Step failed with {state.energy.name} = {E:.3e};"
                 f" reducing step size to {step_size:.3e}."
             )
             continue
         if E > E_orig + self.energy_threshold:
             step_size *= self.step_size.reduce_factor
-            log.info(
-                f"{self.name}: Step increased"
-                f" {state.energy.name} by {E - E_orig:.3e};"
+            self._log(
+                f"Step increased {state.energy.name} by {E - E_orig:.3e};"
                 f" reducing step size to {step_size:.3e}."
             )
             continue
         # Step successful:
         break
     if (not np.isfinite(E)) or (E > E_orig + self.energy_threshold):
-        log.info(
-            f"{self.name}: Step failed to reduce {state.energy.name}"
-            f" after {self.step_size.n_adjust} attempts."
-            " Quitting step."
+        self._log(
+            f"Step failed to reduce {state.energy.name}"
+            f" after {self.step_size.n_adjust} attempts. Quitting step."
         )
         return E_orig, step_size_prev, False
 
@@ -161,7 +150,7 @@ def wolfe(
     E = self._sync(state.energy.total).item()
     g_d = self._sync(state.gradient.vdot(direction)).item()
     if g_d >= 0.0:
-        log.info(f"{self.name}: Bad step direction with positive" " gradient component")
+        self._log("Bad step direction with positive gradient component")
         return E, step_size_prev, False
     # --- remember initial energy and gradient projection for Wolfe check:
     E0 = E_prev = E
@@ -183,8 +172,8 @@ def wolfe(
             step_size = step_size_prev + (
                 self.step_size.reduce_factor * (step_size - step_size_prev)
             )
-            log.info(
-                f"{self.name}: Step failed with {state.energy.name}"
+            self._log(
+                f"Step failed with {state.energy.name}"
                 f" = {E:.3e}; reducing step size to {step_size:.3e}."
             )
             continue
@@ -193,8 +182,8 @@ def wolfe(
         wolfe_g = g_d / g_d0
         if (wolfe_E >= self.wolfe.energy) and (wolfe_g <= self.wolfe.gradient):
             return E, step_size_state, True
-        log.info(
-            f"{self.name}: Wolfe criteria failed at step size"
+        self._log(
+            f"Wolfe criteria failed at step size"
             f" = {step_size:.3e}: reduction {wolfe_E:.3e} in energy"
             f" and {wolfe_g:.3f} in gradient."
         )

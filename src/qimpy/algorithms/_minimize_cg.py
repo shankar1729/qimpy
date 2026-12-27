@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from qimpy import log, rc, algorithms, Energy
+from qimpy import rc, algorithms, Energy
 from ._minimize_line import LINE_MINIMIZE, Vector
 
 
@@ -30,10 +30,7 @@ def cg(self: algorithms.Minimize[Vector]) -> Energy:
     for i_iter in range(self.i_iter_start, self.n_iterations + 1):
         # Optional reporting:
         if self.report(i_iter):
-            log.info(
-                f"{self.name}: State modified externally:"
-                " resetting search direction."
-            )
+            self._log("State modified externally: resetting search direction.")
             E = self._compute(state, energy_only=False)
             along_gradient = True
 
@@ -64,7 +61,7 @@ def cg(self: algorithms.Minimize[Vector]) -> Energy:
                 beta = g_Kg / g_prev_Kg_prev
             # --- reset if needed:
             if beta < 0.0:
-                log.info(f"{self.name}: Encountered beta < 0:" " resetting CG.")
+                self._log("Encountered beta < 0: resetting CG.")
                 beta = 0.0
         along_gradient = False
         direction = self.constrain(
@@ -87,22 +84,22 @@ def cg(self: algorithms.Minimize[Vector]) -> Energy:
                     else self.step_size.initial
                 )  # else reset
         else:
-            log.info(f"{self.name}: Undoing step.")
+            self._log("Undoing step.")
             self.step(direction, -step_size)
             E = self._compute(state, energy_only=False)
             if beta:
                 # Step failed, but not along gradient direction:
-                log.info(f"{self.name}: Step failed:" " resetting search direction.")
+                self._log("Step failed: resetting search direction.")
                 along_gradient = True  # forget current search direction
             else:
                 # Step failed along gradient direction:
-                log.info(
-                    f"{self.name}: Step failed along gradient: likely"
+                self._log(
+                    "Step failed along gradient: likely"
                     " at roundoff / inner-solve accuracy limit."
                 )
                 return state.energy
 
-    log.info(f"{self.name}: Not converged in {self.n_iterations} iterations.")
+    self._log(f"Not converged in {self.n_iterations} iterations.")
     return state.energy
 
 
@@ -132,7 +129,7 @@ def check_convergence(
     """Check and report convergence progress."""
     # Report convergence progress:
     Ename = state.energy.name
-    line = f"{self.name}: {i_iter}  {Ename}: {E:+.11f}  "
+    line = f"{i_iter}  {Ename}: {E:+.11f}  "
     dE = E - E_prev
     E_prev = E
     values = [dE] + self._sync(state.extra).tolist()
@@ -146,14 +143,14 @@ def check_convergence(
         if check.check(value):
             converged.append(check_name)
     line += f"  t[s]: {rc.clock():.2f}"
-    log.info(line)
+    self._log(line)
 
     # Stopping criteria:
     if len(converged) >= self.n_converge:
-        log.info(f"{self.name}: Converged on " f'{", ".join(converged)} criteria.')
+        self._log(f'Converged on {", ".join(converged)} criteria.')
         return E, E_prev, True
     if not np.isfinite(E):
-        log.info(f"{self.name}: Stopping due to non-finite energy.")
+        self._log("Stopping due to non-finite energy.")
         return E, E_prev, True
     if i_iter == self.n_iterations:
         return E, E_prev, True

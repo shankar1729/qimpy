@@ -64,8 +64,11 @@ class IonProperty(NamedTuple):
 
 
 ION_PROPERTIES: dict[str, IonProperty] = {
-    "Na+": IonProperty(Z=+1.0, Rhs=1.16 * Unit.MAP["Angstrom"]),
-    "Cl-": IonProperty(Z=-1.0, Rhs=1.67 * Unit.MAP["Angstrom"]),
+    "Na+": IonProperty(Z=+1.0, Rhs=0.986 * Unit.MAP["Angstrom"]),
+    "K+": IonProperty(Z=+1.0, Rhs=1.433 * Unit.MAP["Angstrom"]),
+    "Cl-": IonProperty(Z=-1.0, Rhs=1.837 * Unit.MAP["Angstrom"]),
+    "F-": IonProperty(Z=-1.0, Rhs=1.27 * Unit.MAP["Angstrom"]),
+    "ClO4-": IonProperty(Z=-1.0, Rhs=2.34 * Unit.MAP["Angstrom"]),
 }
 
 

@@ -92,12 +92,13 @@ class GLSSA13(TreeNode):
         cavity_tension: float | None = None,
         zero_nyquist: bool = True,
         solvent: str = "",
+        linear: bool = True,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
         super().__init__()
         set_solvent_properties(
             solvent,
-            GLSSA13_PARAMS,
+            GLSSA13_LINEAR_PARAMS if linear else GLSSA13_NONLINEAR_PARAMS,
             dict(nc=nc, sigma=sigma, cavity_tension=cavity_tension),
             self,
         )
@@ -131,8 +132,12 @@ class GLSSA13_Params(NamedTuple):
     cavity_tension: float  #: Cavitation energy per unit area
 
 
-GLSSA13_PARAMS: dict[str, GLSSA13_Params] = {
+GLSSA13_LINEAR_PARAMS: dict[str, GLSSA13_Params] = {
     "H2O": GLSSA13_Params(nc=3.7e-4, sigma=0.6, cavity_tension=5.4e-6),
+}
+
+GLSSA13_NONLINEAR_PARAMS: dict[str, GLSSA13_Params] = {
+    "H2O": GLSSA13_Params(nc=1.0e-3, sigma=0.6, cavity_tension=9.5e-6),
 }
 
 

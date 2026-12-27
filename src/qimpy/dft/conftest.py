@@ -11,6 +11,7 @@ import pytest
 from qimpy import rc
 from qimpy.conftest import CrystalGeometry
 from qimpy.dft import System
+from qimpy.io import Unit
 
 
 @pytest.fixture(scope="session")
@@ -370,6 +371,24 @@ def system_H2O_candle(test_pseudo_dir: Path) -> System:
                 threshold=1e-11,
                 screening_length=5.0,
                 CANDLE=dict(),
+            ),
+        ),
+        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
+    )
+
+
+@pytest.fixture
+def system_H2O_nonlinear(test_pseudo_dir: Path) -> System:
+    return _make_H2O_system(
+        test_pseudo_dir,
+        periodic=(False, False, False),
+        fluid=dict(
+            solvent="H2O",
+            nonlinear=dict(
+                energy_threshold=1e-11,
+                grad_threshold=1e-6,
+                ion_concentration=1.0 * Unit.MAP["mol"] / Unit.MAP["L"],
+                GLSSA13=dict(),
             ),
         ),
         scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),

@@ -179,6 +179,7 @@ class Minimize(Generic[Vector], ABC, TreeNode):
         step sizes due to round off error and at higher step sizes due to
         nonlinearity."""
         log.info(f'{self.name}: {"-" * 12} Finite difference test {"-" * 12}')
+        # Skip empty check only in explicit finite_difference_test diagnostic.
         if step_sizes is None:
             step_sizes = np.logspace(-9, 1, 11).tolist()
         # Initial state with gradient:
@@ -202,6 +203,11 @@ class Minimize(Generic[Vector], ABC, TreeNode):
         log.info(f'{self.name}: {"-" * 48}')
         # Restore original position:
         self.step(direction, -step_size_prev)
+
+    def _log(self, message: str) -> None:
+        """Log `message` prefixed by `self.name` if `self.name` is non-empty."""
+        if self.name:
+            log.info(f"{self.name}: {message}")
 
     def _sync(self, v: torch.Tensor) -> torch.Tensor:
         """Ensure `v` is consistent on `group`."""

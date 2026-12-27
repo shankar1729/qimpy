@@ -1,7 +1,7 @@
 """Generate and evaluate quintic (fifth-order) splines."""
 
 # List exported symbols for doc generation
-__all__ = ["get_coeff", "Interpolator"]
+__all__ = ["get_coeff", "evaluate", "Interpolator"]
 
 from functools import cache
 
@@ -55,6 +55,39 @@ def get_coeff(samples: torch.Tensor) -> torch.Tensor:
     return torch.tensor(coeff_np).to(samples.device)
 
 
+def _blip_weights(
+    x: torch.Tensor, dx: float, deriv: int = 0
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return `(interval_index, offsets, blip_poly)` for flattened coordinates `x`."""
+    t = x.view(-1, 1) / dx  # dimensionless coordinate (flattened)
+    i = torch.floor(t).to(torch.long)  # interval index
+    t -= i  # fractional coordinate within interval
+    BLIP_TO_POLY = _get_blip_to_poly(x.device)
+    powers = torch.arange(6, device=x.device, dtype=torch.long)[None, :]
+    if deriv:
+        assert 0 < deriv < 5
+        prefac = powers[:, deriv:] * ((1.0 / dx) ** deriv)
+        for order in range(1, deriv):
+            prefac *= powers[:, deriv - order : -order]
+        f = ((t ** powers[:, :-deriv]) * prefac) @ BLIP_TO_POLY[deriv:]
+    else:
+        f = (t**powers) @ BLIP_TO_POLY
+    return i, powers, f
+
+
+def evaluate(
+    x: torch.Tensor, dx: float, coeff: torch.Tensor, deriv: int = 0
+) -> torch.Tensor:
+    """Evaluate quintic spline directly at dynamic `x` without sparse matrix setup."""
+    i, powers, f = _blip_weights(x, dx, deriv)
+    idx = i + powers  # (n_x, 6)
+    if coeff.ndim == 1:
+        return (f * coeff[idx]).sum(dim=-1).view(x.shape)
+    c_flat = coeff.flatten(1)  # (n_coeff, n_batch)
+    result = torch.einsum("xk, xkb -> bx", f, c_flat[idx])
+    return result.view(coeff.shape[1:] + x.shape)
+
+
 class Interpolator:
     """Interpolate by evaluating quintic blip functions.
     Create Interpolator object for a set of points to calculate for,
@@ -82,24 +115,9 @@ class Interpolator:
         set `need_grad` to True in order to initialize the transpose transformation.
         """
         self._shape = x.shape  # remember shape before flattening below
-        t = x.view(-1, 1) / dx  # dimensionless coordinate (flattened)
-        i = torch.floor(t).to(torch.int)  # interval index
-        t -= i  # convert to fractional coordinate within interval
-        BLIP_TO_POLY = _get_blip_to_poly(x.device)
-
-        # Compute blip polynomials (or derivative to order deriv) for each t:
-        powers = torch.arange(6, device=x.device, dtype=torch.int)[None, :]
-        if deriv:
-            assert 0 < deriv < 5
-            # Take deriv'th order derivative of (t ** powers):
-            prefac = powers[:, deriv:] * ((1.0 / dx) ** deriv)
-            for order in range(1, deriv):
-                prefac *= powers[:, deriv - order : -order]
-            f = ((t ** powers[:, :-deriv]) * prefac) @ BLIP_TO_POLY[deriv:]
-        else:
-            f = (t**powers) @ BLIP_TO_POLY
-        # Construct the sparse marix interpolator:
-        n_x = t.shape[0]
+        i, powers, f = _blip_weights(x, dx, deriv)
+        # Construct the sparse matrix interpolator:
+        n_x = i.shape[0]
         indices = torch.empty((2, n_x, 6), dtype=torch.long, device=x.device)
         indices[0] = torch.arange(n_x, device=x.device)[:, None]
         indices[1] = i + powers  # fetch 6 adjacent coefficients for each

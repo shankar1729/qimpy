@@ -6,7 +6,7 @@ from qimpy import TreeNode, Energy
 from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
-from . import Linear
+from . import Linear, Nonlinear
 
 
 class Model(Protocol):
@@ -54,6 +54,7 @@ class Fluid(TreeNode):
         checkpoint_in: CheckpointPath = CheckpointPath(),
         solvent: str = "",
         linear: dict | Linear | None = None,
+        nonlinear: dict | Nonlinear | None = None,
     ) -> None:
         """Specify one of the supported fluid models.
         Defaults to the Null model (no solvation) if none specified.
@@ -64,6 +65,8 @@ class Fluid(TreeNode):
             :yaml:`Name of solvent to load default model parameters.`
         linear
             :yaml:`Linear-response solvation model.`
+        nonlinear
+            :yaml:`Nonlinear Poisson-Boltzmann / steric solvation model.`
         """
         super().__init__()
         self.grid = grid
@@ -79,6 +82,14 @@ class Fluid(TreeNode):
                 "linear",
                 Linear,
                 linear,
+                grid=grid,
+                coulomb=coulomb,
+                solvent=solvent,
+            ),
+            ChildOptions(
+                "nonlinear",
+                Nonlinear,
+                nonlinear,
                 grid=grid,
                 coulomb=coulomb,
                 solvent=solvent,

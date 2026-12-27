@@ -12,9 +12,9 @@ from qimpy.grid.coulomb import Coulomb
 from qimpy.io import InvalidInputException, Unit
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
-from . import Fluid
+from . import Fluid, Nonlinear
 from .variants import CANDLE, GLSSA13, LA12, SCCS
-from .variants._isodensity import SCCS_PARAMS
+from .variants._isodensity import GLSSA13_NONLINEAR_PARAMS, SCCS_PARAMS
 
 
 def _make_test_grid(
@@ -139,40 +139,171 @@ def test_variant_shape_and_energy_gradients(
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-5, atol=1e-10)
 
 
-_LINEAR_CASES: list[tuple[tuple[bool, bool, bool], dict[str, Any], dict[str, Any]]] = [
-    ((True, True, True), {}, dict(LA12={})),
-    ((True, True, True), {}, dict(GLSSA13={})),
-    ((True, True, True), {}, dict(GLSSA13={}, screening_length=5.0)),
-    ((True, True, True), {}, dict(SCCS=dict(parameterization="g09"))),
-    ((True, True, True), {}, dict(SCCS=dict(parameterization="g09beta"))),
+_N_ION_1M = 1.0 * Unit.MAP["mol"] / Unit.MAP["L"]
+
+_FLUID_GRADIENT_CASES: list[
+    tuple[str, tuple[bool, bool, bool], dict[str, Any], dict[str, Any], float]
+] = [
+    ("linear", (True, True, True), {}, dict(threshold=1e-12, LA12={}), 0.06),
+    ("linear", (True, True, True), {}, dict(threshold=1e-12, GLSSA13={}), 0.06),
     (
+        "linear",
         (True, True, True),
         {},
-        dict(SCCS=dict(parameterization="g09beta"), screening_length=5.0),
+        dict(threshold=1e-12, GLSSA13={}, screening_length=5.0),
+        0.06,
     ),
-    ((True, True, True), {}, dict(SCCS=dict(parameterization="cation"))),
-    ((True, True, True), {}, dict(SCCS=dict(parameterization="anion"))),
-    ((False, False, False), {}, dict(GLSSA13={})),
     (
+        "linear",
+        (True, True, True),
+        {},
+        dict(threshold=1e-12, SCCS=dict(parameterization="g09")),
+        0.06,
+    ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(threshold=1e-12, SCCS=dict(parameterization="g09beta")),
+        0.06,
+    ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(
+            threshold=1e-12,
+            SCCS=dict(parameterization="g09beta"),
+            screening_length=5.0,
+        ),
+        0.06,
+    ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(threshold=1e-12, SCCS=dict(parameterization="cation")),
+        0.06,
+    ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(threshold=1e-12, SCCS=dict(parameterization="anion")),
+        0.06,
+    ),
+    ("linear", (False, False, False), {}, dict(threshold=1e-12, GLSSA13={}), 0.06),
+    (
+        "linear",
         (True, True, False),
         dict(embed=True),
-        dict(SCCS=dict(parameterization="g09beta"), screening_length=5.0),
+        dict(
+            threshold=1e-12,
+            SCCS=dict(parameterization="g09beta"),
+            screening_length=5.0,
+        ),
+        0.06,
     ),
     (
+        "linear",
         (False, False, False),
         dict(embed_scale=3),
-        dict(SCCS=dict(parameterization="g09beta"), screening_length=5.0),
+        dict(
+            threshold=1e-12,
+            SCCS=dict(parameterization="g09beta"),
+            screening_length=5.0,
+        ),
+        0.06,
     ),
-    ((True, True, True), {}, dict(CANDLE={})),
-    ((True, True, True), {}, dict(CANDLE={}, screening_length=5.0)),
-    ((False, False, False), {}, dict(CANDLE={}, screening_length=5.0)),
+    ("linear", (True, True, True), {}, dict(threshold=1e-12, CANDLE={}), 0.06),
     (
+        "linear",
+        (True, True, True),
+        {},
+        dict(threshold=1e-12, CANDLE={}, screening_length=5.0),
+        0.06,
+    ),
+    (
+        "linear",
+        (False, False, False),
+        {},
+        dict(threshold=1e-12, CANDLE={}, screening_length=5.0),
+        0.06,
+    ),
+    (
+        "linear",
         (True, True, False),
         dict(embed=True),
-        dict(CANDLE={}, screening_length=5.0),
+        dict(threshold=1e-12, CANDLE={}, screening_length=5.0),
+        0.06,
+    ),
+    (
+        "nonlinear",
+        (True, True, True),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            LA12={},
+        ),
+        0.06,
+    ),
+    (
+        "nonlinear",
+        (True, True, True),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            GLSSA13={},
+        ),
+        0.15,
+    ),
+    (
+        "nonlinear",
+        (True, True, True),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            GLSSA13={},
+            ion_concentration=_N_ION_1M,
+            cation="Na+",
+            anion="Cl-",
+        ),
+        0.15,
+    ),
+    (
+        "nonlinear",
+        (False, False, False),
+        {},
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            GLSSA13={},
+            ion_concentration=_N_ION_1M,
+        ),
+        0.15,
+    ),
+    (
+        "nonlinear",
+        (True, True, False),
+        dict(embed=True),
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            GLSSA13={},
+            screening_length=5.0,
+        ),
+        0.15,
     ),
 ]
-_LINEAR_IDS = [
+_FLUID_GRADIENT_IDS = [
     "LA12",
     "GLSSA13",
     "GLSSA13-screened",
@@ -188,20 +319,27 @@ _LINEAR_IDS = [
     "CANDLE-screened",
     "CANDLE-isolated-autoembed",
     "CANDLE-slab-screened",
+    "NL-LA12",
+    "NL-GLSSA13",
+    "NL-GLSSA13-screened",
+    "NL-GLSSA13-isolated-autoembed",
+    "NL-GLSSA13-slab-screened",
 ]
 
 
 @pytest.mark.parametrize(
-    ("periodic", "coulomb_kwargs", "linear_kwargs"),
-    _LINEAR_CASES,
-    ids=_LINEAR_IDS,
+    ("model_key", "periodic", "coulomb_kwargs", "model_kwargs", "extra_peak"),
+    _FLUID_GRADIENT_CASES,
+    ids=_FLUID_GRADIENT_IDS,
 )
-def test_linear_fluid_gradients(
+def test_fluid_gradients(
+    model_key: str,
     periodic: tuple[bool, bool, bool],
     coulomb_kwargs: dict[str, Any],
-    linear_kwargs: dict[str, Any],
+    model_kwargs: dict[str, Any],
+    extra_peak: float,
 ) -> None:
-    """Verify full `Linear` fluid solvation energy and gradients (incl. embed)."""
+    """Verify full `Linear` and `Nonlinear` solvation energy and FD gradients."""
     shape = (12, 12, 12) if (coulomb_kwargs.get("embed_scale", 2) > 2) else (16, 16, 16)
     grid = _make_test_grid(shape=shape, periodic=periodic)
     coulomb = Coulomb(grid=grid, **coulomb_kwargs)
@@ -209,13 +347,13 @@ def test_linear_fluid_gradients(
         grid=grid,
         coulomb=coulomb,
         solvent="H2O",
-        linear=dict(threshold=1e-12, **linear_kwargs),
+        **{model_key: model_kwargs},
     )
     assert fluid.enabled
     assert coulomb.embed == (not all(periodic))
     n, rho_tilde, dn, drho_tilde = _make_solute_fields(grid)
-    # Give solute net negative charge (anion-like) so CANDLE asymmetry x > 0 is active:
-    rho_tilde = rho_tilde + ~(_make_gaussian_field(grid, peak=0.06, width=0.9)[0])
+    # Add net charge so ionic/CANDLE asymmetry and dielectric saturation are active:
+    rho_tilde = rho_tilde + ~(_make_gaussian_field(grid, peak=extra_peak, width=0.9)[0])
 
     def eval_fluid(
         cur_n: FieldR, cur_rho_tilde: FieldH, *, need_grad: bool = False
@@ -233,6 +371,62 @@ def test_linear_fluid_gradients(
         - eval_fluid(n - delta * dn, rho_tilde - delta * drho_tilde)
     ) / (2.0 * delta)
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-4, atol=1e-9)
+
+
+@pytest.mark.parametrize(
+    "screening_length", [None, 5.0], ids=["unscreened", "screened"]
+)
+def test_nonlinear_linear_limit(screening_length: float | None) -> None:
+    """Verify `Nonlinear` reproduces `Linear` exactly when both switches are linear."""
+    grid = _make_test_grid(shape=(32, 32, 32), periodic=(True, True, True))
+    n = _make_gaussian_field(grid, peak=0.04, width=0.85)
+    rho_nuc = _make_gaussian_field(grid, peak=0.04, width=0.65).data[0]
+    rho_tilde = ~(FieldR(grid, data=n.data[0] - rho_nuc))
+    rho_tilde = rho_tilde + ~(_make_gaussian_field(grid, peak=0.02, width=0.75)[0])
+    n.requires_grad_(True, clear=True)
+    rho_tilde.requires_grad_(True, clear=True)
+
+    f_lin = Fluid(
+        grid=grid,
+        coulomb=Coulomb(grid=grid),
+        solvent="H2O",
+        linear=dict(
+            threshold=1e-14,
+            n_iterations=300,
+            screening_length=screening_length,
+            GLSSA13=dict(nc=3.7e-4, sigma=1.0, cavity_tension=5.4e-6),
+        ),
+    )
+    f_nl = Fluid(
+        grid=grid,
+        coulomb=Coulomb(grid=grid),
+        solvent="H2O",
+        nonlinear=dict(
+            linear_dielectric=True,
+            linear_screening=True,
+            energy_threshold=1e-14,
+            grad_threshold=1e-8,
+            n_iterations=300,
+            screening_length=screening_length,
+            GLSSA13=dict(nc=3.7e-4, sigma=1.0, cavity_tension=5.4e-6),
+        ),
+    )
+    assert isinstance(f_nl.model, Nonlinear)
+    f_lin.update(n, rho_tilde, phi_o_offset=0.12)
+    e_lin = float(f_lin.model.energy)
+    n_grad_lin = n.grad.clone()
+    rho_grad_lin = rho_tilde.grad.clone()
+
+    n.requires_grad_(True, clear=True)
+    rho_tilde.requires_grad_(True, clear=True)
+    f_nl.update(n, rho_tilde, phi_o_offset=0.12)
+    e_nl = float(f_nl.model.energy)
+
+    assert np.isclose(e_nl, e_lin, rtol=1e-5, atol=1e-7)
+    assert (n.grad - n_grad_lin).norm().item() < 1e-4 * n_grad_lin.norm().item()
+    assert (
+        rho_tilde.grad - rho_grad_lin
+    ).norm().item() < 1e-5 * rho_grad_lin.norm().item()
 
 
 def test_fluid_null_and_validation() -> None:
@@ -275,7 +469,51 @@ def test_fluid_null_and_validation() -> None:
     with pytest.raises(InvalidInputException):
         Fluid(grid=grid_iso, coulomb=coulomb_no_embed, solvent="H2O", linear={})
     with pytest.raises(InvalidInputException):
+        Fluid(grid=grid_iso, coulomb=coulomb_no_embed, solvent="H2O", nonlinear={})
+    with pytest.raises(InvalidInputException):
         Coulomb(grid=grid_iso, embed=True, embed_scale=1)
+
+    # Nonlinear parameter & ion validation checks:
+    gl_nl = GLSSA13(solvent="H2O", linear=False)
+    assert gl_nl.nc == GLSSA13_NONLINEAR_PARAMS["H2O"].nc
+    assert gl_nl.cavity_tension == GLSSA13_NONLINEAR_PARAMS["H2O"].cavity_tension
+    with pytest.raises(InvalidInputException):
+        Nonlinear(grid=grid, coulomb=coulomb)  # missing solvent dielectric params
+    with pytest.raises(InvalidInputException):
+        Nonlinear(grid=grid, coulomb=coulomb, solvent="H2O", p_mol=0.0)
+    with pytest.raises(InvalidInputException):
+        Nonlinear(grid=grid, coulomb=coulomb, solvent="H2O", p_mol=5.0)  # alpha < 0
+    with pytest.raises(InvalidInputException):
+        Nonlinear(
+            grid=grid,
+            coulomb=coulomb,
+            solvent="H2O",
+            ion_concentration=100.0 * _N_ION_1M,
+        )  # x0 >= 1 packing overflow
+    with pytest.raises(InvalidInputException):
+        Nonlinear(
+            grid=grid,
+            coulomb=coulomb,
+            solvent="H2O",
+            ion_concentration=_N_ION_1M,
+            anion=dict(Z=-2.0, Rhs=3.0),
+        )  # Z_cat + Z_an != 0
+    with pytest.raises(InvalidInputException):
+        Nonlinear(
+            grid=grid,
+            coulomb=coulomb,
+            solvent="H2O",
+            ion_concentration=_N_ION_1M,
+            screening_length=5.0,
+        )
+    with pytest.raises(InvalidInputException):
+        Nonlinear(
+            grid=grid,
+            coulomb=coulomb,
+            solvent="H2O",
+            screening_length=5.0,
+            cation="Mg2+",
+        )
 
     # Check Embedder(scale=3) adjointness and EwaldEmbed FD forces across boundary:
     coulomb_s3 = Coulomb(

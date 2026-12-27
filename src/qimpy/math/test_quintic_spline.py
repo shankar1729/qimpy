@@ -3,7 +3,7 @@ import pytest
 
 from qimpy import rc
 from qimpy.io import log_config
-from .quintic_spline import get_coeff, Interpolator
+from .quintic_spline import get_coeff, evaluate, Interpolator
 
 
 def get_test_data():
@@ -51,6 +51,19 @@ def test_interpolator():
             (val_strided * w).sum(),
             (strided[: grad_w.shape[0]] * grad_w).sum(),
             atol=1e-12,
+        )
+
+    # Verify direct evaluate() matches Interpolator for 1D and batched coefficients:
+    for deriv in range(5):
+        assert torch.allclose(
+            evaluate(x_fine, dx, y_coeff, deriv),
+            Interpolator(x_fine, dx, deriv)(y_coeff),
+            atol=1e-13,
+        )
+        assert torch.allclose(
+            evaluate(x_fine, dx, full_coeff[:, 1:4], deriv),
+            Interpolator(x_fine, dx, deriv)(full_coeff[:, 1:4]),
+            atol=1e-13,
         )
 
 

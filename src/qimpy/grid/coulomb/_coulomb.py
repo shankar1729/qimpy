@@ -120,9 +120,9 @@ class Coulomb(TreeNode):
         """Resolve embedding mode and initialize Coulomb/Ewald kernels."""
         if hasattr(self, "kernel") and (self.fluid_mode == bool(fluid_mode)):
             return
-        self.fluid_mode = bool(fluid_mode)
+        next_fluid_mode = bool(fluid_mode)
         n_periodic = sum(1 for x in self.grid.lattice.periodic if x)
-        if self.fluid_mode and (n_periodic < 3):
+        if next_fluid_mode and (n_periodic < 3):
             if self._embed_arg is None:
                 log.info(
                     "Auto-enabling Coulomb embedding for non-periodic fluid calculation"
@@ -138,6 +138,7 @@ class Coulomb(TreeNode):
                 self.embed = True
         else:
             self.embed = bool(self._embed_arg)
+        self.fluid_mode = next_fluid_mode
         self.update_lattice_dependent()
 
     def _save_checkpoint(

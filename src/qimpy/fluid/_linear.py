@@ -149,7 +149,7 @@ class Linear(LinearSolve[FieldH]):
         r_bar = ~r_tilde.convolve(self.Kkernel)
         return (~(self.eps_inv * r_bar)).convolve(self.Kkernel)
 
-    @stopwatch(name="Linear.calculate")
+    @stopwatch
     def update(
         self,
         n: FieldR,

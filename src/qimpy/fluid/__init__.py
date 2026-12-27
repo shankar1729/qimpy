@@ -9,6 +9,7 @@ __all__ = (
     "DEFAULT_TEMPERATURE",
     "set_solvent_properties",
     "Linear",
+    "Nonlinear",
     "Fluid",
     "FluidTerm",
 )
@@ -22,4 +23,5 @@ from ._solvent_properties import (
     set_solvent_properties,
 )
 from ._linear import Linear
+from ._nonlinear import Nonlinear
 from ._fluid import Fluid, FluidTerm

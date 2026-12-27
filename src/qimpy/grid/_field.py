@@ -307,7 +307,7 @@ class Field(Gradable[FieldType]):
         if not self.is_tilde:  # apply in reciprocal space
             return ~((~self).laplacian())  # type: ignore
         iG = self.grid.get_mesh("G" if self.is_complex else "H")
-        op = -((iG.to(torch.double) @ self.grid.lattice.Gbasis) ** 2).sum(dim=-1)
+        op = -((iG.to(torch.double) @ self.grid.lattice.Gbasis.T) ** 2).sum(dim=-1)
         return self.__class__(self.grid, data=(op * self.data))
 
     def convolve(
