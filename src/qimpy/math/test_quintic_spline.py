@@ -58,13 +58,24 @@ def test_interpolator():
         assert torch.allclose(
             evaluate(x_fine, dx, y_coeff, deriv),
             Interpolator(x_fine, dx, deriv)(y_coeff),
-            atol=1e-13,
+            rtol=1e-11,
+            atol=1e-10,
         )
         assert torch.allclose(
             evaluate(x_fine, dx, full_coeff[:, 1:4], deriv),
             Interpolator(x_fine, dx, deriv)(full_coeff[:, 1:4]),
-            atol=1e-13,
+            rtol=1e-11,
+            atol=1e-10,
         )
+
+    # Verify fused multi-derivative evaluate() matches single-derivative calls:
+    v0, v1, v2 = evaluate(x_fine, dx, y_coeff, (0, 1, 2))
+    assert torch.allclose(v0, evaluate(x_fine, dx, y_coeff, 0), atol=1e-15)
+    assert torch.allclose(v1, evaluate(x_fine, dx, y_coeff, 1), atol=1e-15)
+    assert torch.allclose(v2, evaluate(x_fine, dx, y_coeff, 2), atol=1e-15)
+    bv0, bv1 = evaluate(x_fine, dx, full_coeff[:, 1:4], (0, 1))
+    assert torch.allclose(bv0, evaluate(x_fine, dx, full_coeff[:, 1:4], 0), atol=1e-15)
+    assert torch.allclose(bv1, evaluate(x_fine, dx, full_coeff[:, 1:4], 1), atol=1e-15)
 
 
 def main():

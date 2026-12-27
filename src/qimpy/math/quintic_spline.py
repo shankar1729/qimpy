@@ -1,9 +1,12 @@
 """Generate and evaluate quintic (fifth-order) splines."""
 
 # List exported symbols for doc generation
-__all__ = ["get_coeff", "evaluate", "Interpolator"]
+__all__ = ["get_coeff", "get_poly_coeff", "evaluate", "Interpolator"]
 
+from collections.abc import Sequence
 from functools import cache
+import math
+from typing import overload
 
 import numpy as np
 import torch
@@ -55,37 +58,97 @@ def get_coeff(samples: torch.Tensor) -> torch.Tensor:
     return torch.tensor(coeff_np).to(samples.device)
 
 
+def _poly_powers(t: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Return `(1, t, t^2, t^3, t^4, t^5)` using multiplications (avoids `pow`)."""
+    t2 = t * t
+    t3 = t2 * t
+    t4 = t2 * t2
+    t5 = t4 * t
+    return (torch.ones_like(t), t, t2, t3, t4, t5)
+
+
 def _blip_weights(
     x: torch.Tensor, dx: float, deriv: int = 0
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return `(interval_index, offsets, blip_poly)` for flattened coordinates `x`."""
-    t = x.view(-1, 1) / dx  # dimensionless coordinate (flattened)
+    inv_dx = 1.0 / dx
+    t = x.reshape(-1) * inv_dx  # dimensionless coordinate (flattened)
     i = torch.floor(t).to(torch.long)  # interval index
-    t -= i  # fractional coordinate within interval
-    BLIP_TO_POLY = _get_blip_to_poly(x.device)
+    t = t - i  # fractional coordinate within interval
+    BLIP_TO_POLY = _get_blip_to_poly(x.device).to(t.dtype)
     powers = torch.arange(6, device=x.device, dtype=torch.long)[None, :]
+    t_pows = _poly_powers(t)
     if deriv:
         assert 0 < deriv < 5
-        prefac = powers[:, deriv:] * ((1.0 / dx) ** deriv)
-        for order in range(1, deriv):
-            prefac *= powers[:, deriv - order : -order]
-        f = ((t ** powers[:, :-deriv]) * prefac) @ BLIP_TO_POLY[deriv:]
+        inv_dx_d = inv_dx**deriv
+        cols = [
+            (math.perm(k, deriv) * inv_dx_d) * t_pows[k - deriv]
+            for k in range(deriv, 6)
+        ]
+        f = torch.stack(cols, dim=-1) @ BLIP_TO_POLY[deriv:]
     else:
-        f = (t**powers) @ BLIP_TO_POLY
-    return i, powers, f
+        f = torch.stack(t_pows, dim=-1) @ BLIP_TO_POLY
+    return i[:, None], powers, f
+
+
+def get_poly_coeff(coeff: torch.Tensor) -> torch.Tensor:
+    """Convert quintic blip `coeff` into per-interval polynomial coefficients ``(..., 6)``."""
+    BLIP_TO_POLY = _get_blip_to_poly(coeff.device).to(coeff.dtype)
+    return coeff.unfold(0, 6, 1) @ BLIP_TO_POLY.T
+
+
+@overload
+def evaluate(
+    x: torch.Tensor, dx: float, coeff: torch.Tensor, deriv: int = 0
+) -> torch.Tensor: ...
+
+
+@overload
+def evaluate(
+    x: torch.Tensor, dx: float, coeff: torch.Tensor, deriv: Sequence[int]
+) -> tuple[torch.Tensor, ...]: ...
 
 
 def evaluate(
-    x: torch.Tensor, dx: float, coeff: torch.Tensor, deriv: int = 0
-) -> torch.Tensor:
-    """Evaluate quintic spline directly at dynamic `x` without sparse matrix setup."""
-    i, powers, f = _blip_weights(x, dx, deriv)
-    idx = i + powers  # (n_x, 6)
-    if coeff.ndim == 1:
-        return (f * coeff[idx]).sum(dim=-1).view(x.shape)
-    c_flat = coeff.flatten(1)  # (n_coeff, n_batch)
-    result = torch.einsum("xk, xkb -> bx", f, c_flat[idx])
-    return result.view(coeff.shape[1:] + x.shape)
+    x: torch.Tensor,
+    dx: float,
+    coeff: torch.Tensor,
+    deriv: int | Sequence[int] = 0,
+) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    """Evaluate quintic spline directly at dynamic `x` without sparse matrix setup.
+
+    When `deriv` is a sequence of derivative orders (each in ``0..4``), shared index
+    arithmetic and polynomial coefficient gathers are reused across all orders.
+    """
+    single = isinstance(deriv, int)
+    derivs = (deriv,) if single else tuple(deriv)
+    for d in derivs:
+        assert 0 <= d < 5
+
+    inv_dx = 1.0 / dx
+    t = x.reshape(-1) * inv_dx
+    i = torch.floor(t).to(torch.long)
+    t = t - i
+
+    poly = get_poly_coeff(coeff)  # (n_intervals, *batch, 6)
+    is_1d = coeff.ndim == 1
+    if is_1d:
+        p_cols = poly[i].unbind(dim=-1)
+        t_eval = t
+    else:
+        p_cols = poly.flatten(1, -2)[i].unbind(dim=-1)
+        t_eval = t[:, None]
+
+    out_shape = x.shape if is_1d else (coeff.shape[1:] + x.shape)
+    results: list[torch.Tensor] = []
+    for d in derivs:
+        acc = math.perm(5, d) * p_cols[5]
+        for k in range(4, d - 1, -1):
+            acc = acc * t_eval + math.perm(k, d) * p_cols[k]
+        if d:
+            acc = acc * (inv_dx**d)
+        results.append((acc if is_1d else acc.T).reshape(out_shape))
+    return results[0] if single else tuple(results)
 
 
 class Interpolator:
@@ -157,4 +220,5 @@ def _get_blip_to_poly(device: torch.device) -> torch.Tensor:
             [-1.0, 5.0, -10.0, 10.0, -5.0, 1.0],
         ],
         device=device,
+        dtype=torch.double,
     )

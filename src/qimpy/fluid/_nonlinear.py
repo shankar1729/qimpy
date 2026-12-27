@@ -201,7 +201,7 @@ class Nonlinear(Minimize[FieldH]):
         phi_tilde = self.phi_tilde
         s = self.variant.shape.data
         Kinv_phi = FieldH(self.grid, data=(self._Gsq / (4.0 * np.pi)) * phi_tilde.data)
-        A_vac = 0.5 * (Kinv_phi ^ phi_tilde)
+        A_vac_minus_coul = (0.5 * Kinv_phi - self._rho_tilde) ^ phi_tilde
 
         Dphi = (~phi_tilde.gradient(zero_nyquist=self.zero_nyquist)).data
         A_diel, A_Dphi, _ = self._dielectric.apply(
@@ -218,8 +218,7 @@ class Nonlinear(Minimize[FieldH]):
             A = A + A_ion
 
         A_int = FieldR(self.grid, data=A).integral()
-        A_coul = self._rho_tilde ^ phi_tilde
-        state.energy["PhiPB"] = (self._A0 + A_vac + A_int - A_coul).detach()
+        state.energy["PhiPB"] = (self._A0 + A_vac_minus_coul + A_int).detach()
 
         if not energy_only:
             assert A_Dphi is not None
@@ -321,6 +320,87 @@ class Nonlinear(Minimize[FieldH]):
             rho_tilde.grad += grad_rho
 
 
+# --- Compiled pointwise spline + nonlinear response kernels ---
+
+
+def _eval_poly_01(
+    x: torch.Tensor,
+    inv_dx: float,
+    poly_coeff: torch.Tensor,
+    need_deriv: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Evaluate 1D piecewise quintic spline value (and optional derivative) via Horner."""
+    t = x.reshape(-1) * inv_dx
+    i = torch.floor(t).to(torch.long)
+    t = t - i
+    p = poly_coeff[i]
+    p0 = p[:, 0]
+    p1 = p[:, 1]
+    p2 = p[:, 2]
+    p3 = p[:, 3]
+    p4 = p[:, 4]
+    p5 = p[:, 5]
+    val = (((((p5 * t + p4) * t + p3) * t + p2) * t + p1) * t + p0).view(x.shape)
+    if need_deriv:
+        dval: torch.Tensor | None = (
+            ((((5.0 * p5 * t + 4.0 * p4) * t + 3.0 * p3) * t + 2.0 * p2) * t + p1)
+            * inv_dx
+        ).view(x.shape)
+    else:
+        dval = None
+    return val, dval
+
+
+def _dielectric_kernel(
+    s: torch.Tensor,
+    Dphi: torch.Tensor,
+    poly_coeff: torch.Tensor,
+    inv_dx: float,
+    p_by_T: float,
+    need_dphi: bool,
+    need_shape: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Fused kernel for nonlinear dipolar saturation + optical polarizability."""
+    E_sq = Dphi.square().sum(dim=0)
+    x = p_by_T * E_sq.sqrt()
+    inv_xp1 = 1.0 / (1.0 + x)
+    x_mapped = (x * inv_xp1).clamp(max=1.0 - 1e-13)
+    f_by_x_sq, df_by_x_sq = _eval_poly_01(x_mapped, inv_dx, poly_coeff, need_dphi)
+    F = f_by_x_sq * (x * x)
+    A_Dphi: torch.Tensor | None = None
+    if df_by_x_sq is not None:
+        F_E_by_E = (df_by_x_sq * x_mapped * inv_xp1 + 2.0 * f_by_x_sq) * (
+            p_by_T * p_by_T
+        )
+        A_Dphi = (s * F_E_by_E) * Dphi
+    return s * F, A_Dphi, (F if need_shape else None)
+
+
+def _screening_kernel(
+    s: torch.Tensor,
+    phi: torch.Tensor,
+    poly_coeff: torch.Tensor,
+    inv_dx: float,
+    Z_by_T: float,
+    NT: float,
+    need_phi: bool,
+    need_shape: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Fused kernel for asymmetric hard-sphere-packing ionic screening."""
+    V = Z_by_T * phi
+    sqrt_term = torch.sqrt(1.0 + 4.0 * V * V)
+    inv_1p_sqrt = 1.0 / (1.0 + sqrt_term)
+    V_mapped_p1 = (1.0 + 2.0 * V * inv_1p_sqrt).clamp(min=1e-13, max=2.0 - 1e-13)
+    E_inv, dE_inv = _eval_poly_01(V_mapped_p1, inv_dx, poly_coeff, need_phi)
+    E = 1.0 / E_inv
+    F = (E - 1.0) * NT
+    A_phi: torch.Tensor | None = None
+    if dE_inv is not None:
+        V_mapped_phi = (2.0 * Z_by_T) * inv_1p_sqrt / sqrt_term
+        A_phi = s * ((-E * E * NT) * dE_inv * V_mapped_phi)
+    return s * F, A_phi, (F if need_shape else None)
+
+
 # --- Nonlinear dielectric & steric screening lookup helpers ---
 
 
@@ -355,7 +435,7 @@ class _DielectricLookup:
                 "reduce `p_mol` or `epsilon_inf`."
             )
         if linear:
-            self.coeff = None
+            self.poly_coeff = None
             return
         X = (eps_inf - 1.0) * T / (4.0 * math.pi * Np * p_mol)
 
@@ -414,9 +494,11 @@ class _DielectricLookup:
                 )
                 samples[i] = energy / (x * x)
 
-        self.coeff = quintic_spline.get_coeff(
+        coeff = quintic_spline.get_coeff(
             torch.tensor(samples, dtype=torch.double, device=rc.device)
         )
+        self.poly_coeff = quintic_spline.get_poly_coeff(coeff)
+        self._kernel = rc.compile(_dielectric_kernel)
 
     def apply(
         self,
@@ -427,30 +509,15 @@ class _DielectricLookup:
         need_shape: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Return `(s * F, A_Dphi, F_shape)` using nonlinear lookup or linear limit."""
-        E_sq = Dphi.square().sum(dim=0)
-        if self.coeff is None:  # exact linear dielectric response limit
+        if self.poly_coeff is None:  # exact linear dielectric response limit
+            E_sq = Dphi.square().sum(dim=0)
             F = (0.5 * self.chi_bulk) * E_sq
             A_Dphi = (self.chi_bulk * s) * Dphi if need_dphi else None
             return s * F, A_Dphi, (F if need_shape else None)
 
-        x = self.p_by_T * E_sq.sqrt()
-        inv_xp1 = 1.0 / (1.0 + x)
-        x_mapped = (x * inv_xp1).clamp(max=1.0 - 1e-13)
-        f_by_x_sq = quintic_spline.evaluate(x_mapped, self._DX, self.coeff, deriv=0)
-        F = f_by_x_sq * (x * x)
-        A = s * F
-
-        A_Dphi = None
-        if need_dphi:
-            df_by_x_sq = quintic_spline.evaluate(
-                x_mapped, self._DX, self.coeff, deriv=1
-            )
-            F_E_by_E = (df_by_x_sq * x_mapped * inv_xp1 + 2.0 * f_by_x_sq) * (
-                self.p_by_T**2
-            )
-            A_Dphi = (s * F_E_by_E) * Dphi
-
-        return A, A_Dphi, (F if need_shape else None)
+        return self._kernel(
+            s, Dphi, self.poly_coeff, 1.0 / self._DX, self.p_by_T, need_dphi, need_shape
+        )
 
 
 class _ScreeningLookup:
@@ -480,7 +547,7 @@ class _ScreeningLookup:
             )
 
         if linear:
-            self.coeff = None
+            self.poly_coeff = None
             return
 
         def f_HS(x: float) -> tuple[float, float]:
@@ -533,9 +600,11 @@ class _ScreeningLookup:
                 )
                 samples[i] = 1.0 / (1.0 + energy)
 
-        self.coeff = quintic_spline.get_coeff(
+        coeff = quintic_spline.get_coeff(
             torch.tensor(samples, dtype=torch.double, device=rc.device)
         )
+        self.poly_coeff = quintic_spline.get_poly_coeff(coeff)
+        self._kernel = rc.compile(_screening_kernel)
 
     def apply(
         self,
@@ -546,26 +615,22 @@ class _ScreeningLookup:
         need_shape: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Return `(s * F, A_phi, F_shape)` using nonlinear lookup or linear limit."""
-        V = self.Z_by_T * phi
-        if self.coeff is None:  # exact linear Debye screening limit
+        if self.poly_coeff is None:  # exact linear Debye screening limit
+            V = self.Z_by_T * phi
             F = self.NT * V * V
             A_phi = (2.0 * self.NT * self.Z_by_T * s * V) if need_phi else None
             return s * F, A_phi, (F if need_shape else None)
 
-        sqrt_term = torch.sqrt(1.0 + 4.0 * V * V)
-        V_mapped_p1 = (1.0 + 2.0 * V / (1.0 + sqrt_term)).clamp(
-            min=1e-13, max=2.0 - 1e-13
+        return self._kernel(
+            s,
+            phi,
+            self.poly_coeff,
+            1.0 / self._DX,
+            self.Z_by_T,
+            self.NT,
+            need_phi,
+            need_shape,
         )
-        E_inv = quintic_spline.evaluate(V_mapped_p1, self._DX, self.coeff, deriv=0)
-        E = 1.0 / E_inv
-        F = (E - 1.0) * self.NT
-        A_phi = None
-        if need_phi:
-            dE_inv = quintic_spline.evaluate(V_mapped_p1, self._DX, self.coeff, deriv=1)
-            V_mapped_phi = 2.0 * self.Z_by_T / (sqrt_term * (1.0 + sqrt_term))
-            A_phi = s * ((-E * E * self.NT) * dE_inv * V_mapped_phi)
-
-        return s * F, A_phi, (F if need_shape else None)
 
 
 def _resolve_ion(spec: str | dict | IonProperty, role: str) -> IonProperty:
