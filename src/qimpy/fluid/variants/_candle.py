@@ -11,7 +11,7 @@ from qimpy import Energy, TreeNode
 from qimpy.grid import Embedder, FieldH, FieldR, Grid
 from qimpy.grid.coulomb import Coulomb
 from qimpy.io import CheckpointPath
-from .. import (
+from .._solvent_properties import (
     CAVITATION_PROPERTIES,
     DEFAULT_TEMPERATURE,
     set_solvent_properties,

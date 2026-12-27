@@ -11,7 +11,8 @@ from qimpy.algorithms import LinearSolve
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from qimpy.profiler import stopwatch
-from . import variants, set_solvent_properties, DIELECTRIC_PROPERTIES
+from ._solvent_properties import DIELECTRIC_PROPERTIES, set_solvent_properties
+from . import variants
 
 
 class Variant(Protocol):

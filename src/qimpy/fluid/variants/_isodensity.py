@@ -8,7 +8,7 @@ import numpy as np
 from qimpy import TreeNode, Energy
 from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from qimpy.grid import FieldR
-from .. import set_solvent_properties
+from .._solvent_properties import set_solvent_properties
 
 
 class LA12(TreeNode):

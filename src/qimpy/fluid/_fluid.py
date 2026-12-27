@@ -6,7 +6,8 @@ from qimpy import TreeNode, Energy
 from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
-from . import Linear, Nonlinear
+from ._linear import Linear
+from ._nonlinear import Nonlinear
 
 
 class Model(Protocol):

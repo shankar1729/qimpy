@@ -1,0 +1,630 @@
+"""Nonlinear Poisson-Boltzmann / saturating dielectric + steric ion solvation model."""
+
+from __future__ import annotations
+import math
+
+import numpy as np
+import torch
+
+import qimpy
+from qimpy import Energy, TreeNode, log, rc
+from qimpy.algorithms import Minimize, MinimizeState
+from qimpy.grid import Embedder, FieldH, FieldR, Grid
+from qimpy.grid.coulomb import Coulomb
+from qimpy.io import CheckpointPath, InvalidInputException
+from qimpy.math import quintic_spline
+from qimpy.profiler import stopwatch
+from ._solvent_properties import (
+    DEFAULT_TEMPERATURE,
+    DIELECTRIC_PROPERTIES,
+    ION_PROPERTIES,
+    IonProperty,
+    set_solvent_properties,
+)
+from . import variants
+from ._linear import Variant
+
+
+class Nonlinear(Minimize[FieldH]):
+    """Nonlinear dielectric and steric-modified Poisson-Boltzmann solvation model.
+
+    Implements rotational dipolar saturation with electronic polarizability
+    (`linear_dielectric=False`) and asymmetric finite-size hard-sphere ionic
+    screening (`linear_screening=False`), as defined in:
+
+        D. Gunceler, K. Letchworth-Weaver, R. Sundararaman, K. A. Schwarz,
+        and T. A. Arias, Modelling Simul. Mater. Sci. Eng. 21, 074005 (2013).
+    """
+
+    grid: Grid
+    coulomb: Coulomb
+    epsilon_0: float  #: Bulk static dielectric constant
+    epsilon_inf: float  #: Optical (high-frequency) dielectric constant
+    p_mol: float  #: Permanent molecular dipole moment [e*a0]
+    N_bulk: float  #: Bulk solvent number density [a0^-3]
+    T: float  #: Temperature [Eh]
+    screening_length: float | None  #: Bulk Debye screening length [a0] (or None)
+    variant: Variant  #: Cavity shape and cavitation variant
+    zero_nyquist: bool  #: Whether to zero Nyquist frequencies in Poisson operators
+    energy: Energy  #: Solvation energy components
+
+    phi_tilde: FieldH  #: Total electrostatic potential (variational solver state)
+    epsilon: FieldR  #: Zero-field local dielectric profile (for preconditioner/logs)
+    _eps_inv: FieldR  #: Inverse local dielectric for spatial preconditioner
+    _dielectric: _DielectricLookup
+    _screening: _ScreeningLookup | None
+    _Gsq: torch.Tensor  #: Squared G-vector magnitudes on grid
+    _Kkernel: torch.Tensor  #: Square-root G-space preconditioner kernel
+    _n_iter_last: int
+
+    def __init__(
+        self,
+        *,
+        grid: Grid,
+        coulomb: Coulomb,
+        checkpoint_in: CheckpointPath = CheckpointPath(),
+        n_iterations: int = 100,
+        energy_threshold: float = 1e-11,
+        grad_threshold: float = 1e-6,
+        n_consecutive: int = 2,
+        method: str = "cg",
+        cg_type: str = "polak-ribiere",
+        line_minimize: str = "auto",
+        epsilon_0: float | None = None,
+        epsilon_inf: float | None = None,
+        p_mol: float | None = None,
+        N_bulk: float | None = None,
+        T: float = DEFAULT_TEMPERATURE,
+        ion_concentration: float | None = None,
+        screening_length: float | None = None,
+        cation: str | dict | IonProperty = "Na+",
+        anion: str | dict | IonProperty = "Cl-",
+        linear_dielectric: bool = False,
+        linear_screening: bool = False,
+        solvent: str = "",
+        GLSSA13: dict | variants.GLSSA13 | None = None,
+        LA12: dict | variants.LA12 | None = None,
+        zero_nyquist: bool = True,
+        verbose: bool = False,
+    ) -> None:
+        """Initialize nonlinear Poisson-Boltzmann solvation solver."""
+        super().__init__(
+            checkpoint_in=checkpoint_in,
+            group=grid.group,
+            name=("  Fluid" if verbose else ""),
+            n_iterations=n_iterations,
+            energy_threshold=energy_threshold,
+            extra_thresholds={"|grad|": grad_threshold},
+            n_consecutive=n_consecutive,
+            method=method,
+            cg_type=cg_type,
+            line_minimize=line_minimize,
+            converge_on="all",
+        )
+        self.grid = grid
+        self.coulomb = coulomb
+        self.T = float(T)
+        self.zero_nyquist = zero_nyquist
+        set_solvent_properties(
+            solvent,
+            DIELECTRIC_PROPERTIES,
+            dict(
+                epsilon_0=epsilon_0,
+                epsilon_inf=epsilon_inf,
+                p_mol=p_mol,
+                N_bulk=N_bulk,
+            ),
+            self,
+        )
+        self._dielectric = _DielectricLookup(
+            linear=linear_dielectric,
+            T=self.T,
+            N_mol=self.N_bulk,
+            p_mol=self.p_mol,
+            eps_bulk=self.epsilon_0,
+            eps_inf=self.epsilon_inf,
+        )
+
+        # Configure optional Z:Z symmetric-valence ionic screening:
+        self._screening, self.screening_length = _init_screening(
+            linear=linear_screening,
+            T=self.T,
+            eps_bulk=self.epsilon_0,
+            ion_concentration=ion_concentration,
+            screening_length=screening_length,
+            cation=cation,
+            anion=anion,
+        )
+
+        self.add_child_one_of(
+            "variant",
+            checkpoint_in,
+            TreeNode.ChildOptions(
+                "GLSSA13",
+                variants.GLSSA13,
+                GLSSA13,
+                solvent=solvent,
+                linear=False,
+            ),
+            TreeNode.ChildOptions("LA12", variants.LA12, LA12, solvent=solvent),
+            have_default=True,
+        )
+        self.energy = Energy(name="Afluid")
+        self._n_iter_last = 0
+        self.set_grid(grid)
+
+    def set_grid(self, grid: Grid) -> None:
+        """Configure potential field and G-space preconditioner on `grid`."""
+        self.grid = grid
+        self.phi_tilde = FieldH(grid)
+        self._Gsq = (
+            grid.get_gradient_operator("H", self.zero_nyquist).imag.square().sum(dim=0)
+        )
+        if self._screening is None:
+            self._set_kernel(0.0)
+
+    def _set_kernel(self, k_eff_sq: float) -> None:
+        """Compute square-root G-space preconditioner kernel for `k_eff_sq`."""
+        Kinv = (self._Gsq + k_eff_sq) / (4.0 * np.pi)
+        cut = 1e-12
+        self._Kkernel = torch.clamp(Kinv, min=cut).rsqrt()
+        self._Kkernel[Kinv < cut] = 0.0
+
+    def _update_preconditioner(self) -> None:
+        """Update spatial inverse dielectric and effective G-space kernel."""
+        self._eps_inv = FieldR(self.grid, data=self.epsilon.data.reciprocal())
+        if self._screening is not None:
+            assert self.screening_length is not None
+            kappa_sq = self.epsilon_0 / (self.screening_length**2)
+            shape_mean = (
+                self.variant.shape.integral() / self.grid.lattice.volume
+            ).item()
+            eps_mean = 1.0 + (self.epsilon_0 - 1.0) * shape_mean
+            self._set_kernel((kappa_sq * shape_mean) / eps_mean)
+
+    def constrain(self, v: FieldH) -> FieldH:
+        if self.zero_nyquist:
+            v.zero_nyquist()
+        if self._screening is None:
+            v.o = 0.0
+        return v
+
+    def step(self, direction: FieldH, step_size: float) -> None:
+        self.phi_tilde += step_size * direction
+
+    def report(self, i_iter: int) -> bool:
+        self._n_iter_last = i_iter
+        return False
+
+    def compute(self, state: MinimizeState[FieldH], energy_only: bool) -> None:
+        """Evaluate variational Poisson-Boltzmann objective `PhiPB` and gradient."""
+        phi_tilde = self.phi_tilde
+        s = self.variant.shape.data
+        Kinv_phi = FieldH(self.grid, data=(self._Gsq / (4.0 * np.pi)) * phi_tilde.data)
+        A_vac = 0.5 * (Kinv_phi ^ phi_tilde)
+
+        Dphi = (~phi_tilde.gradient(zero_nyquist=self.zero_nyquist)).data
+        A_diel, A_Dphi, _ = self._dielectric.apply(
+            s, Dphi, need_dphi=(not energy_only), need_shape=False
+        )
+        A = A_diel
+
+        A_phi: torch.Tensor | None = None
+        if self._screening is not None:
+            phi_r = (~phi_tilde).data
+            A_ion, A_phi, _ = self._screening.apply(
+                s, phi_r, need_phi=(not energy_only), need_shape=False
+            )
+            A = A + A_ion
+
+        A_int = FieldR(self.grid, data=A).integral()
+        A_coul = self._rho_tilde ^ phi_tilde
+        state.energy["PhiPB"] = (self._A0 + A_vac + A_int - A_coul).detach()
+
+        if not energy_only:
+            assert A_Dphi is not None
+            grad_phi_tilde = -(~FieldR(self.grid, data=A_Dphi)).divergence(
+                zero_nyquist=self.zero_nyquist
+            )
+            if A_phi is not None:
+                grad_phi_tilde += ~FieldR(self.grid, data=A_phi)
+            grad_phi_tilde += Kinv_phi - self._rho_tilde
+            grad = self.constrain(grad_phi_tilde)
+            r_bar = ~grad.convolve(self._Kkernel)
+            K_grad = self.constrain((~(self._eps_inv * r_bar)).convolve(self._Kkernel))
+            state.gradient = grad
+            state.K_gradient = K_grad
+            state.extra = grad.vdot(K_grad).clamp(min=0.0).sqrt()[None]
+
+    @stopwatch
+    def update(
+        self,
+        n: FieldR,
+        rho_tilde: FieldH,
+        phi_o_offset: float,
+        ions: qimpy.dft.ions.Ions | None = None,
+        embedder: Embedder | None = None,
+    ) -> None:
+        if self.zero_nyquist:
+            rho_tilde.zero_nyquist()
+        phi_ext_tilde = self.coulomb.kernel_fluid(rho_tilde)
+        self.variant.update_shape(
+            n, phi_ext_tilde=phi_ext_tilde, ions=ions, embedder=embedder
+        )
+        shape = self.variant.shape
+        self.epsilon = 1.0 + (self.epsilon_0 - 1.0) * shape
+        self._update_preconditioner()
+
+        # Store current solute charge and minimize variational PB functional:
+        self._rho_tilde = rho_tilde
+        self._A0 = 0.5 * (rho_tilde ^ phi_ext_tilde)
+        self.constrain(self.phi_tilde)
+        self.minimize()
+        log.info(
+            f"  Fluid: nonlinear solve completed in {self._n_iter_last} iterations"
+        )
+
+        # Evaluate electrostatic energy and cavity/solute gradients at solution:
+        phi_tilde = self.phi_tilde
+        s = shape.data
+        need_forces = (ions is not None) and ions.positions.requires_grad
+        need_shape_grad = n.requires_grad or need_forces
+
+        Kinv_phi = FieldH(self.grid, data=(self._Gsq / (4.0 * np.pi)) * phi_tilde.data)
+        minus_F_vac = -0.5 * (Kinv_phi ^ phi_tilde)
+        Dphi = (~phi_tilde.gradient(zero_nyquist=self.zero_nyquist)).data
+        F_diel, _, F_shape_diel = self._dielectric.apply(
+            s, Dphi, need_dphi=False, need_shape=need_shape_grad
+        )
+        F = F_diel
+        F_shape = F_shape_diel
+        if self._screening is not None:
+            phi_r = (~phi_tilde).data
+            F_ion, _, F_shape_ion = self._screening.apply(
+                s, phi_r, need_phi=False, need_shape=need_shape_grad
+            )
+            F = F + F_ion
+            if (F_shape is not None) and (F_shape_ion is not None):
+                F_shape = F_shape + F_shape_ion
+
+        self.energy["Acoulomb"] = (
+            minus_F_vac
+            - FieldR(self.grid, data=F).integral()
+            + (phi_tilde ^ rho_tilde)
+            - self._A0
+        ).detach()
+
+        if need_shape_grad:
+            assert F_shape is not None
+            shape.requires_grad_(True)
+            shape.grad = FieldR(self.grid, data=-F_shape)
+
+        # Cavitation terms:
+        self.variant.update_energy(self.energy, ions=ions, embedder=embedder)
+
+        # Corrections due to ion width:
+        phi_ext_tilde.o += phi_o_offset
+        self.energy["muShift"] = -phi_o_offset * rho_tilde.integral()
+
+        # Propagate gradients as needed:
+        if n.requires_grad or need_forces or rho_tilde.requires_grad:
+            self.variant.propagate_shape_grad(
+                n,
+                rho_tilde_grad=(rho_tilde.grad if rho_tilde.requires_grad else None),
+                coulomb=self.coulomb,
+                ions=ions,
+            )
+        if rho_tilde.requires_grad:
+            grad_rho = phi_tilde - phi_ext_tilde
+            if self.zero_nyquist:
+                grad_rho.zero_nyquist()
+            rho_tilde.grad += grad_rho
+
+
+# --- Nonlinear dielectric & steric screening lookup helpers ---
+
+
+class _DielectricLookup:
+    """Rotational dipole saturation + optical polarizability energy evaluator."""
+
+    _DX: float = 1.0 / 512.0
+
+    def __init__(
+        self,
+        *,
+        linear: bool,
+        T: float,
+        N_mol: float,
+        p_mol: float,
+        eps_bulk: float,
+        eps_inf: float,
+    ) -> None:
+        if p_mol <= 0.0:
+            raise InvalidInputException(
+                "Nonlinear fluid requires positive dipole moment `p_mol`."
+            )
+        self.linear = bool(linear)
+        self.chi_bulk = (eps_bulk - 1.0) / (4.0 * math.pi)
+        Np = N_mol * p_mol
+        self.p_by_T = p_mol / T
+        NT = N_mol * T
+        alpha = 3.0 - 4.0 * math.pi * Np * p_mol / (T * (eps_bulk - eps_inf))
+        if alpha < 0.0:
+            raise InvalidInputException(
+                "Nonlinear dielectric parameters imply negative dipole correlation (alpha < 0); "
+                "reduce `p_mol` or `epsilon_inf`."
+            )
+        if linear:
+            self.coeff = None
+            return
+        X = (eps_inf - 1.0) * T / (4.0 * math.pi * Np * p_mol)
+
+        def calc_functions(eps: float) -> tuple[float, float]:
+            eps_sq = eps * eps
+            if eps < 0.1:
+                frac = 1.0 / 3.0 + eps_sq * (
+                    -1.0 / 45.0 + eps_sq * (2.0 / 945.0 - eps_sq / 4725.0)
+                )
+                logsinch = eps_sq * (
+                    1.0 / 6.0 + eps_sq * (-1.0 / 180.0 + eps_sq / 2835.0)
+                )
+                return frac, logsinch
+            frac = (eps / math.tanh(eps) - 1.0) / eps_sq
+            logsinch = (
+                math.log(math.sinh(eps) / eps)
+                if (eps < 20.0)
+                else (eps - math.log(2.0 * eps))
+            )
+            return frac, logsinch
+
+        def x_from_eps(eps: float) -> float:
+            frac, _ = calc_functions(eps)
+            return eps * (1.0 - alpha * frac)
+
+        def eps_from_x(x: float) -> float:
+            eps_lo = x
+            while x_from_eps(eps_lo) > x:
+                eps_lo *= 0.95
+            eps_hi = eps_lo
+            while x_from_eps(eps_hi) < x:
+                eps_hi *= 1.05
+            eps = 0.5 * (eps_hi + eps_lo)
+            while (eps_hi - eps_lo) > (eps * 1e-13):
+                if x_from_eps(eps) < x:
+                    eps_lo = eps
+                else:
+                    eps_hi = eps
+                eps = 0.5 * (eps_hi + eps_lo)
+            return eps
+
+        n_samples = 513  # x_mapped in [0, 1] at dx = 1/512
+        samples = np.empty(n_samples, dtype=np.float64)
+        for i in range(n_samples):
+            xm = i * self._DX
+            if i == 0:
+                samples[i] = 0.5 * NT * (1.0 / (3.0 - alpha) + X)
+            elif i == n_samples - 1:
+                samples[i] = 0.5 * NT * X
+            else:
+                x = xm / (1.0 - xm)
+                eps = eps_from_x(x)
+                frac, logsinch = calc_functions(eps)
+                energy = NT * (
+                    logsinch - 0.5 * alpha * ((eps * frac) ** 2) + 0.5 * X * (x * x)
+                )
+                samples[i] = energy / (x * x)
+
+        self.coeff = quintic_spline.get_coeff(
+            torch.tensor(samples, dtype=torch.double, device=rc.device)
+        )
+
+    def apply(
+        self,
+        s: torch.Tensor,
+        Dphi: torch.Tensor,
+        *,
+        need_dphi: bool,
+        need_shape: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Return `(s * F, A_Dphi, F_shape)` using nonlinear lookup or linear limit."""
+        E_sq = Dphi.square().sum(dim=0)
+        if self.coeff is None:  # exact linear dielectric response limit
+            F = (0.5 * self.chi_bulk) * E_sq
+            A_Dphi = (self.chi_bulk * s) * Dphi if need_dphi else None
+            return s * F, A_Dphi, (F if need_shape else None)
+
+        x = self.p_by_T * E_sq.sqrt()
+        inv_xp1 = 1.0 / (1.0 + x)
+        x_mapped = (x * inv_xp1).clamp(max=1.0 - 1e-13)
+        f_by_x_sq = quintic_spline.evaluate(x_mapped, self._DX, self.coeff, deriv=0)
+        F = f_by_x_sq * (x * x)
+        A = s * F
+
+        A_Dphi = None
+        if need_dphi:
+            df_by_x_sq = quintic_spline.evaluate(
+                x_mapped, self._DX, self.coeff, deriv=1
+            )
+            F_E_by_E = (df_by_x_sq * x_mapped * inv_xp1 + 2.0 * f_by_x_sq) * (
+                self.p_by_T**2
+            )
+            A_Dphi = (s * F_E_by_E) * Dphi
+
+        return A, A_Dphi, (F if need_shape else None)
+
+
+class _ScreeningLookup:
+    """Hard-sphere-packing modified Poisson-Boltzmann ionic screening evaluator."""
+
+    _DX: float = 1.0 / 512.0
+
+    def __init__(
+        self,
+        *,
+        linear: bool,
+        T: float,
+        N_ion: float,
+        Z_anion: float,
+        Vhs_plus: float,
+        Vhs_minus: float,
+    ) -> None:
+        self.linear = bool(linear)
+        self.NT = N_ion * T
+        self.Z_by_T = Z_anion / T
+        x0_plus = N_ion * Vhs_plus
+        x0_minus = N_ion * Vhs_minus
+        x0 = x0_plus + x0_minus
+        if x0 >= 1.0:
+            raise InvalidInputException(
+                "Bulk ionic concentration exceeds hard-sphere packing limit."
+            )
+
+        if linear:
+            self.coeff = None
+            return
+
+        def f_HS(x: float) -> tuple[float, float]:
+            den = 1.0 / (1.0 - x)
+            den0 = 1.0 / (1.0 - x0)
+            comb = (x - x0) * den * den0
+            comb_x = den * den * den0
+            prefac = 2.0 / x0
+            return prefac * comb * comb, prefac * 2.0 * comb * comb_x
+
+        def root_func(x: float, V: float) -> float:
+            _, f_x = f_HS(x)
+            return x - (
+                x0_plus * math.exp(-V - f_x * x0_plus)
+                + x0_minus * math.exp(V - f_x * x0_minus)
+            )
+
+        def x_from_V(V: float) -> float:
+            x_lo = x0
+            while root_func(x_lo, V) > 0.0:
+                x_lo *= 0.5
+            x_hi = x_lo
+            while root_func(x_hi, V) < 0.0:
+                x_hi = 0.5 * (1.0 + x_hi)
+            x = 0.5 * (x_hi + x_lo)
+            while (x_hi - x_lo) > (x * 1e-13):
+                if root_func(x, V) < 0.0:
+                    x_lo = x
+                else:
+                    x_hi = x
+                x = 0.5 * (x_hi + x_lo)
+            return x
+
+        n_samples = 1025  # V_mapped in [-1, 1] shifted to [0, 2] at dx = 1/512
+        samples = np.empty(n_samples, dtype=np.float64)
+        for i in range(n_samples):
+            Vm = -1.0 + i * self._DX
+            if (i == 0) or (i == n_samples - 1):
+                samples[i] = 0.0
+            else:
+                V = Vm / (1.0 - Vm * Vm)
+                x = x_from_V(V)
+                f, f_x = f_HS(x)
+                energy = (
+                    math.exp(V - f_x * x0_minus)
+                    + math.exp(-V - f_x * x0_plus)
+                    + f_x * x
+                    - f
+                    - 2.0
+                )
+                samples[i] = 1.0 / (1.0 + energy)
+
+        self.coeff = quintic_spline.get_coeff(
+            torch.tensor(samples, dtype=torch.double, device=rc.device)
+        )
+
+    def apply(
+        self,
+        s: torch.Tensor,
+        phi: torch.Tensor,
+        *,
+        need_phi: bool,
+        need_shape: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Return `(s * F, A_phi, F_shape)` using nonlinear lookup or linear limit."""
+        V = self.Z_by_T * phi
+        if self.coeff is None:  # exact linear Debye screening limit
+            F = self.NT * V * V
+            A_phi = (2.0 * self.NT * self.Z_by_T * s * V) if need_phi else None
+            return s * F, A_phi, (F if need_shape else None)
+
+        sqrt_term = torch.sqrt(1.0 + 4.0 * V * V)
+        V_mapped_p1 = (1.0 + 2.0 * V / (1.0 + sqrt_term)).clamp(
+            min=1e-13, max=2.0 - 1e-13
+        )
+        E_inv = quintic_spline.evaluate(V_mapped_p1, self._DX, self.coeff, deriv=0)
+        E = 1.0 / E_inv
+        F = (E - 1.0) * self.NT
+        A_phi = None
+        if need_phi:
+            dE_inv = quintic_spline.evaluate(V_mapped_p1, self._DX, self.coeff, deriv=1)
+            V_mapped_phi = 2.0 * self.Z_by_T / (sqrt_term * (1.0 + sqrt_term))
+            A_phi = s * ((-E * E * self.NT) * dE_inv * V_mapped_phi)
+
+        return s * F, A_phi, (F if need_shape else None)
+
+
+def _resolve_ion(spec: str | dict | IonProperty, role: str) -> IonProperty:
+    if isinstance(spec, IonProperty):
+        return spec
+    if isinstance(spec, dict):
+        return IonProperty(**spec)
+    if spec in ION_PROPERTIES:
+        return ION_PROPERTIES[spec]
+    raise InvalidInputException(
+        f"Unknown {role} ion {spec!r}. Available options: {', '.join(ION_PROPERTIES)}"
+    )
+
+
+def _init_screening(
+    *,
+    linear: bool,
+    T: float,
+    eps_bulk: float,
+    ion_concentration: float | None,
+    screening_length: float | None,
+    cation: str | dict | IonProperty,
+    anion: str | dict | IonProperty,
+) -> tuple[_ScreeningLookup | None, float | None]:
+    cat = _resolve_ion(cation, "cation")
+    an = _resolve_ion(anion, "anion")
+    if abs(cat.Z + an.Z) > 1e-12:
+        raise InvalidInputException(
+            f"Nonlinear fluid requires charge-balanced Z:Z ions; got {cat.Z} and {an.Z}."
+        )
+    Z_sq = an.Z * an.Z
+
+    if (ion_concentration is not None) and (screening_length is not None):
+        raise InvalidInputException(
+            "Specify at most one of `ion_concentration` and `screening_length`."
+        )
+    if ion_concentration is not None:
+        N_ion = float(ion_concentration)
+        if N_ion == 0.0:
+            return None, None
+        if N_ion < 0.0:
+            raise InvalidInputException("`ion_concentration` must be non-negative.")
+        resolved_length = math.sqrt(T * eps_bulk / (8.0 * math.pi * N_ion * Z_sq))
+    elif screening_length is not None:
+        resolved_length = float(screening_length)
+        if resolved_length <= 0.0:
+            raise InvalidInputException("`screening_length` must be positive.")
+        N_ion = T * eps_bulk / (8.0 * math.pi * Z_sq * (resolved_length**2))
+    else:
+        return None, None
+
+    Vhs_plus = (4.0 * math.pi / 3.0) * (cat.Rhs**3)
+    Vhs_minus = (4.0 * math.pi / 3.0) * (an.Rhs**3)
+    lookup = _ScreeningLookup(
+        linear=linear,
+        T=T,
+        N_ion=N_ion,
+        Z_anion=an.Z,
+        Vhs_plus=Vhs_plus,
+        Vhs_minus=Vhs_minus,
+    )
+    return lookup, resolved_length
