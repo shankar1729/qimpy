@@ -14,7 +14,11 @@ from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from . import Fluid, Nonlinear
 from .variants import CANDLE, GLSSA13, LA12, SCCS
-from .variants._isodensity import GLSSA13_NONLINEAR_PARAMS, SCCS_PARAMS
+from .variants._isodensity import (
+    GLSSA13_LINEAR_PARAMS,
+    GLSSA13_NONLINEAR_PARAMS,
+    SCCS_PARAMS,
+)
 
 
 def _make_test_grid(
@@ -456,7 +460,13 @@ def test_fluid_null_and_validation() -> None:
         with pytest.raises(InvalidInputException):
             cls()  # missing explicit parameters when solvent=""
         with pytest.raises(InvalidInputException):
-            cls(solvent="CH3CN")  # unsupported solvent
+            cls(solvent="DMF")  # unparameterized solvent for these variants
+
+    assert GLSSA13(solvent="CH3CN").nc == GLSSA13_LINEAR_PARAMS["CH3CN"].nc
+    with pytest.raises(InvalidInputException):
+        GLSSA13(
+            solvent="CCl4", linear=False
+        )  # nonpolar solvent has no Nonlinear params
 
     with pytest.raises(InvalidInputException):
         CANDLE()  # missing explicit parameters when solvent=""

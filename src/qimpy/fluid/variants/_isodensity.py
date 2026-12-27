@@ -132,12 +132,34 @@ class GLSSA13_Params(NamedTuple):
     cavity_tension: float  #: Cavitation energy per unit area
 
 
+_GLSSA13_SHARED_PARAMS: dict[str, GLSSA13_Params] = {
+    "CHCl3": GLSSA13_Params(nc=2.4e-5, sigma=0.6, cavity_tension=-9.066e-6),
+    "CH3CN": GLSSA13_Params(nc=1.8e-4, sigma=0.6, cavity_tension=-6.3e-7),
+    "CH2Cl2": GLSSA13_Params(nc=9.3e-4, sigma=0.6, cavity_tension=-2.7e-6),
+    "Ethanol": GLSSA13_Params(nc=1.3e-3, sigma=0.6, cavity_tension=-5.1e-6),
+    "Methanol": GLSSA13_Params(nc=6.5e-4, sigma=0.6, cavity_tension=-5.2e-6),
+    "EthylEther": GLSSA13_Params(nc=2.63e-4, sigma=0.6, cavity_tension=-1.08e-5),
+    "Chlorobenzene": GLSSA13_Params(nc=4.28e-5, sigma=0.6, cavity_tension=-6.2e-6),
+    "Isobutanol": GLSSA13_Params(nc=1.51e-3, sigma=0.6, cavity_tension=-8.96e-6),
+    "EC": GLSSA13_Params(nc=1.8e-3, sigma=0.6, cavity_tension=1.55e-5),
+    "PC": GLSSA13_Params(nc=9.8e-4, sigma=0.6, cavity_tension=9.53e-6),
+    "THF": GLSSA13_Params(nc=1.6e-3, sigma=0.6, cavity_tension=-1.7e-6),
+    "DMSO": GLSSA13_Params(nc=9.5e-4, sigma=0.6, cavity_tension=8.42e-6),
+}
+
 GLSSA13_LINEAR_PARAMS: dict[str, GLSSA13_Params] = {
     "H2O": GLSSA13_Params(nc=3.7e-4, sigma=0.6, cavity_tension=5.4e-6),
+    **_GLSSA13_SHARED_PARAMS,
+    # Nonpolar solvents (`p_mol = 0`, Linear only):
+    "CCl4": GLSSA13_Params(nc=1.15e-4, sigma=0.6, cavity_tension=-8.99e-6),
+    "EthyleneGlycol": GLSSA13_Params(nc=5.4e-4, sigma=0.6, cavity_tension=1.15e-5),
+    "Glyme": GLSSA13_Params(nc=8.36e-5, sigma=0.6, cavity_tension=-8.03e-6),
+    "CarbonDisulfide": GLSSA13_Params(nc=1.6e-5, sigma=0.6, cavity_tension=-6.8e-6),
 }
 
 GLSSA13_NONLINEAR_PARAMS: dict[str, GLSSA13_Params] = {
     "H2O": GLSSA13_Params(nc=1.0e-3, sigma=0.6, cavity_tension=9.5e-6),
+    **_GLSSA13_SHARED_PARAMS,
 }
 
 
