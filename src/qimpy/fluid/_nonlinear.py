@@ -292,9 +292,7 @@ class Nonlinear(Minimize[FieldH]):
         A_phi: torch.Tensor | None = None
         if self._screening is not None:
             s_ion = (
-                getattr(self.variant, "shape_ion", shape)
-                if (self._shape_ion is None)
-                else self._shape_ion
+                self.variant.shape_ion if (self._shape_ion is None) else self._shape_ion
             ).data
             phi_r = (~phi_tilde).data
             A_ion, A_phi, _ = self._screening.apply(
@@ -340,7 +338,7 @@ class Nonlinear(Minimize[FieldH]):
         masked = apply_cavity_mask(
             fields.mask,
             self.variant.shape,
-            getattr(self.variant, "shape_ion", None),
+            self.variant.shape_ion,
             embedder=fields.embedder,
         )
         shape = masked.shape

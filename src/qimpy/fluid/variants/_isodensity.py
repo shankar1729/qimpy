@@ -54,6 +54,11 @@ class LA12(TreeNode):
         self._erfc_arg = eta * (n.abs() / self.nc).log()
         self.shape = FieldR(n_in.grid, data=0.5 * torch.erfc(self._erfc_arg))
 
+    @property
+    def shape_ion(self) -> FieldR:
+        """Ionic cavity shape (same as dielectric `shape` for `LA12`)."""
+        return self.shape
+
     def propagate_shape_grad(self, fields: CavityFields) -> None:
         n_in = fields.n
         if (not n_in.requires_grad) or (n_in.grad is None):
@@ -135,6 +140,7 @@ class GLSSA13(TreeNode):
         return GLSSA13_LINEAR_PARAMS if linear else GLSSA13_NONLINEAR_PARAMS
 
     # Share cavity definition with LA12 (only differs in fit nc values):
+    shape_ion = LA12.shape_ion
     update_shape = LA12.update_shape
     propagate_shape_grad = LA12.propagate_shape_grad
 
@@ -330,6 +336,11 @@ class SCCS(TreeNode):
         self._n = FieldR(n_in.grid, data=n)
         shape_data, _ = self._eval_shape(n)
         self.shape = FieldR(n_in.grid, data=shape_data)
+
+    @property
+    def shape_ion(self) -> FieldR:
+        """Ionic cavity shape (same as dielectric `shape` for `SCCS`)."""
+        return self.shape
 
     def update_energy(self, energy: Energy, fields: CavityFields) -> None:
         """Quantum-surface tension and cavitation volume energy."""

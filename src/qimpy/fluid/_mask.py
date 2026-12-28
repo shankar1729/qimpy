@@ -282,17 +282,16 @@ class MaskedCavity:
 def apply_cavity_mask(
     mask: Mask | None,
     raw_shape: FieldR,
-    raw_shape_ion: FieldR | None = None,
+    raw_shape_ion: FieldR,
     embedder: Embedder | None = None,
 ) -> MaskedCavity:
-    """Apply `mask` to `raw_shape` (and optional `raw_shape_ion`)."""
-    shape_ion_in = raw_shape if (raw_shape_ion is None) else raw_shape_ion
+    """Apply `mask` to `raw_shape` and `raw_shape_ion`."""
     if mask is None:
         return MaskedCavity(
             shape=raw_shape,
-            shape_ion=shape_ion_in,
+            shape_ion=raw_shape_ion,
             raw_shape=raw_shape,
-            raw_shape_ion=shape_ion_in,
+            raw_shape_ion=raw_shape_ion,
         )
     mask_diel, mask_ion = mask.get_masks(raw_shape.grid, embedder)
     if (mask_diel is not None) and (mask_ion is None):
@@ -301,9 +300,9 @@ def apply_cavity_mask(
     if (mask_diel is None) and (mask_ion is None):
         return MaskedCavity(
             shape=raw_shape,
-            shape_ion=shape_ion_in,
+            shape_ion=raw_shape_ion,
             raw_shape=raw_shape,
-            raw_shape_ion=shape_ion_in,
+            raw_shape_ion=raw_shape_ion,
         )
 
     grid = raw_shape.grid
@@ -312,17 +311,17 @@ def apply_cavity_mask(
         if (mask_diel is not None)
         else FieldR(grid, data=raw_shape.data.clone())
     )
-    if (shape_ion_in is raw_shape) and (mask_ion is mask_diel):
+    if (raw_shape_ion is raw_shape) and (mask_ion is mask_diel):
         shape_ion = shape
     elif mask_ion is not None:
-        shape_ion = FieldR(grid, data=mask_ion.data * shape_ion_in.data)
+        shape_ion = FieldR(grid, data=mask_ion.data * raw_shape_ion.data)
     else:
-        shape_ion = FieldR(grid, data=shape_ion_in.data.clone())
+        shape_ion = FieldR(grid, data=raw_shape_ion.data.clone())
     return MaskedCavity(
         shape=shape,
         shape_ion=shape_ion,
         raw_shape=raw_shape,
-        raw_shape_ion=shape_ion_in,
+        raw_shape_ion=raw_shape_ion,
         mask_diel=mask_diel,
         mask_ion=mask_ion,
     )

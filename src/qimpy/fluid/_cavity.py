@@ -37,7 +37,8 @@ class CavityFields:
 class Variant(Protocol):
     """Class requirements to use as a variant for Linear / Nonlinear fluid models."""
 
-    shape: FieldR  #: cavity shape function
+    shape: FieldR  #: dielectric cavity shape function
+    shape_ion: FieldR  #: ionic cavity shape function (may alias `shape`)
 
     def update_shape(self, fields: CavityFields) -> None:
         """Update `shape` (and any auxiliary cavity shapes) from `fields`."""

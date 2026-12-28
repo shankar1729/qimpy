@@ -556,7 +556,10 @@ class SaLSA(LinearSolve[FieldH]):
 
         # Apply cavity masks (if any):
         masked = apply_cavity_mask(
-            fields.mask, self._cavity.shape, embedder=fields.embedder
+            fields.mask,
+            self._cavity.shape,
+            self._cavity.shape_ion,
+            embedder=fields.embedder,
         )
         if masked.shape_ion is not masked.shape:
             raise ValueError(

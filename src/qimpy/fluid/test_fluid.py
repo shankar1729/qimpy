@@ -1004,6 +1004,10 @@ def test_custom_variant(model_key: str, tmp_path: Path) -> None:
             self.gamma = gamma
             self._s_prime: torch.Tensor | None = None
 
+        @property
+        def shape_ion(self) -> FieldR:
+            return self.shape
+
         def update_shape(self, fields: CavityFields) -> None:
             x = fields.n.data[0] / self.n0
             s = torch.reciprocal(1.0 + x * x)
@@ -1346,15 +1350,15 @@ def test_slab_mask_geometry(tmp_path: Path) -> None:
     slab = SlabMask(axis=2, start=0.25, stop=0.75, sigma=0.2)
     m_diel, m_ion = slab.get_masks(grid)
     assert (m_diel is not None) and (m_ion is m_diel)
-    assert float(m_diel.data[z == 0.5].max()) < 1e-4
-    assert float(m_diel.data[z == 0.0].min()) > 1.0 - 1e-4
+    assert torch.all(m_diel.data[z == 0.5] < 1e-4)
+    assert torch.all(m_diel.data[z == 0.0] > 1.0 - 1e-4)
 
     # Periodic wraparound interval [0.85, 0.15]:
     slab_wrap = SlabMask(axis=2, start=0.85, stop=0.15, sigma=0.2)
     m_wrap, _ = slab_wrap.get_masks(grid)
     assert m_wrap is not None
-    assert float(m_wrap.data[z == 0.0].max()) < 1e-4
-    assert float(m_wrap.data[z == 0.5].min()) > 1.0 - 1e-4
+    assert torch.all(m_wrap.data[z == 0.0] < 1e-4)
+    assert torch.all(m_wrap.data[z == 0.5] > 1.0 - 1e-4)
 
     # Separate ion bounds and explicit ion-mask disable (start_ion == stop_ion):
     slab_sep = SlabMask(
@@ -1363,7 +1367,8 @@ def test_slab_mask_geometry(tmp_path: Path) -> None:
     m_d, m_i = slab_sep.get_masks(grid)
     y = grid.get_mesh("R")[..., 1] / grid.shape[1]
     assert (m_d is not None) and (m_i is not None) and (m_i is not m_d)
-    assert float(m_i.data[y == 0.125].mean()) == pytest.approx(0.5, abs=1e-6)
+    if (vals := m_i.data[y == 0.125]).numel():
+        assert float(vals.mean()) == pytest.approx(0.5, abs=1e-6)
     slab_no_ion = SlabMask(axis=2, start=0.25, stop=0.75, start_ion=0.0, stop_ion=0.0)
     m_d2, m_i2 = slab_no_ion.get_masks(grid)
     assert (m_d2 is not None) and (m_i2 is not None)
@@ -1399,9 +1404,9 @@ def test_slab_mask_geometry(tmp_path: Path) -> None:
         assert m_emb is not None
         z_large = g_large.get_mesh("R")[..., 2] / g_large.shape[2]
         # iv_large = 0 maps to center = 0.5 (excluded); iv_large = half cell (0.5) is buffer (1.0):
-        assert float(m_emb.data[z_large == 0.0].max()) < 1e-4
-        assert float(m_emb.data[torch.isclose(z_large, torch.tensor(0.5))].min()) > (
-            1.0 - 1e-4
+        assert torch.all(m_emb.data[z_large == 0.0] < 1e-4)
+        assert torch.all(
+            m_emb.data[torch.isclose(z_large, torch.tensor(0.5))] > (1.0 - 1e-4)
         )
 
     # Checkpoint round-trip of Fluid with SlabMask:

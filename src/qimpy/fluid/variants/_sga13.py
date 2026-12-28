@@ -56,6 +56,11 @@ class SGA13(TreeNode):
     _kernels: _SGA13Kernels | None
     _grad_cache: _SGA13GradCache
 
+    @property
+    def shape_ion(self) -> FieldR:
+        """Ionic cavity shape (same as dielectric `shape` for `SGA13`)."""
+        return self.shape
+
     def __init__(
         self,
         *,

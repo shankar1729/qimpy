@@ -187,9 +187,7 @@ class Linear(LinearSolve[FieldH]):
         if self.kappa_sq:
             shape = self.variant.shape if (self._shape is None) else self._shape
             shape_ion = (
-                getattr(self.variant, "shape_ion", shape)
-                if (self._shape_ion is None)
-                else self._shape_ion
+                self.variant.shape_ion if (self._shape_ion is None) else self._shape_ion
             )
             volume = self.grid.lattice.volume
             shape_mean = (shape.integral() / volume).item()
@@ -204,9 +202,7 @@ class Linear(LinearSolve[FieldH]):
         if self.kappa_sq:
             # Screening (ionic) term, per fluid screening length:
             shape_ion = (
-                getattr(self.variant, "shape_ion", self.variant.shape)
-                if (self._shape_ion is None)
-                else self._shape_ion
+                self.variant.shape_ion if (self._shape_ion is None) else self._shape_ion
             )
             kappa_sq_r = self.kappa_sq * shape_ion  # fieldR
             result -= ~(kappa_sq_r * (~phi_tilde))
@@ -232,11 +228,11 @@ class Linear(LinearSolve[FieldH]):
         fields.coulomb = self.coulomb
         self.variant.update_shape(fields)
 
-        # Apply cavity masks if any:
+        # Apply cavity masks (if any):
         masked = apply_cavity_mask(
             fields.mask,
             self.variant.shape,
-            getattr(self.variant, "shape_ion", None),
+            self.variant.shape_ion,
             embedder=fields.embedder,
         )
         shape = masked.shape

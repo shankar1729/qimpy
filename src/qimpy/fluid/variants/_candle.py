@@ -60,6 +60,11 @@ class CANDLE(TreeNode):
     _ion_sf_cache: IonSFCache | None
     _grad_cache: _CandleGradCache
 
+    @property
+    def shape_ion(self) -> FieldR:
+        """Ionic cavity shape (same as dielectric `shape` for `CANDLE`)."""
+        return self.shape
+
     def __init__(
         self,
         *,
