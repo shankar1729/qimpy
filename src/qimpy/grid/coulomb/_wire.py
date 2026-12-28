@@ -1,4 +1,5 @@
 from __future__ import annotations
+from typing import NamedTuple
 
 import numpy as np
 from scipy.integrate import quad_vec
@@ -267,14 +268,12 @@ class KernelCylindrical(KernelCached):
         # Compute cylindrical truncated kernel from Bessel functions:
         Rc = self.radius
         Gbasis = self.grid.lattice.Gbasis
-        Gsq, G_axis, G_plane, q_axis, q_plane = self._get_G_components(
-            dk_tensor, is_complex
-        )
-        Gsq_inv = torch.where(Gsq == 0.0, 0.0, 1.0 / Gsq)
+        G = self._get_G_components(dk_tensor, is_complex)
+        Gsq_inv = torch.where(G.Gsq == 0.0, 0.0, 1.0 / G.Gsq)
         Vc0 = (4 * np.pi) * Gsq_inv
-        RG_plane = Rc * G_plane
-        RG_axis = Rc * G_axis
-        RG_axis_safe = torch.where(G_axis > 0.0, RG_axis, 1.0)
+        RG_plane = Rc * G.G_plane
+        RG_axis = Rc * G.G_axis
+        RG_axis_safe = torch.where(G.G_axis > 0.0, RG_axis, 1.0)
         J0 = rc.from_np(j0(rc.to_np(RG_plane)))
         J1 = rc.from_np(j1(rc.to_np(RG_plane)))
         K0 = rc.from_np(k0(rc.to_np(RG_axis_safe)))
@@ -283,16 +282,16 @@ class KernelCylindrical(KernelCached):
         Vc_nz_axis = Vc0 * (1.0 + (RG_plane * J1) * K0 - J0 * (K1 * RG_axis))
         Vc_zero_axis = Vc0 * (1.0 - J0)
         Vc = torch.where(
-            G_axis > 0.0,
+            G.G_axis > 0.0,
             Vc_nz_axis,
-            torch.where(G_plane > 0.0, Vc_zero_axis, np.pi * (Rc**2)),
+            torch.where(G.G_plane > 0.0, Vc_zero_axis, np.pi * (Rc**2)),
         )
         if not need_stress:
             return Vc, None
 
         # Compute cylindrical kernel stress derivatives in plane and axis components:
-        G_axis_sq_inv = torch.where(G_axis > 0.0, 1.0 / G_axis.square(), 0.0)
-        G_plane_sq_inv = torch.where(G_plane > 0.0, 1.0 / G_plane.square(), 0.0)
+        G_axis_sq_inv = torch.where(G.G_axis > 0.0, 1.0 / G.G_axis.square(), 0.0)
+        G_plane_sq_inv = torch.where(G.G_plane > 0.0, 1.0 / G.G_plane.square(), 0.0)
         J0_prime = -J1
         xJ1_prime = J0 * RG_plane
         K0_prime = -K1
@@ -305,14 +304,16 @@ class KernelCylindrical(KernelCached):
             2.0 * (1.0 - J0) - RG_plane * J1
         )
         minus_Vc_Gplane_by_Gplane = torch.where(
-            G_plane == 0.0,
+            G.G_plane == 0.0,
             0.0,
             torch.where(
-                G_axis > 0.0, minus_Vc_Gplane_by_Gplane_nz, minus_Vc_Gplane_by_Gplane_z0
+                G.G_axis > 0.0,
+                minus_Vc_Gplane_by_Gplane_nz,
+                minus_Vc_Gplane_by_Gplane_z0,
             ),
         )
         minus_Vc_Gaxis_by_Gaxis = torch.where(
-            G_axis > 0.0,
+            G.G_axis > 0.0,
             2.0 * Vc * Gsq_inv
             - (RG_axis * G_axis_sq_inv)
             * Vc0
@@ -321,15 +322,15 @@ class KernelCylindrical(KernelCached):
         )
 
         kernel = torch.einsum(
-            "..., ...a, ...b -> ab...", minus_Vc_Gplane_by_Gplane, q_plane, q_plane
+            "..., ...a, ...b -> ab...", minus_Vc_Gplane_by_Gplane, G.q_plane, G.q_plane
         )
-        kernel[self.i_dir, self.i_dir] = minus_Vc_Gaxis_by_Gaxis * q_axis.square()
+        kernel[self.i_dir, self.i_dir] = minus_Vc_Gaxis_by_Gaxis * G.q_axis.square()
         stress_kernel = torch.einsum("ab..., ca, db -> cd...", kernel, Gbasis, Gbasis)
         return Vc, stress_kernel
 
     def _get_G_components(
         self, dk_tensor: torch.Tensor | None, is_complex: bool
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> _GComponents:
         """Calculate Gsq, G_axis, G_plane, q_axis, and q_plane."""
         Gbasis = self.grid.lattice.Gbasis
         iG = self.grid.get_mesh("G" if is_complex else "H").to(torch.double)
@@ -344,7 +345,13 @@ class KernelCylindrical(KernelCached):
         G_axis = q_axis.abs() * Gbasis[:, self.i_dir].norm()
         G_plane = (q_plane @ Gbasis.T).norm(dim=-1)
         Gsq = G_axis.square() + G_plane.square()
-        return Gsq, G_axis, G_plane, q_axis, q_plane
+        return _GComponents(
+            Gsq=Gsq,
+            G_axis=G_axis,
+            G_plane=G_plane,
+            q_axis=q_axis,
+            q_plane=q_plane,
+        )
 
 
 class EwaldWire:
@@ -640,3 +647,13 @@ def _log_cbar_k_positive(ks: np.ndarray, sigma: float, rhos: np.ndarray) -> np.n
         )
         out[need] = np.log(res) - offset
     return out
+
+
+class _GComponents(NamedTuple):
+    """Reciprocal-space axis and transverse components for cylindrical kernels."""
+
+    Gsq: torch.Tensor
+    G_axis: torch.Tensor
+    G_plane: torch.Tensor
+    q_axis: torch.Tensor
+    q_plane: torch.Tensor

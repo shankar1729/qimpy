@@ -237,30 +237,30 @@ class D3(TreeNode):
             else None
         )
 
-        for r_vec, r_sq, valid, Rbasis in self._mesh.iter_chunks(
-            system, track_lattice=need_stress
-        ):
-            r = torch.where(valid, r_sq.sqrt(), 1.0)
-            v6, dv6_by_r, v8, dv8_by_r = self._pair_terms(
-                r, R0_ij[..., None], xc_params.p1, xc_params.p2
-            )
+        for chunk in self._mesh.iter_chunks(system, track_lattice=need_stress):
+            r = torch.where(chunk.valid, chunk.r_sq.sqrt(), 1.0)
+            terms = self._pair_terms(r, R0_ij[..., None], xc_params.p1, xc_params.p2)
             g_blk = -0.5 * (
-                xc_params.s6 * v6 + xc_params.s8 * ratio_8_6[..., None] * v8
+                xc_params.s6 * terms.v6 + xc_params.s8 * ratio_8_6[..., None] * terms.v8
             )
-            g_ij_mine += torch.where(valid, g_blk, 0.0).sum(dim=-1)
+            g_ij_mine += torch.where(chunk.valid, g_blk, 0.0).sum(dim=-1)
 
             if need_forces or need_stress:
                 E_r_by_r = torch.where(
-                    valid,
+                    chunk.valid,
                     -C6_ij[..., None]
                     * (
-                        xc_params.s6 * dv6_by_r
-                        + xc_params.s8 * ratio_8_6[..., None] * dv8_by_r
+                        xc_params.s6 * terms.dv6_by_r
+                        + xc_params.s8 * ratio_8_6[..., None] * terms.dv8_by_r
                     ),
                     0.0,
                 )
                 accumulate_pair_grad(
-                    pos_grad_mine, lat_grad_mine, E_r_by_r, r_vec, Rbasis
+                    pos_grad_mine,
+                    lat_grad_mine,
+                    E_r_by_r,
+                    chunk.r_vec,
+                    chunk.Rbasis,
                 )
 
         E_mine = (g_ij_mine * C6_ij).sum()
@@ -285,12 +285,12 @@ class D3(TreeNode):
         k2Rcov_ij = (k2Rcov_i[:, None] + k2Rcov_i[None, :])[..., None]
 
         cn_mine = torch.zeros(ions.n_ions, dtype=torch.double, device=rc.device)
-        for _, r_sq, valid, _ in self._mesh_cn.iter_chunks(system, track_lattice=False):
-            r = torch.where(valid, r_sq.sqrt(), 1.0)
+        for chunk in self._mesh_cn.iter_chunks(system, track_lattice=False):
+            r = torch.where(chunk.valid, chunk.r_sq.sqrt(), 1.0)
             term = 1.0 / (
                 1.0 + torch.exp(torch.clamp(-_K1 * (k2Rcov_ij / r - 1.0), max=50.0))
             )
-            cn_mine += torch.where(valid, term, 0.0).sum(dim=(1, 2))
+            cn_mine += torch.where(chunk.valid, term, 0.0).sum(dim=(1, 2))
 
         group = system.electrons.group
         if group.size() > 1:
@@ -311,19 +311,21 @@ class D3(TreeNode):
         E_CN_sum = (E_CN[:, None] + E_CN[None, :])[..., None]
         need_stress = lat_grad_mine is not None
 
-        for r_vec, r_sq, valid, Rbasis in self._mesh_cn.iter_chunks(
-            system, track_lattice=need_stress
-        ):
-            r = torch.where(valid, r_sq.sqrt(), 1.0)
+        for chunk in self._mesh_cn.iter_chunks(system, track_lattice=need_stress):
+            r = torch.where(chunk.valid, chunk.r_sq.sqrt(), 1.0)
             exp_arg = torch.clamp(-_K1 * (k2Rcov_ij / r - 1.0), max=50.0)
             exp_term = torch.exp(exp_arg)
             f = 1.0 / (1.0 + exp_term)
             # df/dr / r = -(k1 * k2Rcov_ij / r^3) * exp / (1 + exp)^2
             df_by_r = (
-                -(_K1 * k2Rcov_ij) * (f * f * exp_term) / (r * r_sq.clamp(min=1e-24))
+                -(_K1 * k2Rcov_ij)
+                * (f * f * exp_term)
+                / (r * chunk.r_sq.clamp(min=1e-24))
             )
-            E_r_by_r = torch.where(valid, E_CN_sum * df_by_r, 0.0)
-            accumulate_pair_grad(pos_grad_mine, lat_grad_mine, E_r_by_r, r_vec, Rbasis)
+            E_r_by_r = torch.where(chunk.valid, E_CN_sum * df_by_r, 0.0)
+            accumulate_pair_grad(
+                pos_grad_mine, lat_grad_mine, E_r_by_r, chunk.r_vec, chunk.Rbasis
+            )
 
     def _compute_cn_weights(
         self, types: torch.Tensor, cn: torch.Tensor
@@ -363,8 +365,8 @@ class D3(TreeNode):
 
     def _pair_terms(
         self, r: torch.Tensor, R0: torch.Tensor, p1: float, p2: float
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return `(V6, (dV6/dr)/r, V8, (dV8/dr)/r)` for active damping form."""
+    ) -> _PairTerms:
+        """Return damped `r^-6`/`r^-8` potentials and `(dV/dr)/r` for active damping."""
         r2 = r.square()
         r4 = r2.square()
         r6 = r4 * r2
@@ -375,7 +377,12 @@ class D3(TreeNode):
             c8 = c6 * c.square()
             v6 = 1.0 / (r6 + c6)
             v8 = 1.0 / (r8 + c8)
-            return v6, -6.0 * r4 * (v6 * v6), v8, -8.0 * r6 * (v8 * v8)
+            return _PairTerms(
+                v6=v6,
+                dv6_by_r=-6.0 * r4 * (v6 * v6),
+                v8=v8,
+                dv8_by_r=-8.0 * r6 * (v8 * v8),
+            )
 
         # Zero damping: V_n(r) = r^(alpha_n - n) / (r^alpha_n + 6 * (s_rn * R0)^alpha_n)
         # alpha_6 = 14, alpha_8 = 16 -> numerator is r^8 in both, keeping r=0 finite.
@@ -391,7 +398,7 @@ class D3(TreeNode):
         f8_dmp = r16 * inv_d8
         dv6_by_r = (v6 / r2) * (-6.0 + _ALPHA6 * (1.0 - f6_dmp))
         dv8_by_r = (v8 / r2) * (-8.0 + _ALPHA8 * (1.0 - f8_dmp))
-        return v6, dv6_by_r, v8, dv8_by_r
+        return _PairTerms(v6=v6, dv6_by_r=dv6_by_r, v8=v8, dv8_by_r=dv8_by_r)
 
     @staticmethod
     def get_xc_params(
@@ -422,14 +429,24 @@ class D3(TreeNode):
             )
             return D3.XCParams(s6, s8, p1, p2)
         return D3.XCParams(
-            defaults[0] if s6 is None else s6,
-            defaults[1] if s8 is None else s8,
-            defaults[2] if p1 is None else p1,
-            defaults[3] if p2 is None else p2,
+            defaults.s6 if s6 is None else s6,
+            defaults.s8 if s8 is None else s8,
+            defaults.p1 if p1 is None else p1,
+            defaults.p2 if p2 is None else p2,
         )
 
 
 # --- Internal helpers and tabulated constants ---
+
+
+class _PairTerms(NamedTuple):
+    """Damped `r^-6` / `r^-8` potentials and `(dV/dr)/r` derivatives."""
+
+    v6: torch.Tensor
+    dv6_by_r: torch.Tensor
+    v8: torch.Tensor
+    dv8_by_r: torch.Tensor
+
 
 _Z_MAX = 94
 _ALPHA6 = 14
@@ -480,87 +497,93 @@ def _canonicalize_xc_name(functional_name: str) -> str | None:
 
 # Functional parameter tables `(s6, s8, a1, a2)` for BJ and `(s6, s8, sr6, sr8)` for zero:
 # Extracted from JDFTx VanDerWaalsD3_data.h (Grimme et al. 2010/2011 & benchmark fits).
-_D3_XC_BJ: dict[str, tuple[float, float, float, float]] = {
-    "pbe": (1.0, 0.7875, 0.4289, 4.4407),
-    "pbesol": (1.0, 2.9491, 0.4466, 6.1742),
-    "rpbe": (1.0, 0.8318, 0.1820, 4.0094),
-    "ssb": (1.0, -0.1744, -0.0952, 5.2170),
-    "bop": (1.0, 3.2950, 0.4870, 3.5043),
-    "b97_d": (1.0, 2.2609, 0.5545, 3.2297),
-    "xlyp": (1.0, 1.5669, 0.0809, 5.3166),
-    "hcth_407": (1.0, 0.6490, 0.0000, 4.8162),
-    "pw91": (1.0, 1.9598, 0.6319, 4.5718),
-    "tpss": (1.0, 1.9435, 0.4535, 4.4752),
-    "r2scan": (1.0, 0.78981345, 0.49484001, 5.73083694),
-    "rscan": (1.0, 1.08859014, 0.47023427, 5.73408312),
-    "revtpss": (1.0, 1.4023, 0.4426, 4.4723),
-    "thcth": (1.0, 1.2626, 0.0000, 5.6162),
-    "scan": (1.0, 0.0000, 0.5380, 5.4200),
-    "pbe0": (1.0, 1.2177, 0.4145, 4.8593),
-    "pbe38": (1.0, 1.4623, 0.3995, 5.1405),
-    "hse06": (1.0, 2.3100, 0.3830, 5.6850),
-    "b3pw91": (1.0, 2.8524, 0.4312, 4.4693),
-    "b3lyp": (1.0, 1.9889, 0.3981, 4.4211),
-    "cam_b3lyp": (1.0, 2.0674, 0.3708, 5.4743),
-    "pw6b95": (1.0, 0.7257, 0.2076, 6.3750),
-    "tpss0": (1.0, 1.2576, 0.3768, 4.5865),
-    "tpssh": (1.0, 2.2382, 0.4529, 4.6550),
-    "pwb6k": (1.0, 0.9383, 0.1805, 7.7627),
-    "mpw1b95": (1.0, 1.0508, 0.1955, 6.4177),
-    "mpwb1k": (1.0, 0.9499, 0.1474, 6.6223),
-    "bmk": (1.0, 2.0860, 0.1940, 5.9197),
-    "lc_wpbe": (1.0, 1.8541, 0.3919, 5.0897),
-    "hf": (1.0, 0.9171, 0.3385, 2.8830),
-    "hse03": (1.0, 1.1243, 0.0000, 6.8889),
-    "b3p86": (1.0, 3.3211, 0.4601, 4.9294),
-    "b1lyp": (1.0, 2.1167, 0.1986, 5.3875),
-    "mpw1pw91": (1.0, 1.8744, 0.3342, 4.9819),
-    "mpw1kcis": (1.0, 1.0893, 0.0576, 5.5314),
-    "mpwkcis1k": (1.0, 1.2875, 0.0855, 5.8961),
-    "pbe1kcis": (1.0, 0.7688, 0.0000, 6.2794),
-    "x3lyp": (1.0, 1.5744, 0.2022, 5.4184),
-    "o3lyp": (1.0, 1.8171, 0.0963, 5.9940),
-    "b97_1": (1.0, 0.4814, 0.0000, 6.2279),
-    "b97_2": (1.0, 0.9448, 0.0000, 5.4603),
-    "b98": (1.0, 0.7086, 0.0000, 6.0672),
-    "bhlyp": (1.0, 1.0354, 0.2793, 4.9615),
-    "tpss1kcis": (1.0, 1.0542, 0.0000, 6.0201),
-    "revtpssh": (1.0, 1.4076, 0.2660, 5.3761),
-    "m11": (1.0, 2.8112, 0.0000, 10.1389),
-    "n12sx": (1.0, 2.4900, 0.3283, 5.7898),
-    "mn12sx": (1.0, 1.1674, 0.0983, 8.0259),
-    "mn12_l": (1.0, 2.2674, 0.0000, 9.1494),
-    "mn15": (1.0, 0.7862, 2.0971, 7.5923),
-    "b1b95": (1.0, 1.4507, 0.2092, 5.5545),
+_D3_XC_BJ: dict[str, D3.XCParams] = {
+    name: D3.XCParams(*vals)
+    for name, vals in {
+        "pbe": (1.0, 0.7875, 0.4289, 4.4407),
+        "pbesol": (1.0, 2.9491, 0.4466, 6.1742),
+        "rpbe": (1.0, 0.8318, 0.1820, 4.0094),
+        "ssb": (1.0, -0.1744, -0.0952, 5.2170),
+        "bop": (1.0, 3.2950, 0.4870, 3.5043),
+        "b97_d": (1.0, 2.2609, 0.5545, 3.2297),
+        "xlyp": (1.0, 1.5669, 0.0809, 5.3166),
+        "hcth_407": (1.0, 0.6490, 0.0000, 4.8162),
+        "pw91": (1.0, 1.9598, 0.6319, 4.5718),
+        "tpss": (1.0, 1.9435, 0.4535, 4.4752),
+        "r2scan": (1.0, 0.78981345, 0.49484001, 5.73083694),
+        "rscan": (1.0, 1.08859014, 0.47023427, 5.73408312),
+        "revtpss": (1.0, 1.4023, 0.4426, 4.4723),
+        "thcth": (1.0, 1.2626, 0.0000, 5.6162),
+        "scan": (1.0, 0.0000, 0.5380, 5.4200),
+        "pbe0": (1.0, 1.2177, 0.4145, 4.8593),
+        "pbe38": (1.0, 1.4623, 0.3995, 5.1405),
+        "hse06": (1.0, 2.3100, 0.3830, 5.6850),
+        "b3pw91": (1.0, 2.8524, 0.4312, 4.4693),
+        "b3lyp": (1.0, 1.9889, 0.3981, 4.4211),
+        "cam_b3lyp": (1.0, 2.0674, 0.3708, 5.4743),
+        "pw6b95": (1.0, 0.7257, 0.2076, 6.3750),
+        "tpss0": (1.0, 1.2576, 0.3768, 4.5865),
+        "tpssh": (1.0, 2.2382, 0.4529, 4.6550),
+        "pwb6k": (1.0, 0.9383, 0.1805, 7.7627),
+        "mpw1b95": (1.0, 1.0508, 0.1955, 6.4177),
+        "mpwb1k": (1.0, 0.9499, 0.1474, 6.6223),
+        "bmk": (1.0, 2.0860, 0.1940, 5.9197),
+        "lc_wpbe": (1.0, 1.8541, 0.3919, 5.0897),
+        "hf": (1.0, 0.9171, 0.3385, 2.8830),
+        "hse03": (1.0, 1.1243, 0.0000, 6.8889),
+        "b3p86": (1.0, 3.3211, 0.4601, 4.9294),
+        "b1lyp": (1.0, 2.1167, 0.1986, 5.3875),
+        "mpw1pw91": (1.0, 1.8744, 0.3342, 4.9819),
+        "mpw1kcis": (1.0, 1.0893, 0.0576, 5.5314),
+        "mpwkcis1k": (1.0, 1.2875, 0.0855, 5.8961),
+        "pbe1kcis": (1.0, 0.7688, 0.0000, 6.2794),
+        "x3lyp": (1.0, 1.5744, 0.2022, 5.4184),
+        "o3lyp": (1.0, 1.8171, 0.0963, 5.9940),
+        "b97_1": (1.0, 0.4814, 0.0000, 6.2279),
+        "b97_2": (1.0, 0.9448, 0.0000, 5.4603),
+        "b98": (1.0, 0.7086, 0.0000, 6.0672),
+        "bhlyp": (1.0, 1.0354, 0.2793, 4.9615),
+        "tpss1kcis": (1.0, 1.0542, 0.0000, 6.0201),
+        "revtpssh": (1.0, 1.4076, 0.2660, 5.3761),
+        "m11": (1.0, 2.8112, 0.0000, 10.1389),
+        "n12sx": (1.0, 2.4900, 0.3283, 5.7898),
+        "mn12sx": (1.0, 1.1674, 0.0983, 8.0259),
+        "mn12_l": (1.0, 2.2674, 0.0000, 9.1494),
+        "mn15": (1.0, 0.7862, 2.0971, 7.5923),
+        "b1b95": (1.0, 1.4507, 0.2092, 5.5545),
+    }.items()
 }
 
-_D3_XC_ZERO: dict[str, tuple[float, float, float, float]] = {
-    "lda": (1.0, -1.957, 0.999, 0.697),
-    "pbe": (1.0, 0.722, 1.217, 1.0),
-    "pbesol": (1.0, 0.612, 1.345, 1.0),
-    "rpbe": (1.0, 0.514, 0.872, 1.0),
-    "ssb": (1.0, 0.663, 1.215, 1.0),
-    "hcth_120": (1.0, 1.206, 1.221, 1.0),
-    "tpss": (1.0, 1.105, 1.166, 1.0),
-    "hf": (1.0, 1.746, 1.158, 1.0),
-    "pbe0": (1.0, 0.928, 1.287, 1.0),
-    "pbe38": (1.0, 0.998, 1.333, 1.0),
-    "hse06": (1.0, 0.109, 1.129, 1.0),
-    "b3pw91": (1.0, 1.775, 1.176, 1.0),
-    "b3lyp": (1.0, 1.703, 1.261, 1.0),
-    "pw6b95": (1.0, 0.862, 1.532, 1.0),
-    "tpss0": (1.0, 1.242, 1.252, 1.0),
-    "tpssh": (1.0, 1.219, 1.223, 1.0),
-    "pwb6k": (1.0, 0.550, 1.660, 1.0),
-    "mpw1b95": (1.0, 1.118, 1.605, 1.0),
-    "mpwb1k": (1.0, 1.061, 1.671, 1.0),
-    "bmk": (1.0, 2.168, 1.931, 1.0),
-    "cam_b3lyp": (1.0, 1.217, 1.378, 1.0),
-    "lc_wpbe": (1.0, 1.279, 1.355, 1.0),
-    "m05": (1.0, 0.595, 1.373, 1.0),
-    "m05_2x": (1.0, 0.000, 1.417, 1.0),
-    "m06_l": (1.0, 0.000, 1.581, 1.0),
-    "m06": (1.0, 0.000, 1.325, 1.0),
-    "m06_2x": (1.0, 0.000, 1.619, 1.0),
-    "m06_hf": (1.0, 0.000, 1.446, 1.0),
+_D3_XC_ZERO: dict[str, D3.XCParams] = {
+    name: D3.XCParams(*vals)
+    for name, vals in {
+        "lda": (1.0, -1.957, 0.999, 0.697),
+        "pbe": (1.0, 0.722, 1.217, 1.0),
+        "pbesol": (1.0, 0.612, 1.345, 1.0),
+        "rpbe": (1.0, 0.514, 0.872, 1.0),
+        "ssb": (1.0, 0.663, 1.215, 1.0),
+        "hcth_120": (1.0, 1.206, 1.221, 1.0),
+        "tpss": (1.0, 1.105, 1.166, 1.0),
+        "hf": (1.0, 1.746, 1.158, 1.0),
+        "pbe0": (1.0, 0.928, 1.287, 1.0),
+        "pbe38": (1.0, 0.998, 1.333, 1.0),
+        "hse06": (1.0, 0.109, 1.129, 1.0),
+        "b3pw91": (1.0, 1.775, 1.176, 1.0),
+        "b3lyp": (1.0, 1.703, 1.261, 1.0),
+        "pw6b95": (1.0, 0.862, 1.532, 1.0),
+        "tpss0": (1.0, 1.242, 1.252, 1.0),
+        "tpssh": (1.0, 1.219, 1.223, 1.0),
+        "pwb6k": (1.0, 0.550, 1.660, 1.0),
+        "mpw1b95": (1.0, 1.118, 1.605, 1.0),
+        "mpwb1k": (1.0, 1.061, 1.671, 1.0),
+        "bmk": (1.0, 2.168, 1.931, 1.0),
+        "cam_b3lyp": (1.0, 1.217, 1.378, 1.0),
+        "lc_wpbe": (1.0, 1.279, 1.355, 1.0),
+        "m05": (1.0, 0.595, 1.373, 1.0),
+        "m05_2x": (1.0, 0.000, 1.417, 1.0),
+        "m06_l": (1.0, 0.000, 1.581, 1.0),
+        "m06": (1.0, 0.000, 1.325, 1.0),
+        "m06_2x": (1.0, 0.000, 1.619, 1.0),
+        "m06_hf": (1.0, 0.000, 1.446, 1.0),
+    }.items()
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections.abc import Iterator
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -17,7 +18,7 @@ class PeriodicPairMesh:
     """Cached real-space periodic image generator and chunked pair iterator."""
 
     r_cut: float
-    _cache: tuple[torch.Tensor, tuple[bool, bool, bool], torch.Tensor] | None
+    _cache: _MeshCache | None
 
     def __init__(self, r_cut: float) -> None:
         self.r_cut = float(r_cut)
@@ -28,9 +29,9 @@ class PeriodicPairMesh:
         Rbasis_det = lattice.Rbasis.detach()
         periodic = tuple(bool(p) for p in lattice.periodic)
         if self._cache is not None:
-            cached_R, cached_per, cached_iR = self._cache
-            if (cached_per == periodic) and torch.equal(cached_R, Rbasis_det):
-                return cached_iR
+            c = self._cache
+            if (c.periodic == periodic) and torch.equal(c.Rbasis, Rbasis_det):
+                return c.iR
         sigma = self.r_cut / coulomb.N_SIGMAS_PER_WIDTH
         iR = get_mesh(
             sigma,
@@ -40,13 +41,13 @@ class PeriodicPairMesh:
             include_margin=True,
             exclude_zero=False,
         )
-        self._cache = (Rbasis_det.clone(), periodic, iR)
+        self._cache = _MeshCache(Rbasis=Rbasis_det.clone(), periodic=periodic, iR=iR)
         return iR
 
     def iter_chunks(
         self, system: dft.System, *, track_lattice: bool
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Yield `(r_vec, r_sq, valid, Rbasis)` across bounded chunks on this rank."""
+    ) -> Iterator[_PairChunk]:
+        """Yield chunked periodic pair geometry on this rank."""
         ions = system.ions
         lattice = system.lattice
         pos_det = ions.positions.detach()
@@ -68,7 +69,7 @@ class PeriodicPairMesh:
             r_vec = x @ Rbasis.T
             r_sq = r_vec.square().sum(dim=-1)
             valid = r_sq > 1e-24  # excludes self (i == j, iR == 0)
-            yield r_vec, r_sq, valid, Rbasis
+            yield _PairChunk(r_vec=r_vec, r_sq=r_sq, valid=valid, Rbasis=Rbasis)
 
 
 def accumulate_pair_grad(
@@ -102,3 +103,20 @@ def finish_pair_grad(
             dist.all_reduce(lat_grad, group=group)
         assert system.lattice.grad is not None
         system.lattice.grad += lat_grad
+
+
+class _MeshCache(NamedTuple):
+    """Cached real-space image mesh keyed on lattice basis and periodicity."""
+
+    Rbasis: torch.Tensor
+    periodic: tuple[bool, bool, bool]
+    iR: torch.Tensor
+
+
+class _PairChunk(NamedTuple):
+    """Chunked real-space pair separations, mask, and lattice basis."""
+
+    r_vec: torch.Tensor
+    r_sq: torch.Tensor
+    valid: torch.Tensor
+    Rbasis: torch.Tensor

@@ -53,17 +53,8 @@ class SGA13(TreeNode):
 
     shape: FieldR  #: Dielectric cavity shape function
     _shape_vdw: FieldR  #: Nonlocal cavitation and dispersion cavity shape function
-    _kernels: (
-        tuple[
-            Grid,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor,
-            list[tuple[int, torch.Tensor]],
-        ]
-        | None
-    )
+    _kernels: _SGA13Kernels | None
+    _grad_cache: _SGA13GradCache
 
     def __init__(
         self,
@@ -163,32 +154,14 @@ class SGA13(TreeNode):
         self._rex = (self.R_vdw - self.R_es, self.R_vdw)
         self._kernels = None
 
-    def _get_kernels(self, grid: Grid) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        list[tuple[int, torch.Tensor]],
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        list[torch.Tensor],
-    ]:
-        """Return cached `(G_cart, Gmag, w_ex0, w_ex1, w_cavity, site_weights, primes...)` on `grid`."""
+    def _get_kernels(self, grid: Grid) -> _SGA13Kernels:
+        """Return cached G-space kernels and derivatives on `grid`."""
         if (
             (self._kernels is None)
-            or (self._kernels[0] is not grid)
-            or (self._kernels[1] is not grid.lattice.Gbasis)
+            or (self._kernels.grid is not grid)
+            or (self._kernels.Gbasis is not grid.lattice.Gbasis)
         ):
             G_cart, Gmag = get_fluid_G(grid)
-            w_ex0 = ball_expansion_kernel(Gmag, self._rex[0])
-            w_ex1 = ball_expansion_kernel(Gmag, self._rex[1])
-            w_cavity = spherical_shell_kernel(Gmag, 2.0 * self.R_vdw)
-            w_ex0_p = ball_expansion_kernel_prime_by_G(Gmag, self._rex[0])
-            w_ex1_p = ball_expansion_kernel_prime_by_G(Gmag, self._rex[1])
-            w_cavity_p = spherical_shell_kernel_prime_by_G(Gmag, 2.0 * self.R_vdw)
             active_sites = [(Z, radii) for Z, radii in self.sites if (Z != 0) and radii]
             site_weights = [
                 (
@@ -205,28 +178,25 @@ class SGA13(TreeNode):
                 ).sum(dim=0)
                 for _, radii in active_sites
             ]
-            self._kernels = (
-                grid,
-                grid.lattice.Gbasis,
-                G_cart,
-                Gmag,
-                w_ex0,
-                w_ex1,
-                w_cavity,
-                site_weights,
-                w_ex0_p,
-                w_ex1_p,
-                w_cavity_p,
-                site_weight_primes,
+            self._kernels = _SGA13Kernels(
+                grid=grid,
+                Gbasis=grid.lattice.Gbasis,
+                G_cart=G_cart,
+                Gmag=Gmag,
+                w_ex0=ball_expansion_kernel(Gmag, self._rex[0]),
+                w_ex1=ball_expansion_kernel(Gmag, self._rex[1]),
+                w_cavity=spherical_shell_kernel(Gmag, 2.0 * self.R_vdw),
+                site_weights=site_weights,
+                w_ex0_p=ball_expansion_kernel_prime_by_G(Gmag, self._rex[0]),
+                w_ex1_p=ball_expansion_kernel_prime_by_G(Gmag, self._rex[1]),
+                w_cavity_p=spherical_shell_kernel_prime_by_G(Gmag, 2.0 * self.R_vdw),
+                site_weight_primes=site_weight_primes,
             )
-        return self._kernels[2:]
+        return self._kernels
 
     def _expand_density(
         self, n_tilde: torch.Tensor, grid: Grid, w_ex: torch.Tensor, R: float
-    ) -> tuple[
-        FieldR,
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    ]:
+    ) -> tuple[FieldR, _ExpandCache]:
         """Evaluate expanded density `R^3 * n_bar + R^2 * |grad n_bar|^2 / n_bar` and shape."""
         n_bar_tilde = FieldH(grid, data=w_ex * n_tilde)
         n_bar = (~n_bar_tilde).data
@@ -240,7 +210,9 @@ class SGA13(TreeNode):
         eta = math.sqrt(0.5) / self.sigma
         erfc_arg = eta * torch.log(n_ex / self.nc)
         shape = FieldR(grid, data=0.5 * torch.erfc(erfc_arg))
-        cache = (active, n_inv, Dn_bar_R, D2, erfc_arg)
+        cache = _ExpandCache(
+            active=active, n_inv=n_inv, Dn_bar_R=Dn_bar_R, D2=D2, erfc_arg=erfc_arg
+        )
         return shape, cache
 
     def _propagate_expanded_grad(
@@ -249,9 +221,7 @@ class SGA13(TreeNode):
         grid: Grid,
         w_ex: torch.Tensor,
         R: float,
-        cache: tuple[
-            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
-        ],
+        cache: _ExpandCache,
         *,
         lattice_grad: torch.Tensor | None = None,
         G_cart: torch.Tensor | None = None,
@@ -259,16 +229,17 @@ class SGA13(TreeNode):
         n_tilde: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return `A_n` (and accumulate strain stress if requested) from `A_shape`."""
-        active, n_inv, Dn_bar_R, D2, erfc_arg = cache
         eta = math.sqrt(0.5) / self.sigma
         A_n_ex = (
             (-eta / (self.nc * math.sqrt(math.pi)))
             * A_shape
-            * torch.exp(-erfc_arg * (erfc_arg + 1.0 / eta))
+            * torch.exp(-cache.erfc_arg * (cache.erfc_arg + 1.0 / eta))
         )
-        A_n_bar = torch.where(active, A_n_ex * (R**3 - D2 * n_inv * n_inv), 0.0)
-        A_D2 = torch.where(active, A_n_ex * n_inv, 0.0)
-        A_Dn_bar_R = FieldR(grid, data=(2.0 * A_D2) * Dn_bar_R)
+        A_n_bar = torch.where(
+            cache.active, A_n_ex * (R**3 - cache.D2 * cache.n_inv * cache.n_inv), 0.0
+        )
+        A_D2 = torch.where(cache.active, A_n_ex * cache.n_inv, 0.0)
+        A_Dn_bar_R = FieldR(grid, data=(2.0 * A_D2) * cache.Dn_bar_R)
         A_n_bar_tot = FieldR(grid, data=A_n_bar) - R * A_Dn_bar_R.divergence(
             zero_nyquist=self.zero_nyquist
         )
@@ -277,7 +248,7 @@ class SGA13(TreeNode):
                 (G_cart is not None) and (w_ex_p is not None) and (n_tilde is not None)
             )
             lattice_grad += vector_field_stress(
-                A_Dn_bar_R, FieldR(grid, data=Dn_bar_R)
+                A_Dn_bar_R, FieldR(grid, data=cache.Dn_bar_R)
             ) + convolve_stress(
                 G_cart, w_ex_p, ~A_n_bar_tot, FieldH(grid, data=n_tilde)
             )
@@ -287,29 +258,22 @@ class SGA13(TreeNode):
         """Update nonlocal expanded-density dielectric and vdW cavities."""
         n_in = fields.n
         grid = n_in.grid
-        _, _, w_ex0, w_ex1, _, _, _, _, _, _ = self._get_kernels(grid)
+        kernels = self._get_kernels(grid)
         n_tilde = (~FieldR(grid, data=n_in.data[0])).data
-        self.shape, cache0 = self._expand_density(n_tilde, grid, w_ex0, self._rex[0])
-        self._shape_vdw, cache1 = self._expand_density(
-            n_tilde, grid, w_ex1, self._rex[1]
+        self.shape, cache0 = self._expand_density(
+            n_tilde, grid, kernels.w_ex0, self._rex[0]
         )
-        self._grad_cache = (n_tilde, cache0, cache1)
+        self._shape_vdw, cache1 = self._expand_density(
+            n_tilde, grid, kernels.w_ex1, self._rex[1]
+        )
+        self._grad_cache = _SGA13GradCache(
+            n_tilde=n_tilde, cache0=cache0, cache1=cache1
+        )
 
     def update_energy(self, energy: Energy, fields: CavityFields) -> None:
         """Compute WDA cavitation and atomic-site dispersion energies and gradients."""
         grid = self._shape_vdw.grid
-        (
-            G_cart,
-            Gmag,
-            _,
-            _,
-            w_cavity,
-            site_weights,
-            _,
-            _,
-            w_cavity_p,
-            site_weight_primes,
-        ) = self._get_kernels(grid)
+        kernels = self._get_kernels(grid)
         ions = fields.ions
         lattice_grad = fields.lattice_grad
         need_forces = (ions is not None) and ions.positions.requires_grad
@@ -326,23 +290,23 @@ class SGA13(TreeNode):
             sigma_bulk=self.sigma_bulk,
             T=self.T,
             energy=energy,
-            w_cavity=w_cavity,
+            w_cavity=kernels.w_cavity,
             lattice_grad=lattice_grad,
-            G_cart=G_cart,
-            w_cavity_prime_by_G=w_cavity_p,
+            G_cart=kernels.G_cart,
+            w_cavity_prime_by_G=kernels.w_cavity_p,
         )
         fluid_dispersion(
             self._shape_vdw,
             ions,
-            site_weights=site_weights,
+            site_weights=kernels.site_weights,
             scale=self.vdw_scale,
             N_bulk=self.N_bulk,
             embedder=fields.embedder,
             energy=energy,
-            Gmag=Gmag,
+            Gmag=kernels.Gmag,
             lattice_grad=lattice_grad,
-            G_cart=G_cart,
-            site_weight_derivs=site_weight_primes,
+            G_cart=kernels.G_cart,
+            site_weight_derivs=kernels.site_weight_primes,
         )
 
     def propagate_shape_grad(self, fields: CavityFields) -> None:
@@ -356,19 +320,19 @@ class SGA13(TreeNode):
             return
 
         grid = self._shape_vdw.grid
-        G_cart, _, w_ex0, w_ex1, _, _, w_ex0_p, w_ex1_p, _, _ = self._get_kernels(grid)
-        n_tilde, cache0, cache1 = self._grad_cache
+        kernels = self._get_kernels(grid)
+        gc = self._grad_cache
         if self.shape.grad is not None:
             grad0 = self._propagate_expanded_grad(
                 self.shape.grad.data,
                 grid,
-                w_ex0,
+                kernels.w_ex0,
                 self._rex[0],
-                cache0,
+                gc.cache0,
                 lattice_grad=lattice_grad,
-                G_cart=G_cart,
-                w_ex_p=w_ex0_p,
-                n_tilde=n_tilde,
+                G_cart=kernels.G_cart,
+                w_ex_p=kernels.w_ex0_p,
+                n_tilde=gc.n_tilde,
             )
             if need_n_grad:
                 n_in.grad.data[0] += grad0
@@ -376,13 +340,13 @@ class SGA13(TreeNode):
             grad1 = self._propagate_expanded_grad(
                 self._shape_vdw.grad.data,
                 grid,
-                w_ex1,
+                kernels.w_ex1,
                 self._rex[1],
-                cache1,
+                gc.cache1,
                 lattice_grad=lattice_grad,
-                G_cart=G_cart,
-                w_ex_p=w_ex1_p,
-                n_tilde=n_tilde,
+                G_cart=kernels.G_cart,
+                w_ex_p=kernels.w_ex1_p,
+                n_tilde=gc.n_tilde,
             )
             if need_n_grad:
                 n_in.grad.data[0] += grad1
@@ -390,6 +354,41 @@ class SGA13(TreeNode):
 
 
 # --- SGA13 solvent parameter table ---
+
+
+class _SGA13Kernels(NamedTuple):
+    """Cached G-space kernels and derivatives for SGA13."""
+
+    grid: Grid
+    Gbasis: torch.Tensor
+    G_cart: torch.Tensor
+    Gmag: torch.Tensor
+    w_ex0: torch.Tensor
+    w_ex1: torch.Tensor
+    w_cavity: torch.Tensor
+    site_weights: list[tuple[int, torch.Tensor]]
+    w_ex0_p: torch.Tensor
+    w_ex1_p: torch.Tensor
+    w_cavity_p: torch.Tensor
+    site_weight_primes: list[torch.Tensor]
+
+
+class _ExpandCache(NamedTuple):
+    """Cached intermediates from weighted-density cavity expansion."""
+
+    active: torch.Tensor
+    n_inv: torch.Tensor
+    Dn_bar_R: torch.Tensor
+    D2: torch.Tensor
+    erfc_arg: torch.Tensor
+
+
+class _SGA13GradCache(NamedTuple):
+    """Cached forward-pass intermediates for SGA13 gradient backpropagation."""
+
+    n_tilde: torch.Tensor
+    cache0: _ExpandCache
+    cache1: _ExpandCache
 
 
 class SGA13_Params(NamedTuple):

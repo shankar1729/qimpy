@@ -43,21 +43,8 @@ class SoftSphere(TreeNode):
 
     shape: FieldR  #: Dielectric cavity shape function
     _shape_ion: FieldR | None  #: Optional expanded ionic exclusion cavity
-    _cache: (
-        tuple[Grid, torch.Tensor, torch.Tensor, torch.Tensor, tuple[bool, bool, bool]]
-        | None
-    )
-    _grad_cache: (
-        tuple[
-            Grid,
-            torch.Tensor,
-            torch.Tensor | None,
-            torch.Tensor,
-            torch.Tensor,
-            torch.Tensor | None,
-        ]
-        | None
-    )
+    _cache: _ShapeCache | None
+    _grad_cache: _SoftSphereGradCache | None
 
     def __init__(
         self,
@@ -172,13 +159,13 @@ class SoftSphere(TreeNode):
 
         # Reuse cached cavities across electronic SCF steps when geometry is unchanged:
         if self._cache is not None:
-            c_grid, c_pos, c_radii, c_Rbasis, c_periodic = self._cache
+            c = self._cache
             if (
-                (c_grid is grid)
-                and (c_periodic == periodic)
-                and torch.equal(c_pos, pos_fluid)
-                and torch.equal(c_radii, radii)
-                and torch.equal(c_Rbasis, Rbasis_det)
+                (c.grid is grid)
+                and (c.periodic == periodic)
+                and torch.equal(c.pos_fluid, pos_fluid)
+                and torch.equal(c.radii, radii)
+                and torch.equal(c.Rbasis, Rbasis_det)
             ):
                 self.shape.requires_grad_(False, clear=True)
                 if self._shape_ion is not None:
@@ -196,14 +183,21 @@ class SoftSphere(TreeNode):
             if (radii_ion is not None)
             else None
         )
-        self._cache = (
-            grid,
-            pos_fluid.clone(),
-            radii.clone(),
-            Rbasis_det.clone(),
-            periodic,
+        self._cache = _ShapeCache(
+            grid=grid,
+            pos_fluid=pos_fluid.clone(),
+            radii=radii.clone(),
+            Rbasis=Rbasis_det.clone(),
+            periodic=periodic,
         )
-        self._grad_cache = (grid, pos_fluid, inv_dim_scale, reps, radii, radii_ion)
+        self._grad_cache = _SoftSphereGradCache(
+            grid=grid,
+            pos_fluid=pos_fluid,
+            inv_dim_scale=inv_dim_scale,
+            reps=reps,
+            radii=radii,
+            radii_ion=radii_ion,
+        )
 
     def update_energy(self, energy: Energy, fields: CavityFields) -> None:
         """Surface-tension and pressure cavitation energies and shape gradients."""
@@ -227,9 +221,9 @@ class SoftSphere(TreeNode):
             or (self._grad_cache is None)
         ):
             return
-        grid, pos_fluid, inv_dim_scale, reps, radii, radii_ion = self._grad_cache
+        gc = self._grad_cache
 
-        pos_grad = torch.zeros_like(pos_fluid) if need_forces else None
+        pos_grad = torch.zeros_like(gc.pos_fluid) if need_forces else None
         local_lattice_grad = (
             torch.zeros((3, 3), dtype=torch.double, device=rc.device)
             if need_stress
@@ -239,27 +233,27 @@ class SoftSphere(TreeNode):
             _accumulate_soft_sphere_grad(
                 pos_grad,
                 local_lattice_grad,
-                grid,
-                pos_fluid,
-                reps,
-                radii,
+                gc.grid,
+                gc.pos_fluid,
+                gc.reps,
+                gc.radii,
                 self.sigma,
                 self.shape,
                 self.shape.grad,
             )
         if (
             (self._shape_ion is not None)
-            and (radii_ion is not None)
+            and (gc.radii_ion is not None)
             and self._shape_ion.requires_grad
             and (self._shape_ion.grad is not None)
         ):
             _accumulate_soft_sphere_grad(
                 pos_grad,
                 local_lattice_grad,
-                grid,
-                pos_fluid,
-                reps,
-                radii_ion,
+                gc.grid,
+                gc.pos_fluid,
+                gc.reps,
+                gc.radii_ion,
                 self.sigma,
                 self._shape_ion,
                 self._shape_ion.grad,
@@ -267,15 +261,15 @@ class SoftSphere(TreeNode):
 
         if pos_grad is not None:
             assert ions.positions.grad is not None
-            if (grid.group is not None) and (grid.group.size() > 1):
-                dist.all_reduce(pos_grad, group=grid.group)
-            if inv_dim_scale is not None:
-                pos_grad *= inv_dim_scale
+            if (gc.grid.group is not None) and (gc.grid.group.size() > 1):
+                dist.all_reduce(pos_grad, group=gc.grid.group)
+            if gc.inv_dim_scale is not None:
+                pos_grad *= gc.inv_dim_scale
             ions.positions.grad += pos_grad
         if local_lattice_grad is not None:
             assert fields.lattice_grad is not None
-            if (grid.group is not None) and (grid.group.size() > 1):
-                dist.all_reduce(local_lattice_grad, group=grid.group)
+            if (gc.grid.group is not None) and (gc.grid.group.size() > 1):
+                dist.all_reduce(local_lattice_grad, group=gc.grid.group)
             fields.lattice_grad += local_lattice_grad
 
 
@@ -556,3 +550,24 @@ def _get_uff_radius(atomic_number: int) -> float:
             f"SoftSphere UFF radius unavailable for atomic number {atomic_number}."
         )
     return 0.5 * uff_dia_angst[atomic_number - 1] * Unit.MAP["Angstrom"]
+
+
+class _ShapeCache(NamedTuple):
+    """Cached geometry state for skipping redundant soft-sphere cavity builds."""
+
+    grid: Grid
+    pos_fluid: torch.Tensor
+    radii: torch.Tensor
+    Rbasis: torch.Tensor
+    periodic: tuple[bool, bool, bool]
+
+
+class _SoftSphereGradCache(NamedTuple):
+    """Cached geometry intermediates for soft-sphere force/stress backpropagation."""
+
+    grid: Grid
+    pos_fluid: torch.Tensor
+    inv_dim_scale: torch.Tensor | None
+    reps: torch.Tensor
+    radii: torch.Tensor
+    radii_ion: torch.Tensor | None

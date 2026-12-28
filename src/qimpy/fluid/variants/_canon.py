@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 import math
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import torch
 
@@ -48,7 +48,8 @@ class CANON(TreeNode):
     _shape_vdw: FieldR  #: Base vdW/cavitation cavity shape function
     _shape_ion: FieldR | None  #: Optional expanded ionic exclusion cavity
     _rho_tilde: FieldH | None  #: Total solute charge cached for `Aasym`
-    _kernels: tuple[Any, ...] | None
+    _kernels: _CanonKernels | None
+    _grad_cache: _CanonGradCache
 
     def __init__(
         self,
@@ -128,20 +129,12 @@ class CANON(TreeNode):
         """Cavity shape seen by ionic screening (`shape` if `ion_spacing == 0`)."""
         return self.shape if (self._shape_ion is None) else self._shape_ion
 
-    def _get_kernels(self, grid: Grid) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor,
-    ]:
-        """Return cached `(G_cart, w_expand0, w_expand1, w_eta, primes...)` on `grid`."""
+    def _get_kernels(self, grid: Grid) -> _CanonKernels:
+        """Return cached G-space kernels and derivatives on `grid`."""
         if (
             (self._kernels is None)
-            or (self._kernels[0] is not grid)
-            or (self._kernels[1] is not grid.lattice.Gbasis)
+            or (self._kernels.grid is not grid)
+            or (self._kernels.Gbasis is not grid.lattice.Gbasis)
         ):
             G_cart, Gmag = get_fluid_G(grid)
             w_expand0 = smoothed_ball_kernel(Gmag, self.R_vdw, self._BALL_SIGMA)
@@ -160,41 +153,41 @@ class CANON(TreeNode):
                 w_expand1_p = None
             w_eta = spherical_shell_kernel(Gmag, self.eta_w_diel)
             w_eta_p = spherical_shell_kernel_prime_by_G(Gmag, self.eta_w_diel)
-            self._kernels = (
-                grid,
-                grid.lattice.Gbasis,
-                G_cart,
-                w_expand0,
-                w_expand1,
-                w_eta,
-                w_expand0_p,
-                w_expand1_p,
-                w_eta_p,
+            self._kernels = _CanonKernels(
+                grid=grid,
+                Gbasis=grid.lattice.Gbasis,
+                G_cart=G_cart,
+                w_expand0=w_expand0,
+                w_expand1=w_expand1,
+                w_eta=w_eta,
+                w_expand0_p=w_expand0_p,
+                w_expand1_p=w_expand1_p,
+                w_eta_p=w_eta_p,
             )
-        return self._kernels[2:]
+        return self._kernels
 
     def update_shape(self, fields: CavityFields) -> None:
         """Update nonlocal gradient-squared vdW, dielectric, and ionic cavities."""
         assert fields.sigma is not None
         sigma_cav = fields.sigma
         grid = sigma_cav.grid
-        _, w_expand0, w_expand1, w_eta, _, _, _ = self._get_kernels(grid)
+        kernels = self._get_kernels(grid)
 
         # Base vdW cavity from expanded |grad n|^2 and erf-activated dielectric cavity:
-        sigma_ex0 = sigma_cav.convolve(w_expand0).data
+        sigma_ex0 = sigma_cav.convolve(kernels.w_expand0).data
         s_vdw_data, active0, comb0, sign0 = _eval_log_erfc(
             sigma_ex0, self._sigma_bar_c0
         )
         self._shape_vdw = FieldR(grid, data=s_vdw_data)
-        x_act = self._shape_vdw.convolve(w_eta).data * self._inv_s_cut
+        x_act = self._shape_vdw.convolve(kernels.w_eta).data * self._inv_s_cut
         self.shape = FieldR(grid, data=torch.erf(x_act))
         activation_prime = (
             (2.0 / math.sqrt(math.pi)) * self._inv_s_cut * torch.exp(-x_act * x_act)
         )
 
         # Optional separate expanded ionic exclusion cavity:
-        if (self.ion_spacing > 0.0) and (w_expand1 is not None):
-            sigma_ex1 = sigma_cav.convolve(w_expand1).data
+        if (self.ion_spacing > 0.0) and (kernels.w_expand1 is not None):
+            sigma_ex1 = sigma_cav.convolve(kernels.w_expand1).data
             s_ion_data, active1, comb1, sign1 = _eval_log_erfc(
                 sigma_ex1, self._sigma_bar_c1
             )
@@ -204,14 +197,14 @@ class CANON(TreeNode):
             active1 = comb1 = sign1 = None
 
         self._rho_tilde = fields.rho_tilde
-        self._grad_cache = (
-            activation_prime,
-            active0,
-            comb0,
-            sign0,
-            active1,
-            comb1,
-            sign1,
+        self._grad_cache = _CanonGradCache(
+            activation_prime=activation_prime,
+            active0=active0,
+            comb0=comb0,
+            sign0=sign0,
+            active1=active1,
+            comb1=comb1,
+            sign1=sign1,
         )
 
     def update_energy(self, energy: Energy, fields: CavityFields) -> None:
@@ -269,18 +262,8 @@ class CANON(TreeNode):
             self._shape_vdw.requires_grad_(False, clear=True)
             return
 
-        G_cart, w_expand0, w_expand1, w_eta, w_expand0_p, w_expand1_p, w_eta_p = (
-            self._get_kernels(grid)
-        )
-        (
-            activation_prime,
-            active0,
-            comb0,
-            sign0,
-            active1,
-            comb1,
-            sign1,
-        ) = self._grad_cache
+        kernels = self._get_kernels(grid)
+        gc = self._grad_cache
 
         A_shape_vdw = (
             self._shape_vdw.grad.data.clone()
@@ -288,48 +271,53 @@ class CANON(TreeNode):
             else torch.zeros_like(self._shape_vdw.data)
         )
         if self.shape.grad is not None:
-            A_shape0_arg = FieldR(grid, data=self.shape.grad.data * activation_prime)
-            A_shape_vdw += A_shape0_arg.convolve(w_eta).data
+            A_shape0_arg = FieldR(grid, data=self.shape.grad.data * gc.activation_prime)
+            A_shape_vdw += A_shape0_arg.convolve(kernels.w_eta).data
             if need_stress:
                 assert lattice_grad is not None
                 lattice_grad += convolve_stress(
-                    G_cart, w_eta_p, ~A_shape0_arg, ~self._shape_vdw
+                    kernels.G_cart, kernels.w_eta_p, ~A_shape0_arg, ~self._shape_vdw
                 )
         self._shape_vdw.requires_grad_(False, clear=True)
 
         sigma_tilde = ~sigma if need_stress else None
         A_sigma_ex0 = FieldR(
             grid,
-            data=A_shape_vdw * _d_log_erfc(active0, comb0, sign0, self._sigma_bar_c0),
+            data=A_shape_vdw
+            * _d_log_erfc(gc.active0, gc.comb0, gc.sign0, self._sigma_bar_c0),
         )
         if need_stress:
             assert (lattice_grad is not None) and (sigma_tilde is not None)
             lattice_grad += convolve_stress(
-                G_cart, w_expand0_p, ~A_sigma_ex0, sigma_tilde
+                kernels.G_cart, kernels.w_expand0_p, ~A_sigma_ex0, sigma_tilde
             )
-        A_sigma_cav = A_sigma_ex0.convolve(w_expand0).data
+        A_sigma_cav = A_sigma_ex0.convolve(kernels.w_expand0).data
         if (
             (self._shape_ion is not None)
-            and (w_expand1 is not None)
+            and (kernels.w_expand1 is not None)
             and self._shape_ion.requires_grad
             and (self._shape_ion.grad is not None)
         ):
-            assert (active1 is not None) and (comb1 is not None) and (sign1 is not None)
+            assert (
+                (gc.active1 is not None)
+                and (gc.comb1 is not None)
+                and (gc.sign1 is not None)
+            )
             A_sigma_ex1 = FieldR(
                 grid,
                 data=self._shape_ion.grad.data
-                * _d_log_erfc(active1, comb1, sign1, self._sigma_bar_c1),
+                * _d_log_erfc(gc.active1, gc.comb1, gc.sign1, self._sigma_bar_c1),
             )
             if need_stress:
                 assert (
                     (lattice_grad is not None)
                     and (sigma_tilde is not None)
-                    and (w_expand1_p is not None)
+                    and (kernels.w_expand1_p is not None)
                 )
                 lattice_grad += convolve_stress(
-                    G_cart, w_expand1_p, ~A_sigma_ex1, sigma_tilde
+                    kernels.G_cart, kernels.w_expand1_p, ~A_sigma_ex1, sigma_tilde
                 )
-            A_sigma_cav += A_sigma_ex1.convolve(w_expand1).data
+            A_sigma_cav += A_sigma_ex1.convolve(kernels.w_expand1).data
 
         if sigma.requires_grad and (sigma.grad is not None):
             sigma.grad.data += A_sigma_cav
@@ -364,6 +352,32 @@ def _d_log_erfc(
         * torch.exp(-comb * (comb + 1.0)),
         0.0,
     )
+
+
+class _CanonKernels(NamedTuple):
+    """Cached G-space convolution kernels and radial derivatives for CANON."""
+
+    grid: Grid
+    Gbasis: torch.Tensor
+    G_cart: torch.Tensor
+    w_expand0: torch.Tensor
+    w_expand1: torch.Tensor | None
+    w_eta: torch.Tensor
+    w_expand0_p: torch.Tensor
+    w_expand1_p: torch.Tensor | None
+    w_eta_p: torch.Tensor
+
+
+class _CanonGradCache(NamedTuple):
+    """Cached forward-pass intermediates for CANON gradient backpropagation."""
+
+    activation_prime: torch.Tensor
+    active0: torch.Tensor
+    comb0: torch.Tensor
+    sign0: torch.Tensor
+    active1: torch.Tensor | None
+    comb1: torch.Tensor | None
+    sign1: torch.Tensor | None
 
 
 class CANON_Params(NamedTuple):

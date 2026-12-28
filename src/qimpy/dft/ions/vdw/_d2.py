@@ -117,18 +117,16 @@ class D2(TreeNode):
             else None
         )
 
-        for r_vec, r_sq, valid, Rbasis in self._mesh.iter_chunks(
-            system, track_lattice=need_stress
-        ):
-            r = torch.where(valid, r_sq.sqrt(), 1.0)
+        for chunk in self._mesh.iter_chunks(system, track_lattice=need_stress):
+            r = torch.where(chunk.valid, chunk.r_sq.sqrt(), 1.0)
             v, dv_dr = self.pair_potential(r, C6_ij[..., None], R0_ij[..., None])
-            v = torch.where(valid, v, 0.0)
+            v = torch.where(chunk.valid, v, 0.0)
             E_mine += (-0.5 * s6) * v.sum()
 
             if need_forces or need_stress:
-                E_r_by_r = torch.where(valid, -s6 * dv_dr / r, 0.0)
+                E_r_by_r = torch.where(chunk.valid, -s6 * dv_dr / r, 0.0)
                 accumulate_pair_grad(
-                    pos_grad_mine, lat_grad_mine, E_r_by_r, r_vec, Rbasis
+                    pos_grad_mine, lat_grad_mine, E_r_by_r, chunk.r_vec, chunk.Rbasis
                 )
 
         if system.electrons.group.size() > 1:

@@ -17,6 +17,7 @@ from qimpy.math.quintic_spline import Interpolator
 from qimpy.profiler import stopwatch
 from ._cavity import CavityFields
 from ._nonlocal import (
+    IonSFCache,
     accumulate_sf_forces,
     convolve_stress,
     fluid_dispersion,
@@ -41,15 +42,6 @@ from ._solvent_properties import (
     set_component_properties,
 )
 from . import variants
-
-
-class _MultipoleResponse(NamedTuple):
-    """One SVD/polarizability angular-momentum component of nonlocal susceptibility."""
-
-    l: int  #: Angular momentum order (0 <= l <= l_max)
-    site_index: int  #: -1 for molecular multipole (`shape`), >=0 for `site_shapes[i]`
-    site_multiplicity: int  #: Number of equivalent sites represented
-    V_samples: torch.Tensor  #: 1D radial kernel samples on uniform `G` grid (`_DG`)
 
 
 class SaLSA(LinearSolve[FieldH]):
@@ -94,6 +86,7 @@ class SaLSA(LinearSolve[FieldH]):
     _G_cart: torch.Tensor  #: Cartesian G vectors on half-space grid
     _Ytilde: torch.Tensor  #: Reciprocal-space solid harmonics `(iG)^l Y_lm(G)` on grid
     _K_kernel: torch.Tensor  #: Square-root preconditioner kernel on grid
+    _stress_cache: _StressKernels | None
 
     def __init__(
         self,
@@ -458,16 +451,7 @@ class SaLSA(LinearSolve[FieldH]):
         ]
         self._stress_cache = None
 
-    def _get_stress_kernels(
-        self,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        list[torch.Tensor],
-        list[torch.Tensor],
-    ]:
+    def _get_stress_kernels(self) -> _StressKernels:
         """Compute and cache derivative G-space kernels needed only for lattice stress."""
         if self._stress_cache is not None:
             return self._stress_cache
@@ -495,13 +479,13 @@ class SaLSA(LinearSolve[FieldH]):
             for radii in self._site_radii
         ]
         disp_site_primes = [sf_primes[i] for i in self._disp_site_indices]
-        self._stress_cache = (
-            Ytilde_prime,
-            V_primes,
-            n_fluid_prime,
-            w_cavity_prime,
-            sf_primes,
-            disp_site_primes,
+        self._stress_cache = _StressKernels(
+            Ytilde_prime=Ytilde_prime,
+            V_primes=V_primes,
+            n_fluid_prime=n_fluid_prime,
+            w_cavity_prime=w_cavity_prime,
+            sf_primes=sf_primes,
+            disp_site_primes=disp_site_primes,
         )
         return self._stress_cache
 
@@ -556,7 +540,13 @@ class SaLSA(LinearSolve[FieldH]):
             for sf, zf in zip(sf_list, z_fc):
                 if zf:
                     n_cav_net_tilde += zf * sf
-            ion_sf_cache: tuple | None = (iG, phases, z_fc, inv_dim_scale)
+            ion_sf_cache: IonSFCache | None = IonSFCache(
+                iG=iG,
+                sf_list=sf_list,
+                phases=phases,
+                z_fc=z_fc,
+                inv_dim_scale=inv_dim_scale,
+            )
         else:
             ion_sf_cache = None
 
@@ -582,15 +572,8 @@ class SaLSA(LinearSolve[FieldH]):
         need_forces = (ions is not None) and ions.positions.requires_grad
         need_stress = fields.lattice_grad is not None
         need_shape_grad = n_in.requires_grad or need_forces or need_stress
-        if need_stress:
-            (
-                Ytilde_prime,
-                V_primes,
-                n_fluid_prime,
-                w_cavity_prime,
-                sf_primes,
-                disp_site_primes,
-            ) = self._get_stress_kernels()
+        sk = self._get_stress_kernels() if need_stress else None
+        if sk is not None:
             G_cart_perm = self._G_cart.permute(3, 0, 1, 2)
         if need_shape_grad:
             A_shape = torch.zeros_like(self.shape.data)
@@ -606,7 +589,7 @@ class SaLSA(LinearSolve[FieldH]):
                     A_shape += contrib
                 else:
                     A_site_shapes[site_index] += contrib
-                if need_stress:
+                if sk is not None:
                     assert fields.lattice_grad is not None
                     s_data = (
                         self.shape.data
@@ -615,8 +598,8 @@ class SaLSA(LinearSolve[FieldH]):
                     )
                     s_grad_l_tilde = (~FieldR(grid, data=s_data[None] * grad_l_r)).data
                     prefac = (4.0 * math.pi) / (2 * l + 1)
-                    Yt_l_prime = Ytilde_prime[:, l * l : (l + 1) ** 2]
-                    V_prime_by_G = V_primes[i_resp]
+                    Yt_l_prime = sk.Ytilde_prime[:, l * l : (l + 1) ** 2]
+                    V_prime_by_G = sk.V_primes[i_resp]
                     s_conj = (prefac * s_grad_l_tilde).conj()
                     rhs_b = V_grid * (s_conj[None] * Yt_l_prime).sum(dim=1) + (
                         s_conj * Yt_l
@@ -631,11 +614,11 @@ class SaLSA(LinearSolve[FieldH]):
                 if bool(A_site.any()):
                     A_site_tilde = ~FieldR(grid, data=A_site)
                     A_shape += (~A_site_tilde.convolve(sf_grid)).data
-                    if need_stress:
+                    if sk is not None:
                         assert fields.lattice_grad is not None
                         fields.lattice_grad += convolve_stress(
                             self._G_cart,
-                            sf_primes[i_site],
+                            sk.sf_primes[i_site],
                             A_site_tilde,
                             shape_tilde_field,
                         )
@@ -654,7 +637,7 @@ class SaLSA(LinearSolve[FieldH]):
             w_cavity=self._w_cavity,
             lattice_grad=fields.lattice_grad,
             G_cart=self._G_cart,
-            w_cavity_prime_by_G=(w_cavity_prime if need_stress else None),
+            w_cavity_prime_by_G=(sk.w_cavity_prime if (sk is not None) else None),
         )
         fluid_dispersion(
             self.shape,
@@ -667,7 +650,7 @@ class SaLSA(LinearSolve[FieldH]):
             Gmag=self._Gmag,
             lattice_grad=fields.lattice_grad,
             G_cart=self._G_cart,
-            site_weight_derivs=(disp_site_primes if need_stress else None),
+            site_weight_derivs=(sk.disp_site_primes if (sk is not None) else None),
         )
 
         # Finite-nuclear-width chemical potential correction:
@@ -692,11 +675,11 @@ class SaLSA(LinearSolve[FieldH]):
             assert n_cav.grad is not None
             n_cav_grad_tilde = ~n_cav.grad[0]
             A_n_cav_tilde = self._n_fluid_grid * n_cav_grad_tilde.data
-            if need_stress:
+            if sk is not None:
                 assert fields.lattice_grad is not None
                 fields.lattice_grad += convolve_stress(
                     self._G_cart,
-                    n_fluid_prime,
+                    sk.n_fluid_prime,
                     n_cav_grad_tilde,
                     FieldH(grid, data=n_cav_net_tilde),
                 )
@@ -704,17 +687,23 @@ class SaLSA(LinearSolve[FieldH]):
                 n_in.grad.data[0] += (~FieldH(grid, data=A_n_cav_tilde)).data
             if ion_sf_cache is not None:
                 assert ions is not None
-                iG, phases, z_fc, inv_dim_scale = ion_sf_cache
                 if need_forces:
-                    sf_grads = [(zf * A_n_cav_tilde) if zf else None for zf in z_fc]
+                    sf_grads = [
+                        (zf * A_n_cav_tilde) if zf else None for zf in ion_sf_cache.z_fc
+                    ]
                     accumulate_sf_forces(
-                        ions, grid, iG, phases, sf_grads, inv_dim_scale
+                        ions,
+                        grid,
+                        ion_sf_cache.iG,
+                        ion_sf_cache.phases,
+                        sf_grads,
+                        ion_sf_cache.inv_dim_scale,
                     )
                 if need_stress:
                     assert fields.lattice_grad is not None
                     eye3 = torch.eye(3, dtype=torch.double, device=rc.device)
                     A_n_cav_field = FieldH(grid, data=A_n_cav_tilde)
-                    for sf, zf in zip(sf_list, z_fc):
+                    for sf, zf in zip(ion_sf_cache.sf_list, ion_sf_cache.z_fc):
                         if zf:
                             fields.lattice_grad -= (
                                 zf * (A_n_cav_field ^ FieldH(grid, data=sf))
@@ -727,7 +716,27 @@ class SaLSA(LinearSolve[FieldH]):
             rho_tilde.grad += grad_rho
 
 
-# --- SaLSA solvent parameter table ---
+# --- Internal caches and SaLSA solvent parameter table ---
+
+
+class _MultipoleResponse(NamedTuple):
+    """One SVD/polarizability angular-momentum component of nonlocal susceptibility."""
+
+    l: int  #: Angular momentum order (0 <= l <= l_max)
+    site_index: int  #: -1 for molecular multipole (`shape`), >=0 for `site_shapes[i]`
+    site_multiplicity: int  #: Number of equivalent sites represented
+    V_samples: torch.Tensor  #: 1D radial kernel samples on uniform `G` grid (`_DG`)
+
+
+class _StressKernels(NamedTuple):
+    """Cached derivative G-space kernels needed only for lattice stress."""
+
+    Ytilde_prime: torch.Tensor
+    V_primes: torch.Tensor
+    n_fluid_prime: torch.Tensor
+    w_cavity_prime: torch.Tensor
+    sf_primes: list[torch.Tensor]
+    disp_site_primes: list[torch.Tensor]
 
 
 class SaLSA_Params(NamedTuple):

@@ -208,13 +208,6 @@ def apply(
     return EXX, lattice_grad
 
 
-class _OtherPlan(NamedTuple):
-    """Broadcasted occupied chunk and its unfolded `k'`-mesh transforms."""
-
-    other: Other
-    kp_entries: list[tuple[int, int, WavefunctionTransform, int]]
-
-
 class _ApplyBlock:
     """Callable evaluating EXX contributions for one real-space `(b_slice, k)` block."""
 
@@ -249,8 +242,8 @@ class _ApplyBlock:
         self.need_geom = (lattice_grad is not None) or (pos_grad is not None)
 
     def prepare_other(self, other: Other) -> _OtherPlan:
-        """Build full-mesh `(ik_other, n_active_bands, transform, i_kp_other)` plan."""
-        kp_entries: list[tuple[int, int, WavefunctionTransform, int]] = []
+        """Build full-mesh k-point transform plan for an occupied chunk."""
+        kp_entries: list[_KPointEntry] = []
         for ik_other, f_other_i in enumerate(other.f.transpose(0, 1)):
             if not (n_active := _count_active_bands(f_other_i, self.f_cut)):
                 continue
@@ -258,7 +251,14 @@ class _ApplyBlock:
             for i_tr, transform in enumerate(
                 self.occupied.transforms[other.ik_start + ik_other]
             ):
-                kp_entries.append((ik_other, n_active, transform, i_kp_base + i_tr))
+                kp_entries.append(
+                    _KPointEntry(
+                        ik_other=ik_other,
+                        n_active_bands=n_active,
+                        transform=transform,
+                        i_kp_other=i_kp_base + i_tr,
+                    )
+                )
         return _OtherPlan(other=other, kp_entries=kp_entries)
 
     def __call__(
@@ -287,19 +287,19 @@ class _ApplyBlock:
         )
 
         # Loop over full-mesh kp (k') and occupied band blocks bp (b'):
-        for ik_other, n_active_bands, transform, i_kp_other in kp_entries:
-            kp = transform.basis_dst.k[0]
+        for kp_entry in kp_entries:
+            kp = kp_entry.transform.basis_dst.k[0]
             delta_k = tuple((k - kp).tolist())
 
-            for bp_slice in get_block_slices(n_active_bands, self.block_size):
-                fp = f_other[:, ik_other, bp_slice]
-                coeff_p = transform.transform_coeff(
-                    coeff_other[:, ik_other, bp_slice], skip_index=True
+            for bp_slice in get_block_slices(kp_entry.n_active_bands, self.block_size):
+                fp = f_other[:, kp_entry.ik_other, bp_slice]
+                coeff_p = kp_entry.transform.transform_coeff(
+                    coeff_other[:, kp_entry.ik_other, bp_slice], skip_index=True
                 )
                 Ipsi_p = _band_ifft(
                     self.grid,
                     coeff_p.transpose(0, 1),
-                    transform.fft_index_dst,
+                    kp_entry.transform.fft_index_dst,
                     self.real_wf_occ,
                 )
 
@@ -317,7 +317,7 @@ class _ApplyBlock:
                     # Augment pair density based on projections:
                     assert (aug is not None) and (proj_other is not None)
                     P_list_p: list[torch.Tensor] | None = aug.prepare_proj(
-                        proj_other[i_kp_other, :, :, bp_slice]
+                        proj_other[kp_entry.i_kp_other, :, :, bp_slice]
                     )
                     assert P_list_p is not None
                     if self.kernel.embedder is None:
@@ -425,3 +425,19 @@ def _band_ifft(
     )
     Cb[fft_index] = coeff.movedim(-1, 0)
     return grid.ifft(Cb.movedim(0, -1).view(batch_shape + grid_G_shape))
+
+
+class _KPointEntry(NamedTuple):
+    """One unfolded k'-mesh partner entry in an exact-exchange block."""
+
+    ik_other: int
+    n_active_bands: int
+    transform: WavefunctionTransform
+    i_kp_other: int
+
+
+class _OtherPlan(NamedTuple):
+    """Broadcasted occupied chunk and its unfolded `k'`-mesh transforms."""
+
+    other: Other
+    kp_entries: list[_KPointEntry]

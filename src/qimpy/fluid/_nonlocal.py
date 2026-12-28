@@ -3,6 +3,7 @@
 from __future__ import annotations
 from collections.abc import Sequence
 import math
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -209,6 +210,16 @@ def fluid_ion_positions(
         embedder.dim_scale, dtype=torch.double, device=rc.device
     )
     return pos_fluid, inv_dim_scale
+
+
+class IonSFCache(NamedTuple):
+    """Cached ionic structure factors and full-core counts on `grid_fluid`."""
+
+    iG: torch.Tensor
+    sf_list: list[torch.Tensor]
+    phases: list[torch.Tensor]
+    z_fc: list[float]
+    inv_dim_scale: torch.Tensor | None
 
 
 def structure_factors(
