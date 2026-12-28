@@ -11,6 +11,7 @@ from qimpy import Energy, TreeNode
 from qimpy.grid import Embedder, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from qimpy.io import CheckpointPath
+from ._mask import Mask, MaskedCavity
 
 
 @dataclass
@@ -27,6 +28,7 @@ class CavityFields:
     ions: qimpy.dft.ions.Ions | None = None  #: Optional ions for radii/dispersion/cores
     embedder: Embedder | None = None  #: Embedding helper when fluid uses expanded cell
     coulomb: Coulomb | None = None  #: Coulomb evaluator on the fluid cell
+    mask: Mask | None = None  #: Optional spatial cavity mask
     lattice_grad: torch.Tensor | None = (
         None  #: Optional `(3, 3)` strain gradient accumulator when computing stress
     )
@@ -79,3 +81,19 @@ def init_variant(
             setattr(parent, "variant", custom)
         return
     parent.add_child_one_of("variant", checkpoint_in, *options, have_default=True)
+
+
+def update_variant_energy(
+    variant: Variant,
+    energy: Energy,
+    fields: CavityFields,
+    masked: MaskedCavity,
+) -> None:
+    """Call `variant.update_energy` with `variant.shape` bound to `masked.shape`."""
+    if masked.active:
+        variant.shape = masked.shape
+    try:
+        variant.update_energy(energy, fields)
+    finally:
+        if masked.active:
+            variant.shape = masked.raw_shape

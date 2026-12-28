@@ -17,6 +17,9 @@ __all__ = (
     "SaLSA",
     "CavityFields",
     "Variant",
+    "Mask",
+    "SlabMask",
+    "CavityMask",
     "Model",
     "Fluid",
     "FluidTerm",
@@ -35,6 +38,7 @@ from ._solvent_properties import (
     resolve_ions,
 )
 from ._cavity import CavityFields, Variant
+from ._mask import CavityMask, Mask, SlabMask
 from ._linear import Linear
 from ._nonlinear import Nonlinear
 from ._salsa import SaLSA

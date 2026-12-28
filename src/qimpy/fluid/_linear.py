@@ -12,7 +12,8 @@ from qimpy.algorithms import LinearSolve
 from qimpy.grid import Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from qimpy.profiler import stopwatch
-from ._cavity import CavityFields, Variant, init_variant
+from ._cavity import CavityFields, Variant, init_variant, update_variant_energy
+from ._mask import apply_cavity_mask
 from ._nonlocal import vector_field_stress
 from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
@@ -41,6 +42,8 @@ class Linear(LinearSolve[FieldH]):
     phi_tilde: FieldH  #: net electrostatic potential
     epsilon: FieldR  #: spatially varying dielectric constant
     eps_inv: FieldR  #: spatially varying inverse dielectric constant
+    _shape: FieldR | None  #: active (possibly masked) dielectric cavity shape
+    _shape_ion: FieldR | None  #: active (possibly masked) ionic cavity shape
     kappa_sq: float  #: screening strength (0 => disabled)
     Gsq: torch.Tensor  #: squared G-vector magnitudes on grid
     Kkernel: torch.Tensor  #: square-root preconditioner kernel
@@ -161,6 +164,8 @@ class Linear(LinearSolve[FieldH]):
         """Set solver grid and initialize potential field and preconditioner grid data."""
         self.grid = grid
         self._cached_Gbasis = grid.lattice.Gbasis
+        self._shape = None
+        self._shape_ion = None
         if not hasattr(self, "phi_tilde") or (self.phi_tilde.grid is not grid):
             self.phi_tilde = FieldH(grid)
         self.Gsq = (
@@ -180,11 +185,17 @@ class Linear(LinearSolve[FieldH]):
         """Update spatial inverse dielectric and effective G-space kernel."""
         self.eps_inv = FieldR(self.grid, data=self.epsilon.data.reciprocal())
         if self.kappa_sq:
-            shape_mean = (
-                self.variant.shape.integral() / self.grid.lattice.volume
-            ).item()
+            shape = self.variant.shape if (self._shape is None) else self._shape
+            shape_ion = (
+                getattr(self.variant, "shape_ion", shape)
+                if (self._shape_ion is None)
+                else self._shape_ion
+            )
+            volume = self.grid.lattice.volume
+            shape_mean = (shape.integral() / volume).item()
+            shape_ion_mean = (shape_ion.integral() / volume).item()
             eps_mean = 1.0 + (self.epsilon_0 - 1.0) * shape_mean
-            self._set_kernel((self.kappa_sq * shape_mean) / eps_mean)
+            self._set_kernel((self.kappa_sq * shape_ion_mean) / eps_mean)
 
     def hessian(self, phi_tilde: FieldH) -> FieldH:
         result = (
@@ -192,7 +203,11 @@ class Linear(LinearSolve[FieldH]):
         ).divergence(zero_nyquist=self.zero_nyquist)
         if self.kappa_sq:
             # Screening (ionic) term, per fluid screening length:
-            shape_ion = getattr(self.variant, "shape_ion", self.variant.shape)
+            shape_ion = (
+                getattr(self.variant, "shape_ion", self.variant.shape)
+                if (self._shape_ion is None)
+                else self._shape_ion
+            )
             kappa_sq_r = self.kappa_sq * shape_ion  # fieldR
             result -= ~(kappa_sq_r * (~phi_tilde))
         return (-1 / (4 * np.pi)) * result
@@ -216,7 +231,18 @@ class Linear(LinearSolve[FieldH]):
         fields.phi_ext_tilde = phi_ext_tilde
         fields.coulomb = self.coulomb
         self.variant.update_shape(fields)
-        shape = self.variant.shape
+
+        # Apply cavity masks if any:
+        masked = apply_cavity_mask(
+            fields.mask,
+            self.variant.shape,
+            getattr(self.variant, "shape_ion", None),
+            embedder=fields.embedder,
+        )
+        shape = masked.shape
+        shape_ion = masked.shape_ion
+        self._shape = shape
+        self._shape_ion = shape_ion
         self.epsilon = 1.0 + (self.epsilon_0 - 1.0) * shape
         self._update_preconditioner()
 
@@ -242,7 +268,6 @@ class Linear(LinearSolve[FieldH]):
             )
             if self.kappa_sq:
                 # Ionic contribution to the shape gradient (backprop):
-                shape_ion = getattr(self.variant, "shape_ion", shape)
                 phi_sq = (~self.phi_tilde).data.square()
                 ion_grad = (-(self.kappa_sq / (8 * np.pi))) * phi_sq
                 if shape_ion is shape:
@@ -252,7 +277,7 @@ class Linear(LinearSolve[FieldH]):
                     shape_ion.grad = FieldR(self.grid, data=ion_grad)
 
         # Cavitation / dispersion terms:
-        self.variant.update_energy(self.energy, fields)
+        update_variant_energy(self.variant, self.energy, fields, masked)
 
         # Corrections due to ion width:
         phi_ext_tilde.o += fields.phi_o_offset
@@ -272,6 +297,7 @@ class Linear(LinearSolve[FieldH]):
 
         # Propagate gradients as needed:
         if need_shape_grad or rho_tilde.requires_grad:
+            masked.propagate_grad()
             self.variant.propagate_shape_grad(fields)
         if rho_tilde.requires_grad:
             grad_rho = self.phi_tilde - phi_ext_tilde

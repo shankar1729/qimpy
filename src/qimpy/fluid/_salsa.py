@@ -16,6 +16,7 @@ from qimpy.math import RadialFunction, quintic_spline, special, spherical_harmon
 from qimpy.math.quintic_spline import Interpolator
 from qimpy.profiler import stopwatch
 from ._cavity import CavityFields
+from ._mask import apply_cavity_mask
 from ._nonlocal import (
     IonSFCache,
     accumulate_sf_forces,
@@ -552,7 +553,18 @@ class SaLSA(LinearSolve[FieldH]):
 
         n_cav = ~FieldH(grid, data=(self._n_fluid_grid * n_cav_net_tilde)[None])
         self._cavity.update_shape(CavityFields(n=n_cav))
-        self.shape = self._cavity.shape
+
+        # Apply cavity masks (if any):
+        masked = apply_cavity_mask(
+            fields.mask, self._cavity.shape, embedder=fields.embedder
+        )
+        if masked.shape_ion is not masked.shape:
+            raise ValueError(
+                "SaLSA does not support an independent ionic mask distinct from "
+                "the dielectric mask"
+            )
+        self.shape = masked.shape
+
         shape_tilde = (~self.shape).data
         self._site_shapes = [
             ~FieldH(grid, data=sf_grid * shape_tilde) for sf_grid in self._site_sf_grids
@@ -670,6 +682,7 @@ class SaLSA(LinearSolve[FieldH]):
 
         # Propagate gradients back to solute electron density, ions, and charge:
         if need_shape_grad:
+            masked.propagate_grad()
             n_cav.requires_grad_(True, clear=True)
             self._cavity.propagate_shape_grad(CavityFields(n=n_cav))
             assert n_cav.grad is not None

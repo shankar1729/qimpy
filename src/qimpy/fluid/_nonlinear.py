@@ -25,7 +25,8 @@ from ._solvent_properties import (
     set_component_properties,
 )
 from . import variants
-from ._cavity import CavityFields, Variant, init_variant
+from ._cavity import CavityFields, Variant, init_variant, update_variant_energy
+from ._mask import apply_cavity_mask
 from ._nonlocal import vector_field_stress
 
 
@@ -237,6 +238,8 @@ class Nonlinear(Minimize[FieldH]):
         """Configure potential field and diagonal G-space preconditioner on `grid`."""
         self.grid = grid
         self._cached_Gbasis = grid.lattice.Gbasis
+        self._shape = None
+        self._shape_ion = None
         if not hasattr(self, "phi_tilde") or (self.phi_tilde.grid is not grid):
             self.phi_tilde = FieldH(grid)
         self._Gsq = (
@@ -272,7 +275,8 @@ class Nonlinear(Minimize[FieldH]):
     def compute(self, state: MinimizeState[FieldH], energy_only: bool) -> None:
         """Evaluate variational Poisson-Boltzmann objective `PhiPB` and gradient."""
         phi_tilde = self.phi_tilde
-        s = self.variant.shape.data
+        shape = self.variant.shape if (self._shape is None) else self._shape
+        s = shape.data
 
         # Vacuum electrostatic energy and external solute coupling:
         Kinv_phi = FieldH(self.grid, data=(self._Gsq / (4.0 * np.pi)) * phi_tilde.data)
@@ -287,7 +291,11 @@ class Nonlinear(Minimize[FieldH]):
 
         A_phi: torch.Tensor | None = None
         if self._screening is not None:
-            s_ion = getattr(self.variant, "shape_ion", self.variant.shape).data
+            s_ion = (
+                getattr(self.variant, "shape_ion", shape)
+                if (self._shape_ion is None)
+                else self._shape_ion
+            ).data
             phi_r = (~phi_tilde).data
             A_ion, A_phi, _ = self._screening.apply(
                 s_ion, phi_r, need_phi=(not energy_only), need_shape=False
@@ -327,7 +335,18 @@ class Nonlinear(Minimize[FieldH]):
         fields.phi_ext_tilde = phi_ext_tilde
         fields.coulomb = self.coulomb
         self.variant.update_shape(fields)
-        shape = self.variant.shape
+
+        # Apply cavity masks (if any):
+        masked = apply_cavity_mask(
+            fields.mask,
+            self.variant.shape,
+            getattr(self.variant, "shape_ion", None),
+            embedder=fields.embedder,
+        )
+        shape = masked.shape
+        shape_ion = masked.shape_ion
+        self._shape = shape
+        self._shape_ion = shape_ion
 
         # Store solute charge and minimize variational Poisson-Boltzmann functional:
         self._rho_tilde = rho_tilde
@@ -341,7 +360,6 @@ class Nonlinear(Minimize[FieldH]):
         # Evaluate electrostatic energy and cavity/solute gradients at solution:
         phi_tilde = self.phi_tilde
         s = shape.data
-        shape_ion = getattr(self.variant, "shape_ion", shape)
         s_ion = shape_ion.data
         need_forces = (ions is not None) and ions.positions.requires_grad
         need_n_grad = n.requires_grad or (
@@ -388,7 +406,7 @@ class Nonlinear(Minimize[FieldH]):
                 shape_ion.grad = FieldR(self.grid, data=-F_shape_ion)
 
         # Cavitation terms:
-        self.variant.update_energy(self.energy, fields)
+        update_variant_energy(self.variant, self.energy, fields, masked)
 
         # Corrections due to ion width:
         phi_ext_tilde.o += fields.phi_o_offset
@@ -408,6 +426,7 @@ class Nonlinear(Minimize[FieldH]):
 
         # Propagate gradients as needed:
         if need_shape_grad or rho_tilde.requires_grad:
+            masked.propagate_grad()
             self.variant.propagate_shape_grad(fields)
         if rho_tilde.requires_grad:
             grad_rho = phi_tilde - phi_ext_tilde

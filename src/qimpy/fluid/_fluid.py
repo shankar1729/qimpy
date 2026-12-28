@@ -10,6 +10,7 @@ from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from ._cavity import CavityFields
+from ._mask import CavityMask
 from ._linear import Linear
 from ._nonlinear import Nonlinear
 from ._salsa import SaLSA
@@ -42,6 +43,7 @@ class Fluid(TreeNode):
     enabled: bool  #: whether the fluid model is currently enabled
     grid: Grid  #: Solute grid on which electron density and solute charge live
     coulomb: Coulomb  #: Associated Coulomb interaction object
+    cavity_mask: CavityMask  #: Optional spatial mask for fluid cavity shapes
     embedder: Embedder | None  #: Optional embedding helper to larger fluid cell
 
     def __init__(
@@ -53,6 +55,7 @@ class Fluid(TreeNode):
         solvent: str = "",
         T: float = DEFAULT_TEMPERATURE,
         ions: Mapping[str, Any] | None = None,
+        cavity_mask: dict | CavityMask | None = None,
         linear: dict | Linear | None = None,
         nonlinear: dict | Nonlinear | None = None,
         salsa: dict | SaLSA | None = None,
@@ -68,6 +71,8 @@ class Fluid(TreeNode):
             :yaml:`Fluid temperature (in Hartree, e.g. 298 K).`
         ions
             :yaml:`Bulk electrolyte ion concentrations and optional overrides by ion name.`
+        cavity_mask
+            :yaml:`Spatial mask applied to fluid cavity shape functions.`
         linear
             :yaml:`Linear-response solvation model.`
         nonlinear
@@ -99,6 +104,7 @@ class Fluid(TreeNode):
             have_default=True,
         )
         self.enabled = not isinstance(self.model, Null)
+        self.add_child("cavity_mask", CavityMask, cavity_mask, checkpoint_in)
         if hasattr(coulomb, "kernel"):
             if self.enabled and (not all(grid.lattice.periodic)):
                 coulomb.initialize_kernels(fluid_mode=True)
@@ -128,6 +134,7 @@ class Fluid(TreeNode):
             self.coulomb.embedder if self.coulomb.fluid_mode else None
         ) is not self.embedder:
             self.initialize_grid()
+        mask = self.cavity_mask if self.cavity_mask.enabled else None
         if self.embedder is None:
             self.model.update(
                 CavityFields(
@@ -136,6 +143,7 @@ class Fluid(TreeNode):
                     rho_tilde=rho_tilde,
                     phi_o_offset=phi_o_offset,
                     ions=ions,
+                    mask=mask,
                     lattice_grad=lattice_grad,
                 )
             )
@@ -163,6 +171,7 @@ class Fluid(TreeNode):
                 phi_o_offset=phi_o_offset,
                 ions=ions,
                 embedder=self.embedder,
+                mask=mask,
                 lattice_grad=lattice_grad,
             )
         )

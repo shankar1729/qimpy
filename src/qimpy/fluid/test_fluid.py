@@ -20,7 +20,7 @@ from qimpy.io import (
 )
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
-from . import CavityFields, Fluid, Linear, Nonlinear, SaLSA
+from . import CavityFields, CavityMask, Fluid, Linear, Nonlinear, SaLSA, SlabMask
 from .variants import CANDLE, CANON, GLSSA13, LA12, SCCS, SGA13, SS17, SoftSphere
 from .variants._isodensity import (
     GLSSA13_LINEAR_PARAMS,
@@ -1335,3 +1335,353 @@ def test_fluid_stress(
     e_m, _ = eval_fn((eye3 - delta * strain) @ R0)
     dE_fd = (e_p - e_m) / (2.0 * delta)
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-4, atol=1e-7)
+
+
+def test_slab_mask_geometry(tmp_path: Path) -> None:
+    """Verify `SlabMask` coordinate mapping, wraparound, ion inheritance, and embedder."""
+    grid = _make_test_grid(shape=(8, 8, 16), periodic=(True, True, True))
+    z = grid.get_mesh("R")[..., 2] / grid.shape[2]
+
+    # Standard interior exclusion [0.25, 0.75] and inherited ions:
+    slab = SlabMask(axis=2, start=0.25, stop=0.75, sigma=0.2)
+    m_diel, m_ion = slab.get_masks(grid)
+    assert (m_diel is not None) and (m_ion is m_diel)
+    assert float(m_diel.data[z == 0.5].max()) < 1e-4
+    assert float(m_diel.data[z == 0.0].min()) > 1.0 - 1e-4
+
+    # Periodic wraparound interval [0.85, 0.15]:
+    slab_wrap = SlabMask(axis=2, start=0.85, stop=0.15, sigma=0.2)
+    m_wrap, _ = slab_wrap.get_masks(grid)
+    assert m_wrap is not None
+    assert float(m_wrap.data[z == 0.0].max()) < 1e-4
+    assert float(m_wrap.data[z == 0.5].min()) > 1.0 - 1e-4
+
+    # Separate ion bounds and explicit ion-mask disable (start_ion == stop_ion):
+    slab_sep = SlabMask(
+        axis=1, start=0.25, stop=0.75, start_ion=0.125, stop_ion=0.875, sigma=0.2
+    )
+    m_d, m_i = slab_sep.get_masks(grid)
+    y = grid.get_mesh("R")[..., 1] / grid.shape[1]
+    assert (m_d is not None) and (m_i is not None) and (m_i is not m_d)
+    assert float(m_i.data[y == 0.125].mean()) == pytest.approx(0.5, abs=1e-6)
+    slab_no_ion = SlabMask(axis=2, start=0.25, stop=0.75, start_ion=0.0, stop_ion=0.0)
+    m_d2, m_i2 = slab_no_ion.get_masks(grid)
+    assert (m_d2 is not None) and (m_i2 is not None)
+    assert torch.allclose(m_i2.data, torch.ones_like(m_i2.data))
+
+    # Validation checks:
+    with pytest.raises(ValueError):
+        SlabMask(axis=3, start=0.2, stop=0.6)
+    with pytest.raises(ValueError):
+        SlabMask(axis=2, start=0.2)
+    with pytest.raises(ValueError):
+        SlabMask(axis=2, start=0.2, stop=0.6, sigma=0.0)
+
+    # Embedded non-periodic slab mapping along axis 2 (both scale=2 and scale=3):
+    for scale in (2, 3):
+        lattice = Lattice(
+            system=dict(name="orthorhombic", a=8.0, b=8.0, c=12.0),
+            periodic=(True, True, False),
+            center=(0.5, 0.5, 0.5),
+        )
+        g_small = Grid(
+            lattice=lattice,
+            symmetries=Symmetries(lattice=lattice),
+            shape=(8, 8, 12),
+            group=(dist.group.WORLD if rc.n_procs > 1 else None),
+        )
+        coul = Coulomb(grid=g_small, embed=True, embed_scale=scale)
+        coul.initialize_kernels(fluid_mode=True)
+        assert coul.embedder is not None
+        g_large = coul.embedder.grid_large
+        slab_emb = SlabMask(axis=2, start=0.25, stop=0.75, sigma=0.3)
+        m_emb, _ = slab_emb.get_masks(g_large, coul.embedder)
+        assert m_emb is not None
+        z_large = g_large.get_mesh("R")[..., 2] / g_large.shape[2]
+        # iv_large = 0 maps to center = 0.5 (excluded); iv_large = half cell (0.5) is buffer (1.0):
+        assert float(m_emb.data[z_large == 0.0].max()) < 1e-4
+        assert float(m_emb.data[torch.isclose(z_large, torch.tensor(0.5))].min()) > (
+            1.0 - 1e-4
+        )
+
+    # Checkpoint round-trip of Fluid with SlabMask:
+    cp_file = str(tmp_path / "mask.h5")
+    if rc.n_procs > 1:
+        cp_file = rc.comm.bcast(cp_file, root=0)
+    coul_p = Coulomb(grid=grid)
+    f0 = Fluid(
+        grid=grid,
+        coulomb=coul_p,
+        solvent="H2O",
+        linear=dict(GLSSA13={}),
+        cavity_mask=dict(slab=dict(axis=2, start=0.2, stop=0.7, sigma=0.4)),
+    )
+    assert f0.cavity_mask.enabled and isinstance(f0.cavity_mask.mask, SlabMask)
+    with Checkpoint(cp_file, writable=True) as cp:
+        f0.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+    if rc.is_head:
+        assert Path(cp_file).exists()
+
+
+class _GaussianCustomMask:
+    """Example Python custom Mask leaving a cavity-free core near cell center."""
+
+    def get_masks(
+        self, grid: Grid, embedder: Any = None
+    ) -> tuple[FieldR | None, FieldR | None]:
+        bump = _make_gaussian_field(grid, peak=0.8, width=1.2).data[0]
+        return FieldR(grid, data=1.0 - bump), None
+
+
+_MASK_GRADIENT_CASES: list[
+    tuple[str, tuple[bool, bool, bool], dict[str, Any], Any, dict[str, Any], bool]
+] = [
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(slab=dict(axis=2, start=0.35, stop=0.65, sigma=0.6)),
+        dict(threshold=1e-12, n_iterations=500, GLSSA13={}, ions=_IONS_1M_NACL),
+        False,
+    ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(
+            slab=dict(
+                axis=2,
+                start=0.35,
+                stop=0.65,
+                start_ion=0.25,
+                stop_ion=0.75,
+                sigma=0.6,
+            )
+        ),
+        dict(threshold=1e-12, n_iterations=500, GLSSA13={}, ions=_IONS_1M_NACL),
+        False,
+    ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(
+            slab=dict(
+                axis=2,
+                start=0.35,
+                stop=0.65,
+                start_ion=0.0,
+                stop_ion=0.0,
+                sigma=0.6,
+            )
+        ),
+        dict(threshold=1e-12, n_iterations=500, GLSSA13={}, ions=_IONS_1M_NACL),
+        False,
+    ),
+    (
+        "linear",
+        (True, True, False),
+        dict(embed=True),
+        dict(slab=dict(axis=2, start=0.35, stop=0.65, sigma=0.6)),
+        dict(threshold=1e-12, n_iterations=500, GLSSA13={}, ions=_IONS_1M_NACL),
+        False,
+    ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        CavityMask(slab=SlabMask(axis=2, start=0.35, stop=0.65, sigma=0.6)),
+        dict(threshold=1e-12, n_iterations=1500, SoftSphere={}, ions=_IONS_1M_NACL),
+        True,
+    ),
+    (
+        "nonlinear",
+        (True, True, True),
+        {},
+        dict(
+            slab=dict(
+                axis=2,
+                start=0.35,
+                stop=0.65,
+                start_ion=0.25,
+                stop_ion=0.75,
+                sigma=0.4,
+            )
+        ),
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            SoftSphere={},
+            ions=_IONS_1M_NACL,
+        ),
+        True,
+    ),
+    (
+        "nonlinear",
+        (True, True, True),
+        {},
+        dict(slab=dict(axis=2, start=0.35, stop=0.65, sigma=0.4)),
+        dict(
+            energy_threshold=1e-13,
+            grad_threshold=1e-7,
+            n_iterations=300,
+            CANON=dict(ion_spacing=0.5, cavity_pressure=-1e-5),
+            ions=_IONS_1M_NACL,
+        ),
+        False,
+    ),
+    (
+        "salsa",
+        (True, True, True),
+        {},
+        dict(slab=dict(axis=2, start=0.35, stop=0.65, sigma=0.4)),
+        dict(threshold=1e-12, l_max=2, ions=_IONS_1M_NACL),
+        False,
+    ),
+    (
+        "linear",
+        (True, True, True),
+        {},
+        dict(custom=_GaussianCustomMask()),
+        dict(threshold=1e-12, GLSSA13={}, ions=_IONS_1M_NACL),
+        False,
+    ),
+]
+_MASK_GRADIENT_IDS = [
+    "linear-GLSSA13-inherited",
+    "linear-GLSSA13-sep-ions",
+    "linear-GLSSA13-no-ion-mask",
+    "linear-GLSSA13-slab-embed",
+    "linear-SoftSphere-forces",
+    "nonlinear-SoftSphere-sep-ions-forces",
+    "nonlinear-CANON-ionspacing",
+    "salsa-slab",
+    "linear-custom-mask",
+]
+
+
+@pytest.mark.parametrize(
+    (
+        "model_key",
+        "periodic",
+        "coulomb_kwargs",
+        "mask_arg",
+        "model_kwargs",
+        "check_forces",
+    ),
+    _MASK_GRADIENT_CASES,
+    ids=_MASK_GRADIENT_IDS,
+)
+def test_fluid_mask_gradients(
+    model_key: str,
+    periodic: tuple[bool, bool, bool],
+    coulomb_kwargs: dict[str, Any],
+    mask_arg: Any,
+    model_kwargs: dict[str, Any],
+    check_forces: bool,
+) -> None:
+    """Verify FD density/charge/ionic gradients with `CavityMask` across fluid models."""
+    grid = _make_test_grid(shape=(16, 16, 16), periodic=periodic)
+    coulomb = Coulomb(grid=grid, **coulomb_kwargs)
+    fluid = Fluid(
+        grid=grid,
+        coulomb=coulomb,
+        solvent="H2O",
+        cavity_mask=mask_arg,
+        **{model_key: model_kwargs},
+    )
+    assert fluid.cavity_mask.enabled
+    n, rho_tilde, dn, drho_tilde = _make_solute_fields(grid)
+    rho_tilde = rho_tilde + ~(_make_gaussian_field(grid, peak=0.1, width=0.9)[0])
+    need_sigma = fluid.model.need_sigma
+    sigma = (
+        FieldR(
+            grid,
+            data=FieldR(grid, data=n.data[0])
+            .gradient(zero_nyquist=True)
+            .data.square()
+            .sum(dim=0),
+        )
+        if need_sigma
+        else None
+    )
+    dsigma = FieldR(grid, data=_make_gaussian_field(grid, peak=1e-5, width=1.6).data[0])
+
+    pos0 = torch.tensor([[0.48, 0.51, 0.49]], dtype=torch.double, device=rc.device)
+    dpos = torch.tensor([[0.1, -0.08, 0.12]], dtype=torch.double, device=rc.device)
+    ions = (
+        _MockIons(
+            n_ions=1,
+            positions=pos0.clone(),
+            symbols=["O"],
+            pseudopotentials=[_MockPS(atomic_number=8, Z_nuc=8.0, Z=6.0)],
+            slices=[slice(0, 1)],
+            Z=torch.tensor([8.0], dtype=torch.double, device=rc.device),
+        )
+        if check_forces
+        else None
+    )
+
+    def eval_fluid(
+        cur_x: FieldR,
+        cur_rho_tilde: FieldH,
+        cur_pos: torch.Tensor | None = None,
+        *,
+        need_grad: bool = False,
+    ) -> float:
+        cur_n = n if need_sigma else cur_x
+        cur_sigma = cur_x if need_sigma else None
+        cur_n.requires_grad_(need_grad and (not need_sigma), clear=True)
+        if cur_sigma is not None:
+            cur_sigma.requires_grad_(need_grad, clear=True)
+        cur_rho_tilde.requires_grad_(need_grad, clear=True)
+        if ions is not None:
+            assert cur_pos is not None
+            ions.positions = cur_pos.clone()
+            ions.positions.requires_grad_(need_grad)
+            ions.positions.grad = (
+                torch.zeros_like(ions.positions) if need_grad else None
+            )
+        fluid.update(cur_n, cur_rho_tilde, phi_o_offset=0.1, ions=ions, sigma=cur_sigma)
+        return float(fluid.model.energy)
+
+    x0 = sigma if need_sigma else n
+    dx = dsigma if need_sigma else dn
+    assert x0 is not None
+    eval_fluid(x0, rho_tilde, pos0, need_grad=True)
+    dE_analytic = ((x0.grad ^ dx) + (rho_tilde.grad ^ drho_tilde)).item()
+    delta = 1e-6
+    dE_fd = (
+        eval_fluid(x0 + delta * dx, rho_tilde + delta * drho_tilde, pos0)
+        - eval_fluid(x0 - delta * dx, rho_tilde - delta * drho_tilde, pos0)
+    ) / (2.0 * delta)
+    assert np.isclose(dE_analytic, dE_fd, rtol=1e-4, atol=1e-9)
+
+    if check_forces:
+        eval_fluid(x0, rho_tilde, pos0, need_grad=True)
+        assert (ions is not None) and (ions.positions.grad is not None)
+        dE_pos_analytic = float((ions.positions.grad * dpos).sum().item())
+        dE_pos_fd = (
+            eval_fluid(x0, rho_tilde, pos0 + delta * dpos)
+            - eval_fluid(x0, rho_tilde, pos0 - delta * dpos)
+        ) / (2.0 * delta)
+        assert np.isclose(dE_pos_analytic, dE_pos_fd, rtol=1e-4, atol=1e-9)
+
+
+def test_salsa_rejects_separate_ion_mask() -> None:
+    """Verify SaLSA raises an informative error if ion mask differs from diel mask."""
+    grid = _make_test_grid(shape=(12, 12, 12))
+    coulomb = Coulomb(grid=grid)
+    fluid = Fluid(
+        grid=grid,
+        coulomb=coulomb,
+        solvent="H2O",
+        cavity_mask=dict(
+            slab=dict(axis=2, start=0.3, stop=0.7, start_ion=0.2, stop_ion=0.8)
+        ),
+        salsa=dict(l_max=1, ions=_IONS_1M_NACL),
+    )
+    n, rho_tilde, _, _ = _make_solute_fields(grid)
+    with pytest.raises(ValueError, match="ionic mask"):
+        fluid.update(n, rho_tilde, phi_o_offset=0.0)
