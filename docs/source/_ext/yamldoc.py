@@ -1,6 +1,7 @@
 from __future__ import annotations
 from sphinx.application import Sphinx
 from sphinx.util.docutils import SphinxDirective
+from docutils.parsers.rst import directives
 from docutils.statemachine import ViewList
 from docutils import nodes
 from typing import get_type_hints, get_args, get_origin, NamedTuple, Sequence
@@ -149,10 +150,48 @@ class ClassInputDoc:
                     fp.write("\n\n")
 
     @lru_cache
-    def get_yaml_template(self, linkprefix="") -> list[str]:
+    def get_yaml_template(
+        self, linkprefix: str = "", max_depth: int | None = None
+    ) -> list[str]:
         """Return lines of a yaml template based on parameters.
-        Recursively includes templates of component classes within."""
-        result = []
+        Recursively includes templates of component classes within up to
+        `max_depth` levels (if specified), expanding each repeated component
+        class only on its first occurrence."""
+        result = self._get_yaml_template_lines(
+            linkprefix=linkprefix,
+            max_depth=max_depth,
+            depth=1,
+            expanded_paths={self.path},
+        )
+
+        # Pad to align comments:
+        # --- determine printed start locations of each comment:
+        i_comment = []  # comment start in marked-up text
+        i_comment_printed = []  # comment start in printed text
+        for line in result:
+            pos = line.find("  :yamlcomment:")
+            i_comment.append(pos)
+            i_comment_printed.append(printed_length(line[:pos]) if pos >= 0 else 0)
+        # --- determine common location at which they should start:
+        comment_start = max(i_comment_printed, default=0)
+        # --- insert padding:
+        for i_line, line in enumerate(result):
+            padloc = i_comment[i_line]  # location to insert padding at
+            if padloc >= 0:
+                padlen = comment_start - i_comment_printed[i_line]  # pad length
+                result[i_line] = line[:padloc] + (" " * padlen) + line[padloc:]
+        return result
+
+    def _get_yaml_template_lines(
+        self,
+        linkprefix: str,
+        max_depth: int | None,
+        depth: int,
+        expanded_paths: set[str],
+    ) -> list[str]:
+        """Build unpadded YAML template lines recursively."""
+        result: list[str] = []
+        pad = "  "
         for param in self.params:
             name = f":yamlparam:`{linkprefix}{self.path}:{param.name}`"
             value = (
@@ -164,26 +203,29 @@ class ClassInputDoc:
             result.append(f"{name}:{value}{comment}")
             # Recur down to components:
             if param.classdoc is not None:
-                pad = "  "
-                for line in param.classdoc.get_yaml_template():
-                    result.append(pad + line)  # indent component template
+                if param.classdoc.params:
+                    if param.classdoc.path in expanded_paths:
+                        result.append(
+                            f"{pad}:doc:`... </yamldoc/{param.classdoc.path}>`"
+                            f"  :yamlcomment:`# See {param.classdoc.cls.__qualname__}"
+                            " (expanded above)`"
+                        )
+                    elif (max_depth is not None) and (depth >= max_depth):
+                        result.append(
+                            f"{pad}:doc:`... </yamldoc/{param.classdoc.path}>`"
+                            f"  :yamlcomment:`# See {param.classdoc.cls.__qualname__}`"
+                        )
+                    else:
+                        expanded_paths.add(param.classdoc.path)
+                        for line in param.classdoc._get_yaml_template_lines(
+                            linkprefix="",
+                            max_depth=max_depth,
+                            depth=depth + 1,
+                            expanded_paths=expanded_paths,
+                        ):
+                            result.append((pad + line) if line else "")
                 if result[-1].strip():  # If last line not empty:
-                    result.append(pad)  # Add an empty line as separator
-
-        # Pad to align comments:
-        # --- determine printed start locations of each comment:
-        i_comment = []  # comment start in marked-up text
-        i_comment_printed = []  # comment start in printed text
-        for line in result:
-            i_comment.append(line.find("  :yamlcomment:"))
-            i_comment_printed.append(printed_length(line[: i_comment[-1]]))
-        # --- determine common location at which they should start:
-        comment_start = max(i_comment_printed) if i_comment_printed else 0
-        # --- insert padding:
-        for i_line, line in enumerate(result):
-            padloc = i_comment[i_line]  # location to insert padding at
-            padlen = comment_start - i_comment_printed[i_line]  # pad length
-            result[i_line] = line[:padloc] + (" " * padlen) + line[padloc:]
+                    result.append("")  # Add an empty line as separator
         return result
 
 
@@ -194,19 +236,73 @@ class YamlDocDirective(SphinxDirective):
     repeat that content at the source location."""
 
     has_content = True
+    option_spec = {
+        "maxdepth": directives.nonnegative_int,
+    }
 
-    def run(self) -> list:
-        class_path = self.content[0]
-        classdoc: ClassInputDoc = self.env.yamldoc_classdocs[class_path]
-
-        # Read pre-created ReST for this class into a view list:
+    def _parse_yaml_block(
+        self, lines: list[str], container_classes: list[str]
+    ) -> nodes.container:
+        """Parse YAML template lines into a docutils container node."""
         viewlist = ViewList()
         viewlist.append(".. parsed-literal::", "memory.rst", 0)
         viewlist.append("", "memory.rst", 1)
-        for i_line, line in enumerate(classdoc.get_yaml_template()):
+        for i_line, line in enumerate(lines):
             viewlist.append("   " + line, "memory.rst", i_line + 2)
+        container = nodes.container(classes=container_classes)
+        self.state.nested_parse(viewlist, 0, container)
+        return container
+
+    def run(self) -> list:
+        class_path = self.content[0].strip()
+        classdoc: ClassInputDoc = self.env.yamldoc_classdocs[class_path]
+
+        max_depth: int | None = self.options.get("maxdepth", 2)
+        if max_depth == 0:
+            max_depth = None
+
+        full_lines = classdoc.get_yaml_template(max_depth=None)
+        compact_lines = (
+            classdoc.get_yaml_template(max_depth=max_depth)
+            if (max_depth is not None)
+            else None
+        )
+
+        output_nodes: list[nodes.Node] = []
+        if (
+            (compact_lines is not None)
+            and (compact_lines != full_lines)
+            and (self.env.app.builder.format == "html")
+        ):
+            toggle_id = f"yamldoc-toggle-{self.env.new_serialno('yamldoc')}"
+            toolbar_html = (
+                f'<input type="checkbox" id="{toggle_id}"'
+                ' class="yamldoc-toggle-checkbox">\n'
+                '<div class="yamldoc-toolbar">\n'
+                '  <span class="yamldoc-status yamldoc-status-compact">'
+                f"Showing depth &le; {max_depth} "
+                "(click any setting or <code>...</code> for details)</span>\n"
+                '  <span class="yamldoc-status yamldoc-status-full">'
+                "Showing full depth "
+                "(repeated components collapsed to <code>...</code>)</span>\n"
+                f'  <label for="{toggle_id}" class="yamldoc-toggle-btn">\n'
+                '    <span class="yamldoc-btn-expand">Show full depth</span>\n'
+                '    <span class="yamldoc-btn-collapse">'
+                f"Show compact view (depth &le; {max_depth})</span>\n"
+                "  </label>\n"
+                "</div>"
+            )
+            wrapper = nodes.container(classes=["yamldoc-wrapper"])
+            wrapper += nodes.raw("", toolbar_html, format="html")
+            wrapper += self._parse_yaml_block(compact_lines, ["yamldoc-compact"])
+            wrapper += self._parse_yaml_block(full_lines, ["yamldoc-full"])
+            output_nodes.append(wrapper)
+        else:
+            lines = compact_lines if (compact_lines is not None) else full_lines
+            output_nodes.append(self._parse_yaml_block(lines, ["yamldoc-block"]))
 
         # Add TOC to include root class:
+        toc_viewlist = ViewList()
         toclines = (
             f"\nComponent classes:\n\n"
             f".. toctree::\n"
@@ -214,12 +310,11 @@ class YamlDocDirective(SphinxDirective):
             f"    {classdoc.cls.__qualname__} </yamldoc/{class_path}>\n"
         )
         for line in toclines.split("\n"):
-            viewlist.append(line, "memory.rst", len(viewlist))
-
-        # Parse:
-        node = nodes.paragraph()
-        self.state.nested_parse(viewlist, 0, node)
-        return [node]
+            toc_viewlist.append(line, "memory.rst", len(toc_viewlist))
+        toc_container = nodes.Element()
+        self.state.nested_parse(toc_viewlist, 0, toc_container)
+        output_nodes.extend(toc_container.children)
+        return output_nodes
 
 
 def create_yamldoc_rst_files(app: Sphinx) -> None:
@@ -399,12 +494,12 @@ def yaml_remove_split(docstr: str) -> tuple[str, str]:
 
 
 def printed_length(text: str) -> int:
-    """Get printed length of `text` accounting for yamltags."""
+    """Get printed length of `text` accounting for yamltags and doc roles."""
     length = len(text)
-    for key in (":yamlparam:", ":yamlkey:", ":yamltype:", ":yamlcomment:"):
+    for key in (":yamlparam:", ":yamlkey:", ":yamltype:", ":yamlcomment:", ":doc:"):
         i_start = text.find(key)
         while i_start >= 0:
-            i_key_stop = i_start + len(key) + 1  # end of :yaml*:`
+            i_key_stop = i_start + len(key) + 1  # end of :key:`
             i_stop = text.find("`", i_key_stop) + 1  # end of content after it
             length -= len(key) + 2  # key and backticks not printed
             if key == ":yamlparam:":
@@ -412,6 +507,11 @@ def printed_length(text: str) -> int:
                 content = text[i_key_stop : (i_stop - 1)]  # just the content
                 docname, paramname = content.split(":")
                 length -= len(docname) + 1  # docname and : not printed
+            elif key == ":doc:":
+                # Account for optional " <target>" portion not printed:
+                content = text[i_key_stop : (i_stop - 1)]
+                if content.endswith(">") and (" <" in content):
+                    length -= len(content) - content.rfind(" <")
             # Search for more of the same key:
             i_start = text.find(key, i_stop)
     return length

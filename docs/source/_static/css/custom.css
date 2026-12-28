@@ -22,3 +22,62 @@
 .yamlcomment {
     color: grey;
 }
+
+.yamldoc-wrapper {
+    position: relative;
+}
+
+.yamldoc-toggle-checkbox {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.yamldoc-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5em;
+    margin-bottom: 0.5em;
+}
+
+.yamldoc-status {
+    font-size: 0.9em;
+    color: #555;
+}
+
+.yamldoc-toggle-btn {
+    display: inline-block;
+    padding: 0.3em 0.8em;
+    font-size: 0.85em;
+    font-weight: 600;
+    color: #2980b9;
+    background-color: #f3f6f8;
+    border: 1px solid #c9d4dc;
+    border-radius: 3px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.yamldoc-toggle-btn:hover {
+    background-color: #e6eef4;
+    border-color: #2980b9;
+}
+
+.yamldoc-toggle-checkbox:focus-visible + .yamldoc-toolbar .yamldoc-toggle-btn {
+    outline: 2px solid #2980b9;
+    outline-offset: 2px;
+}
+
+.yamldoc-toggle-checkbox:not(:checked) ~ .yamldoc-full,
+.yamldoc-toggle-checkbox:not(:checked) ~ .yamldoc-toolbar .yamldoc-status-full,
+.yamldoc-toggle-checkbox:not(:checked) ~ .yamldoc-toolbar .yamldoc-btn-collapse {
+    display: none;
+}
+
+.yamldoc-toggle-checkbox:checked ~ .yamldoc-compact,
+.yamldoc-toggle-checkbox:checked ~ .yamldoc-toolbar .yamldoc-status-compact,
+.yamldoc-toggle-checkbox:checked ~ .yamldoc-toolbar .yamldoc-btn-expand {
+    display: none;
+}

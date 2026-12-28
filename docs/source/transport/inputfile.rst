@@ -14,3 +14,4 @@ can be used at any level to effectively load another YAML file
 into that level of the heirarchy.
 
 .. yamldoc:: qimpy.transport.Transport
+   :maxdepth: 2
