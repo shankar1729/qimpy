@@ -8,7 +8,7 @@ import torch
 
 from qimpy import Energy, TreeNode, rc
 from qimpy.grid import FieldH, FieldR, Grid
-from qimpy.io import CheckpointPath, InvalidInputException
+from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException
 from .._cavity import CavityFields
 from .._nonlocal import (
     convolve_stress,
@@ -123,6 +123,19 @@ class CANON(TreeNode):
         self._shape_ion = None
         self._rho_tilde = None
         self._kernels = None
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["eta_w_diel"] = self.eta_w_diel
+        attrs["cavity_tension"] = self.cavity_tension
+        attrs["phi_cavity"] = self.phi_cavity
+        attrs["R_vdw"] = self.R_vdw
+        attrs["cavity_pressure"] = self.cavity_pressure
+        attrs["ion_spacing"] = self.ion_spacing
+        attrs["zero_nyquist"] = self.zero_nyquist
+        return list(attrs.keys())
 
     @property
     def shape_ion(self) -> FieldR:

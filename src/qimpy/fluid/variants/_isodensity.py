@@ -6,7 +6,7 @@ import torch
 import numpy as np
 
 from qimpy import TreeNode, Energy, rc
-from qimpy.io import CheckpointPath, InvalidInputException, Unit
+from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException, Unit
 from qimpy.grid import FieldR
 from .._cavity import CavityFields
 from .._nonlocal import vector_field_stress
@@ -74,6 +74,14 @@ class LA12(TreeNode):
     def update_energy(self, energy: Energy, fields: CavityFields) -> None:
         pass  # purely electrostatic model
 
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["nc"] = self.nc
+        attrs["sigma"] = self.sigma
+        return list(attrs.keys())
+
 
 class LA12_Params(NamedTuple):
     """Parameters for the LA12 model"""
@@ -133,7 +141,7 @@ class GLSSA13(TreeNode):
             dict(nc=nc, sigma=sigma, cavity_tension=cavity_tension),
             self,
         )
-        self.zero_nyquist = zero_nyquist
+        self.zero_nyquist = bool(zero_nyquist)
 
     @staticmethod
     def _get_params(linear: bool) -> dict[str, "GLSSA13_Params"]:
@@ -153,6 +161,16 @@ class GLSSA13(TreeNode):
             zero_nyquist=self.zero_nyquist,
             lattice_grad=fields.lattice_grad,
         )
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["nc"] = self.nc
+        attrs["sigma"] = self.sigma
+        attrs["cavity_tension"] = self.cavity_tension
+        attrs["zero_nyquist"] = self.zero_nyquist
+        return list(attrs.keys())
 
 
 class SS17(GLSSA13):
@@ -295,9 +313,23 @@ class SCCS(TreeNode):
             ),
             self,
         )
+        self.parameterization = str(parameterization)
         self.rho_delta = float(rho_delta)
-        self.zero_nyquist = zero_nyquist
+        self.zero_nyquist = bool(zero_nyquist)
         self.epsilon_0 = float(epsilon_0)
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["parameterization"] = self.parameterization
+        attrs["rho_min"] = self.rho_min
+        attrs["rho_max"] = self.rho_max
+        attrs["rho_delta"] = self.rho_delta
+        attrs["cavity_tension"] = self.cavity_tension
+        attrs["cavity_pressure"] = self.cavity_pressure
+        attrs["zero_nyquist"] = self.zero_nyquist
+        return list(attrs.keys())
 
     def _eval_shape(
         self, rho: torch.Tensor, *, need_grad: bool = False

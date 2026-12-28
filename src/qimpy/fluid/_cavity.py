@@ -7,8 +7,8 @@ from typing import Protocol
 import torch
 
 import qimpy
-from qimpy import Energy, TreeNode
-from qimpy.grid import Embedder, FieldH, FieldR
+from qimpy import Energy, TreeNode, log
+from qimpy.grid import Embedder, FieldH, FieldR, Grid
 from qimpy.grid.coulomb import Coulomb
 from qimpy.io import CheckpointPath
 from ._mask import Mask, MaskedCavity
@@ -98,3 +98,27 @@ def update_variant_energy(
     finally:
         if masked.active:
             variant.shape = masked.raw_shape
+
+
+def save_fluid_state(phi_tilde: FieldH, cp_path: CheckpointPath) -> list[str]:
+    """Write real-space fluid electrostatic potential `phi` to `cp_path`."""
+    (~phi_tilde).write(cp_path.relative("phi"))
+    return ["phi"]
+
+
+def load_fluid_state(grid: Grid, cp_path: CheckpointPath) -> FieldH | None:
+    """Read fluid potential `phi` from `cp_path` onto `grid` if shapes match."""
+    cp_phi = cp_path.relative("phi")
+    checkpoint, path = cp_phi
+    if (checkpoint is None) or (path not in checkpoint):
+        return None
+    dset_shape = tuple(checkpoint[path].shape)
+    if dset_shape != tuple(grid.shape):
+        log.info(
+            f"  Skipping fluid phi checkpoint: shape {dset_shape} "
+            f"!= grid shape {tuple(grid.shape)}"
+        )
+        return None
+    phi_r = FieldR(grid)
+    phi_r.read(cp_phi)
+    return ~phi_r

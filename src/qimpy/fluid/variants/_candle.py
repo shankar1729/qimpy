@@ -8,7 +8,7 @@ import torch
 
 from qimpy import Energy, TreeNode, rc
 from qimpy.grid import FieldH, FieldR, Grid
-from qimpy.io import CheckpointPath
+from qimpy.io import CheckpointContext, CheckpointPath
 from .._cavity import CavityFields
 from .._solvent_properties import (
     CAVITATION_PROPERTIES,
@@ -134,6 +134,22 @@ class CANDLE(TreeNode):
         self.zero_nyquist = zero_nyquist
         self.sigma_vdw = _compute_sigma_vdw(self.Z_tot, self.R_vdw, self.nc)
         self._kernels = None
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["nc"] = self.nc
+        attrs["sigma"] = self.sigma
+        attrs["eta_w_diel"] = self.eta_w_diel
+        attrs["p_cavity"] = self.p_cavity
+        attrs["Z_tot"] = self.Z_tot
+        attrs["sqrt_c6_eff"] = self.sqrt_c6_eff
+        attrs["N_bulk"] = self.N_bulk
+        attrs["R_vdw"] = self.R_vdw
+        attrs["P_vap"] = self.P_vap
+        attrs["sigma_bulk"] = self.sigma_bulk
+        return list(attrs.keys())
 
     def _get_kernels(self, grid: Grid) -> _CandleKernels:
         """Return cached G-space kernels and derivatives on `grid`."""

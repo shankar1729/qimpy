@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections.abc import Sequence
+import json
 import math
 from typing import NamedTuple
 
@@ -9,7 +10,7 @@ import torch
 
 from qimpy import Energy, TreeNode
 from qimpy.grid import FieldH, FieldR, Grid
-from qimpy.io import CheckpointPath, InvalidInputException
+from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException
 from .._cavity import CavityFields
 from .._nonlocal import (
     ball_expansion_kernel,
@@ -72,7 +73,7 @@ class SGA13(TreeNode):
         R_vdw: float | None = None,
         P_vap: float | None = None,
         sigma_bulk: float | None = None,
-        sites: Sequence[tuple[int, Sequence[float]]] | None = None,
+        sites: Sequence[tuple[int, Sequence[float]]] | str | None = None,
         T: float = DEFAULT_TEMPERATURE,
         zero_nyquist: bool = True,
         solvent: str = "",
@@ -112,6 +113,8 @@ class SGA13(TreeNode):
             dict(vdw_scale=vdw_scale, R_es=R_es),
             self,
         )
+        if isinstance(sites, str):
+            sites = json.loads(sites)
         if sites is None:
             sites = (
                 [
@@ -158,6 +161,22 @@ class SGA13(TreeNode):
 
         self._rex = (self.R_vdw - self.R_es, self.R_vdw)
         self._kernels = None
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["nc"] = self.nc
+        attrs["sigma"] = self.sigma
+        attrs["vdw_scale"] = self.vdw_scale
+        attrs["R_es"] = self.R_es
+        attrs["N_bulk"] = self.N_bulk
+        attrs["R_vdw"] = self.R_vdw
+        attrs["P_vap"] = self.P_vap
+        attrs["sigma_bulk"] = self.sigma_bulk
+        attrs["zero_nyquist"] = self.zero_nyquist
+        attrs["sites"] = json.dumps(self.sites)
+        return list(attrs.keys())
 
     def _get_kernels(self, grid: Grid) -> _SGA13Kernels:
         """Return cached G-space kernels and derivatives on `grid`."""

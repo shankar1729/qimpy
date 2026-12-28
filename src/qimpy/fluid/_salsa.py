@@ -11,11 +11,11 @@ from qimpy import Energy, log, rc
 from qimpy.algorithms import LinearSolve
 from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.grid.coulomb import Coulomb
-from qimpy.io import CheckpointPath, InvalidInputException
+from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException
 from qimpy.math import RadialFunction, quintic_spline, special, spherical_harmonics
 from qimpy.math.quintic_spline import Interpolator
 from qimpy.profiler import stopwatch
-from ._cavity import CavityFields
+from ._cavity import CavityFields, load_fluid_state, save_fluid_state
 from ._mask import apply_cavity_mask
 from ._nonlocal import (
     IonSFCache,
@@ -108,7 +108,7 @@ class SaLSA(LinearSolve[FieldH]):
         P_vap: float | None = None,
         sigma_bulk: float | None = None,
         T: float = DEFAULT_TEMPERATURE,
-        ions: Mapping[str, Any] | None = None,
+        ions: Mapping[str, Any] | str | None = None,
         solvent: str = "",
         zero_nyquist: bool = True,
         verbose: bool = False,
@@ -222,7 +222,41 @@ class SaLSA(LinearSolve[FieldH]):
         self._cavity = variants.LA12(nc=self.nc, sigma=self.sigma)
         self._Gmax_radial = -1.0
         self.energy = Energy(name="Afluid")
+        self._phi_loaded = False
         self.set_grid(grid)
+        if (
+            checkpoint_in
+            and hasattr(coulomb, "kernel")
+            and all(grid.lattice.periodic)
+            and (not coulomb.embed)
+        ):
+            self.load_state(checkpoint_in)
+
+    def load_state(self, cp_path: CheckpointPath) -> None:
+        """Load saved fluid electrostatic potential `phi` from `cp_path`."""
+        if (phi_tilde := load_fluid_state(self.grid, cp_path)) is not None:
+            self.phi_tilde = phi_tilde
+            self._phi_loaded = True
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["n_iterations"] = self.n_iterations
+        attrs["threshold"] = self.threshold
+        attrs["l_max"] = self.l_max
+        attrs["nc"] = self.nc
+        attrs["sigma"] = self.sigma
+        attrs["vdw_scale"] = self.vdw_scale
+        attrs["epsilon_0"] = self.epsilon_0
+        attrs["epsilon_inf"] = self.epsilon_inf
+        attrs["N_bulk"] = self.N_bulk
+        attrs["R_vdw"] = self.R_vdw
+        attrs["P_vap"] = self.P_vap
+        attrs["sigma_bulk"] = self.sigma_bulk
+        attrs["zero_nyquist"] = self.zero_nyquist
+        attrs["verbose"] = bool(self.name)
+        return list(attrs.keys()) + save_fluid_state(self.phi_tilde, cp_path)
 
     def _init_radial_kernels(self, Gmax: float) -> None:
         """Tabulate 1D site kernels, SVD multipole response modes, and preconditioner."""

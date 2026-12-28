@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections.abc import Mapping
+import json
 import math
 from typing import NamedTuple
 
@@ -12,7 +13,7 @@ import torch.distributed as dist
 import qimpy
 from qimpy import Energy, TreeNode, rc
 from qimpy.grid import FieldR, Grid
-from qimpy.io import CheckpointPath, InvalidInputException, Unit
+from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException, Unit
 from qimpy.io._unit import UnitOrFloat
 from qimpy.lattice import Lattice
 from .._cavity import CavityFields
@@ -54,7 +55,7 @@ class SoftSphere(TreeNode):
         cavity_scale: float | None = None,
         cavity_pressure: float = 0.0,
         ion_spacing: float = 0.0,
-        radii: Mapping[str, UnitOrFloat] | None = None,
+        radii: Mapping[str, UnitOrFloat] | str | None = None,
         zero_nyquist: bool = True,
         solvent: str = "",
         linear: bool = True,
@@ -107,6 +108,8 @@ class SoftSphere(TreeNode):
             )
 
         self.radii = {}
+        if isinstance(radii, str):
+            radii = json.loads(radii)
         if radii is not None:
             for sym, val in radii.items():
                 r_val = float(val)
@@ -119,6 +122,20 @@ class SoftSphere(TreeNode):
         self._shape_ion = None
         self._cache = None
         self._grad_cache = None
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["sigma"] = self.sigma
+        attrs["cavity_tension"] = self.cavity_tension
+        attrs["cavity_scale"] = self.cavity_scale
+        attrs["cavity_pressure"] = self.cavity_pressure
+        attrs["ion_spacing"] = self.ion_spacing
+        attrs["zero_nyquist"] = self.zero_nyquist
+        if self.radii:
+            attrs["radii"] = json.dumps(self.radii)
+        return list(attrs.keys())
 
     @property
     def shape_ion(self) -> FieldR:

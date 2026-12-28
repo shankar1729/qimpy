@@ -7,12 +7,19 @@ import numpy as np
 import torch
 
 from qimpy import log, Energy, TreeNode, rc
-from qimpy.io import CheckpointPath
+from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.algorithms import LinearSolve
 from qimpy.grid import Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from qimpy.profiler import stopwatch
-from ._cavity import CavityFields, Variant, init_variant, update_variant_energy
+from ._cavity import (
+    CavityFields,
+    Variant,
+    init_variant,
+    load_fluid_state,
+    save_fluid_state,
+    update_variant_energy,
+)
 from ._mask import apply_cavity_mask
 from ._nonlocal import vector_field_stress
 from ._solvent_properties import (
@@ -58,7 +65,7 @@ class Linear(LinearSolve[FieldH]):
         threshold: float = 1e-10,
         epsilon_0: float | None = None,
         T: float = DEFAULT_TEMPERATURE,
-        ions: Mapping[str, Any] | None = None,
+        ions: Mapping[str, Any] | str | None = None,
         solvent: str = "",
         GLSSA13: dict | variants.GLSSA13 | None = None,
         SS17: dict | variants.SS17 | None = None,
@@ -109,8 +116,8 @@ class Linear(LinearSolve[FieldH]):
         super().__init__(
             checkpoint_in=checkpoint_in,
             group=grid.group,
-            n_iterations=n_iterations,
-            threshold=threshold,
+            n_iterations=int(n_iterations),
+            threshold=float(threshold),
             name=("  Fluid" if verbose else ""),
         )
         self.grid = grid
@@ -119,6 +126,7 @@ class Linear(LinearSolve[FieldH]):
         set_component_properties(
             solvent, DIELECTRIC_PROPERTIES, dict(epsilon_0=epsilon_0), self
         )
+        self.epsilon_0 = float(self.epsilon_0)
         self.ions = resolve_ions(ions)
         self.kappa_sq = calc_kappa_sq(self.ions, self.T)
         self.screening_length = (
@@ -151,9 +159,35 @@ class Linear(LinearSolve[FieldH]):
                 "SGA13", variants.SGA13, SGA13, solvent=solvent, T=self.T
             ),
         )
-        self.zero_nyquist = zero_nyquist
+        self.zero_nyquist = bool(zero_nyquist)
+        self.verbose = bool(verbose)
         self.energy = Energy(name="Afluid")
+        self._phi_loaded = False
         self.set_grid(grid)
+        if (
+            checkpoint_in
+            and hasattr(coulomb, "kernel")
+            and all(grid.lattice.periodic)
+            and (not coulomb.embed)
+        ):
+            self.load_state(checkpoint_in)
+
+    def load_state(self, cp_path: CheckpointPath) -> None:
+        """Load saved fluid electrostatic potential `phi` from `cp_path`."""
+        if (phi_tilde := load_fluid_state(self.grid, cp_path)) is not None:
+            self.phi_tilde = phi_tilde
+            self._phi_loaded = True
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["n_iterations"] = self.n_iterations
+        attrs["threshold"] = self.threshold
+        attrs["epsilon_0"] = self.epsilon_0
+        attrs["zero_nyquist"] = self.zero_nyquist
+        attrs["verbose"] = self.verbose
+        return list(attrs.keys()) + save_fluid_state(self.phi_tilde, cp_path)
 
     @property
     def need_sigma(self) -> bool:

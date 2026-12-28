@@ -1,5 +1,6 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
 import math
 from typing import Any, NamedTuple
 
@@ -224,15 +225,27 @@ def _resolve_single_ion(
     return ion
 
 
+def serialize_ions(ions: Sequence[FluidIon]) -> str:
+    """Serialize resolved `FluidIon` list as JSON for checkpoint attributes."""
+    return json.dumps(
+        {
+            ion.name: {"concentration": ion.concentration, "Z": ion.Z, "Rhs": ion.Rhs}
+            for ion in ions
+        }
+    )
+
+
 def resolve_ions(
-    ions: Mapping[str, UnitOrFloat | Mapping[str, Any] | FluidIon] | None,
+    ions: Mapping[str, UnitOrFloat | Mapping[str, Any] | FluidIon] | str | None,
 ) -> list[FluidIon]:
-    """Resolve ion mapping into validated, charge-neutral `FluidIon` entries.
+    """Resolve ion mapping (or JSON string from checkpoint) into `FluidIon` entries.
 
     Each value in `ions` may be a scalar/`Unit` concentration (loading defaults
     from `ION_PROPERTIES`), a parameter dict with `concentration` and optional
     `Z`/`Rhs` overrides, or a `FluidIon` instance.
     """
+    if isinstance(ions, str):
+        ions = json.loads(ions)
     if not ions:
         return []
 

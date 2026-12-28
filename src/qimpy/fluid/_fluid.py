@@ -6,7 +6,7 @@ import torch
 
 import qimpy
 from qimpy import TreeNode, Energy, rc
-from qimpy.io import CheckpointPath
+from qimpy.io import CheckpointContext, CheckpointPath
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from ._cavity import CavityFields
@@ -14,7 +14,7 @@ from ._mask import CavityMask
 from ._linear import Linear
 from ._nonlinear import Nonlinear
 from ._salsa import SaLSA
-from ._solvent_properties import DEFAULT_TEMPERATURE
+from ._solvent_properties import DEFAULT_TEMPERATURE, resolve_ions, serialize_ions
 
 
 class Model(Protocol):
@@ -54,7 +54,7 @@ class Fluid(TreeNode):
         checkpoint_in: CheckpointPath = CheckpointPath(),
         solvent: str = "",
         T: float = DEFAULT_TEMPERATURE,
-        ions: Mapping[str, Any] | None = None,
+        ions: Mapping[str, Any] | str | None = None,
         cavity_mask: dict | CavityMask | None = None,
         linear: dict | Linear | None = None,
         nonlinear: dict | Nonlinear | None = None,
@@ -83,6 +83,9 @@ class Fluid(TreeNode):
         super().__init__()
         self.grid = grid
         self.coulomb = coulomb
+        self.solvent = str(solvent)
+        self.T = float(T)
+        self._ions_input = ions
         self.embedder = None
 
         def _model_kwargs(child: Any) -> dict[str, Any]:
@@ -104,11 +107,35 @@ class Fluid(TreeNode):
             have_default=True,
         )
         self.enabled = not isinstance(self.model, Null)
+        cp_model = checkpoint_in.member("model")
+        self._cp_model = (
+            cp_model
+            if (
+                cp_model
+                and (cp_model.attrs.get("variant_name") == self.model.variant_name)
+            )
+            else CheckpointPath()
+        )
         self.add_child("cavity_mask", CavityMask, cavity_mask, checkpoint_in)
         if hasattr(coulomb, "kernel"):
             if self.enabled and (not all(grid.lattice.periodic)):
                 coulomb.initialize_kernels(fluid_mode=True)
             self.initialize_grid()
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["solvent"] = self.solvent
+        if self.enabled:
+            attrs["T"] = getattr(self.model, "T", self.T)
+            if ions := getattr(self.model, "ions", ()):
+                attrs["ions"] = serialize_ions(ions)
+        else:
+            attrs["T"] = self.T
+            if self._ions_input:
+                attrs["ions"] = serialize_ions(resolve_ions(self._ions_input))
+        return list(attrs.keys())
 
     def initialize_grid(self) -> None:
         """Bind fluid model to embedded grid once `Coulomb` kernels are ready."""
@@ -118,6 +145,12 @@ class Fluid(TreeNode):
         grid_fluid = self.grid if (self.embedder is None) else self.embedder.grid_large
         if grid_fluid is not self.model.grid:
             self.model.set_grid(grid_fluid)
+        if self._cp_model:
+            if not getattr(self.model, "_phi_loaded", False):
+                load_state = getattr(self.model, "load_state", None)
+                if callable(load_state):
+                    load_state(self._cp_model)
+            self._cp_model = CheckpointPath()
 
     def update(
         self,

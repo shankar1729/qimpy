@@ -13,7 +13,7 @@ from qimpy import Energy, TreeNode, log, rc
 from qimpy.algorithms import Minimize, MinimizeState
 from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.grid.coulomb import Coulomb
-from qimpy.io import CheckpointPath, InvalidInputException
+from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException
 from qimpy.math import quintic_spline
 from qimpy.profiler import stopwatch
 from ._solvent_properties import (
@@ -25,7 +25,14 @@ from ._solvent_properties import (
     set_component_properties,
 )
 from . import variants
-from ._cavity import CavityFields, Variant, init_variant, update_variant_energy
+from ._cavity import (
+    CavityFields,
+    Variant,
+    init_variant,
+    load_fluid_state,
+    save_fluid_state,
+    update_variant_energy,
+)
 from ._mask import apply_cavity_mask
 from ._nonlocal import vector_field_stress
 
@@ -81,7 +88,7 @@ class Nonlinear(Minimize[FieldH]):
         p_mol: float | None = None,
         N_bulk: float | None = None,
         T: float = DEFAULT_TEMPERATURE,
-        ions: Mapping[str, Any] | None = None,
+        ions: Mapping[str, Any] | str | None = None,
         linear_dielectric: bool = False,
         linear_screening: bool = False,
         solvent: str = "",
@@ -151,20 +158,22 @@ class Nonlinear(Minimize[FieldH]):
         super().__init__(
             checkpoint_in=checkpoint_in,
             group=grid.group,
-            name=("  Fluid" if verbose else ""),
-            n_iterations=n_iterations,
-            energy_threshold=energy_threshold,
-            extra_thresholds={"|grad|": grad_threshold},
-            n_consecutive=n_consecutive,
-            method=method,
-            cg_type=cg_type,
-            line_minimize=line_minimize,
+            name=("  Fluid" if bool(verbose) else ""),
+            n_iterations=int(n_iterations),
+            energy_threshold=float(energy_threshold),
+            extra_thresholds={"|grad|": float(grad_threshold)},
+            n_consecutive=int(n_consecutive),
+            method=str(method),
+            cg_type=str(cg_type),
+            line_minimize=str(line_minimize),
             converge_on="all",
         )
         self.grid = grid
         self.coulomb = coulomb
         self.T = float(T)
-        self.zero_nyquist = zero_nyquist
+        self.zero_nyquist = bool(zero_nyquist)
+        self._linear_dielectric = bool(linear_dielectric)
+        self._linear_screening = bool(linear_screening)
         set_component_properties(
             solvent,
             DIELECTRIC_PROPERTIES,
@@ -227,7 +236,42 @@ class Nonlinear(Minimize[FieldH]):
         )
         self.energy = Energy(name="Afluid")
         self._n_iter_last = 0
+        self._phi_loaded = False
         self.set_grid(grid)
+        if (
+            checkpoint_in
+            and hasattr(coulomb, "kernel")
+            and all(grid.lattice.periodic)
+            and (not coulomb.embed)
+        ):
+            self.load_state(checkpoint_in)
+
+    def load_state(self, cp_path: CheckpointPath) -> None:
+        """Load saved fluid electrostatic potential `phi` from `cp_path`."""
+        if (phi_tilde := load_fluid_state(self.grid, cp_path)) is not None:
+            self.phi_tilde = phi_tilde
+            self._phi_loaded = True
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, context: CheckpointContext
+    ) -> list[str]:
+        attrs = cp_path.attrs
+        attrs["n_iterations"] = self.n_iterations
+        attrs["energy_threshold"] = self.energy_threshold
+        attrs["grad_threshold"] = self.extra_thresholds["|grad|"]
+        attrs["n_consecutive"] = self.n_consecutive
+        attrs["method"] = self.method
+        attrs["cg_type"] = self.cg_type
+        attrs["line_minimize"] = self.line_minimize
+        attrs["epsilon_0"] = self.epsilon_0
+        attrs["epsilon_inf"] = self.epsilon_inf
+        attrs["p_mol"] = self.p_mol
+        attrs["N_bulk"] = self.N_bulk
+        attrs["linear_dielectric"] = self._linear_dielectric
+        attrs["linear_screening"] = self._linear_screening
+        attrs["zero_nyquist"] = self.zero_nyquist
+        attrs["verbose"] = bool(self.name)
+        return list(attrs.keys()) + save_fluid_state(self.phi_tilde, cp_path)
 
     @property
     def need_sigma(self) -> bool:
