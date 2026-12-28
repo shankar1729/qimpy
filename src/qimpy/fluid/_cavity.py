@@ -5,9 +5,10 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import qimpy
-from qimpy import Energy
+from qimpy import Energy, TreeNode
 from qimpy.grid import Embedder, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
+from qimpy.io import CheckpointPath
 
 
 @dataclass
@@ -45,3 +46,31 @@ class Variant(Protocol):
         to `fields.n.grad`, `fields.sigma.grad`, `fields.rho_tilde.grad`, and
         `fields.ions.positions.grad` as requested."""
         ...
+
+
+def init_variant(
+    parent: TreeNode,
+    checkpoint_in: CheckpointPath,
+    custom: Variant | None,
+    *options: TreeNode.ChildOptions,
+) -> None:
+    """Attach a custom `Variant` or select one built-in variant child on `parent`."""
+    if custom is not None:
+        specified = [
+            opt.attr_variant_name for opt in options if (opt.params is not None)
+        ]
+        if specified:
+            names = ", ".join(["custom", *specified])
+            raise ValueError(f"Cannot use more than one of {names}")
+        required = ("update_shape", "update_energy", "propagate_shape_grad")
+        if not all(callable(getattr(custom, name, None)) for name in required):
+            raise TypeError(
+                "custom variant must implement the Variant protocol "
+                f"({', '.join(required)})"
+            )
+        if isinstance(custom, TreeNode):
+            parent.add_child("variant", type(custom), custom, checkpoint_in, "custom")
+        else:
+            setattr(parent, "variant", custom)
+        return
+    parent.add_child_one_of("variant", checkpoint_in, *options, have_default=True)

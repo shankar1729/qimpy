@@ -1,5 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -10,7 +11,13 @@ import torch.distributed as dist
 from qimpy import Energy, rc
 from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.grid.coulomb import Coulomb
-from qimpy.io import InvalidInputException, Unit
+from qimpy.io import (
+    Checkpoint,
+    CheckpointContext,
+    CheckpointPath,
+    InvalidInputException,
+    Unit,
+)
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from . import CavityFields, Fluid, Linear, Nonlinear, SaLSA
@@ -969,3 +976,101 @@ def test_soft_sphere_positions_and_ion_spacing(
         2.0 * delta
     )
     assert np.isclose(dE_analytic, dE_fd, rtol=1e-4, atol=1e-7)
+
+
+@pytest.mark.parametrize("model_key", ["linear", "nonlinear"])
+def test_custom_variant(model_key: str, tmp_path: Path) -> None:
+    """Verify plugging a plain custom `Variant` class into `Linear` and `Nonlinear`."""
+
+    class _CustomSigmoidVariant:
+        """Minimal non-TreeNode custom cavity with linear tension energy."""
+
+        shape: FieldR
+
+        def __init__(self, n0: float, gamma: float) -> None:
+            self.n0 = n0
+            self.gamma = gamma
+            self._s_prime: torch.Tensor | None = None
+
+        def update_shape(self, fields: CavityFields) -> None:
+            x = fields.n.data[0] / self.n0
+            s = torch.reciprocal(1.0 + x * x)
+            self._s_prime = (-2.0 / self.n0) * x * s * s
+            self.shape = FieldR(fields.n.grid, data=s)
+
+        def update_energy(self, energy: Energy, fields: CavityFields) -> None:
+            energy["Acavity"] = (self.gamma * (1.0 - self.shape)).integral().detach()
+            if self.shape.requires_grad:
+                assert self.shape.grad is not None
+                self.shape.grad.data -= self.gamma
+
+        def propagate_shape_grad(self, fields: CavityFields) -> None:
+            if fields.n.grad is None:
+                return
+            assert (self.shape.grad is not None) and (self._s_prime is not None)
+            fields.n.grad.data[0] += self.shape.grad.data * self._s_prime
+
+    grid = _make_test_grid((12, 12, 12))
+    coulomb = Coulomb(grid=grid)
+    variant = _CustomSigmoidVariant(n0=1e-2, gamma=5e-4)
+    model_kwargs: dict[str, Any] = dict(custom=variant, ions=_IONS_1M_NACL)
+    if model_key == "linear":
+        model_kwargs["threshold"] = 1e-12
+    else:
+        model_kwargs.update(energy_threshold=1e-13, grad_threshold=1e-7)
+
+    fluid = Fluid(
+        grid=grid, coulomb=coulomb, solvent="H2O", **{model_key: model_kwargs}
+    )
+    assert fluid.model.variant is variant
+    assert "variant" not in fluid.model.child_names
+
+    n, rho_tilde, dn, drho_tilde = _make_solute_fields(grid)
+    rho_tilde = rho_tilde + ~(_make_gaussian_field(grid, peak=0.06, width=0.9)[0])
+    n.requires_grad_(True, clear=True)
+    rho_tilde.requires_grad_(True, clear=True)
+    fluid.update(n, rho_tilde, phi_o_offset=0.1)
+    dE_analytic = ((n.grad ^ dn) + (rho_tilde.grad ^ drho_tilde)).item()
+
+    delta = 1e-6
+    n_p = n + delta * dn
+    n_m = n - delta * dn
+    fluid.update(n_p, rho_tilde + delta * drho_tilde, phi_o_offset=0.1)
+    e_p = float(fluid.model.energy)
+    fluid.update(n_m, rho_tilde - delta * drho_tilde, phi_o_offset=0.1)
+    e_m = float(fluid.model.energy)
+    assert np.isclose(dE_analytic, (e_p - e_m) / (2.0 * delta), rtol=1e-4, atol=1e-9)
+
+    # Verify save_checkpoint handles both non-TreeNode and TreeNode custom variants:
+    cp_file = str(tmp_path / "custom_variant.h5")
+    if rc.n_procs > 1:
+        cp_file = rc.comm.bcast(cp_file, root=0)
+    with Checkpoint(cp_file, writable=True) as cp:
+        fluid.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+
+    tree_variant = LA12(solvent="H2O")
+    fluid_tree = Fluid(
+        grid=grid,
+        coulomb=coulomb,
+        solvent="H2O",
+        **{model_key: dict(custom=tree_variant)},
+    )
+    assert fluid_tree.model.variant is tree_variant
+    assert tree_variant.variant_name == "custom"
+    assert "variant" in fluid_tree.model.child_names
+
+    # Mutual exclusivity and protocol checks:
+    with pytest.raises(ValueError, match="Cannot use more than one"):
+        Fluid(
+            grid=grid,
+            coulomb=coulomb,
+            solvent="H2O",
+            **{model_key: dict(custom=variant, LA12={})},
+        )
+    with pytest.raises(TypeError, match="Variant protocol"):
+        Fluid(
+            grid=grid,
+            coulomb=coulomb,
+            solvent="H2O",
+            **{model_key: dict(custom="invalid")},
+        )

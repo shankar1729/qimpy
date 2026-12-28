@@ -25,7 +25,7 @@ from ._solvent_properties import (
     set_component_properties,
 )
 from . import variants
-from ._cavity import CavityFields, Variant
+from ._cavity import CavityFields, Variant, init_variant
 
 
 class Nonlinear(Minimize[FieldH]):
@@ -89,6 +89,7 @@ class Nonlinear(Minimize[FieldH]):
         SoftSphere: dict | variants.SoftSphere | None = None,
         CANON: dict | variants.CANON | None = None,
         SGA13: dict | variants.SGA13 | None = None,
+        custom: Variant | None = None,
         zero_nyquist: bool = True,
         verbose: bool = False,
     ) -> None:
@@ -138,6 +139,8 @@ class Nonlinear(Minimize[FieldH]):
             :yaml:`CANON nonlocal charge-asymmetric cavity variant.`
         SGA13
             :yaml:`SGA13 nonlocal WDA cavitation and dispersion cavity variant.`
+        custom
+            Optional custom cavity instance implementing :class:`qimpy.fluid.Variant`.
         zero_nyquist
             :yaml:`Whether to zero Nyquist frequencies in Poisson-Boltzmann operator.`
         verbose
@@ -189,9 +192,10 @@ class Nonlinear(Minimize[FieldH]):
             ions=self.ions,
         )
 
-        self.add_child_one_of(
-            "variant",
+        init_variant(
+            self,
             checkpoint_in,
+            custom,
             TreeNode.ChildOptions(
                 "GLSSA13",
                 variants.GLSSA13,
@@ -218,7 +222,6 @@ class Nonlinear(Minimize[FieldH]):
             TreeNode.ChildOptions(
                 "SGA13", variants.SGA13, SGA13, solvent=solvent, T=self.T
             ),
-            have_default=True,
         )
         self.energy = Energy(name="Afluid")
         self._n_iter_last = 0
