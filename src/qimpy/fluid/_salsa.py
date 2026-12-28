@@ -657,10 +657,13 @@ class SaLSA(LinearSolve[FieldH]):
                         grid, data=G_cart_perm[:, None].to(torch.cdouble)
                     ) ^ FieldH(grid, data=rhs_b[None, :] * phi_data)
             shape_tilde_field = FieldH(grid, data=shape_tilde)
+            active_sites = {
+                site_index for _, site_index, _ in self._resp_grids if site_index >= 0
+            }
             for i_site, (A_site, sf_grid) in enumerate(
                 zip(A_site_shapes, self._site_sf_grids)
             ):
-                if bool(A_site.any()):
+                if i_site in active_sites:
                     A_site_tilde = ~FieldR(grid, data=A_site)
                     A_shape += (~A_site_tilde.convolve(sf_grid)).data
                     if sk is not None:

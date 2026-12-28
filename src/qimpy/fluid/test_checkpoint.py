@@ -1,0 +1,317 @@
+"""Tests for fluid checkpoint configuration attributes and `phi` state round-trip."""
+
+from __future__ import annotations
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+
+from qimpy import TreeNode, rc
+from qimpy.grid import FieldH, FieldR
+from qimpy.grid.coulomb import Coulomb
+from qimpy.io import Checkpoint, CheckpointContext, CheckpointPath, Unit
+from . import Fluid, Linear, Nonlinear, SaLSA
+from .conftest import (
+    IONS_1M_NACL,
+    N_ION_1M,
+    MockIons,
+    MockPS,
+    make_gaussian_field,
+    make_solute_fields,
+    make_test_grid,
+)
+from .variants import GLSSA13
+
+_CHECKPOINT_CASES: list[tuple[tuple[bool, bool, bool], dict[str, Any], bool, bool]] = [
+    (
+        (True, True, True),
+        dict(
+            solvent="H2O",
+            T=310.0 * Unit.MAP["K"],
+            ions={
+                "Na+": N_ION_1M,
+                "Cl-": {"concentration": N_ION_1M, "Rhs": 4.2},
+            },
+            linear=dict(threshold=1e-13, n_iterations=500, GLSSA13=dict(nc=5e-4)),
+            cavity_mask=dict(
+                slab=dict(axis=2, start=0.35, stop=0.65, start_ion=0.3, stop_ion=0.7)
+            ),
+        ),
+        False,
+        True,
+    ),
+    (
+        (True, True, True),
+        dict(
+            solvent="H2O",
+            ions=IONS_1M_NACL,
+            linear=dict(
+                threshold=1e-11,
+                SCCS=dict(parameterization="g09beta", cavity_pressure=-1e-5),
+            ),
+        ),
+        False,
+        False,
+    ),
+    (
+        (True, True, True),
+        dict(
+            solvent="H2O",
+            ions=IONS_1M_NACL,
+            linear=dict(threshold=1e-11, CANDLE=dict(p_cavity=20.0)),
+        ),
+        False,
+        False,
+    ),
+    (
+        (True, True, True),
+        dict(
+            solvent="H2O",
+            ions=IONS_1M_NACL,
+            nonlinear=dict(
+                energy_threshold=1e-14,
+                grad_threshold=1e-11,
+                n_iterations=300,
+                method="cg",
+                SoftSphere=dict(ion_spacing=0.5, radii={"O": 2.9}),
+            ),
+        ),
+        True,
+        True,
+    ),
+    (
+        (True, True, True),
+        dict(
+            solvent="H2O",
+            ions=IONS_1M_NACL,
+            nonlinear=dict(
+                energy_threshold=1e-12,
+                grad_threshold=1e-8,
+                CANON=dict(ion_spacing=0.4, cavity_pressure=-1e-5),
+            ),
+        ),
+        False,
+        False,
+    ),
+    (
+        (True, True, True),
+        dict(
+            solvent="H2O",
+            ions=IONS_1M_NACL,
+            nonlinear=dict(
+                energy_threshold=1e-12,
+                grad_threshold=1e-8,
+                SGA13=dict(vdw_scale=0.5),
+            ),
+        ),
+        False,
+        False,
+    ),
+    (
+        (True, True, True),
+        dict(
+            solvent="H2O",
+            ions=IONS_1M_NACL,
+            salsa=dict(threshold=1e-11, l_max=1, vdw_scale=0.5),
+        ),
+        False,
+        True,
+    ),
+    (
+        (False, False, False),
+        dict(
+            solvent="H2O",
+            ions=IONS_1M_NACL,
+            linear=dict(threshold=1e-12, SS17={}),
+            cavity_mask=dict(slab=dict(axis=2, start=0.35, stop=0.65, sigma=0.6)),
+        ),
+        False,
+        True,
+    ),
+]
+_CHECKPOINT_IDS = [
+    "linear-GLSSA13-mask",
+    "linear-SCCS",
+    "linear-CANDLE",
+    "nonlinear-SoftSphere-radii",
+    "nonlinear-CANON",
+    "nonlinear-SGA13",
+    "salsa",
+    "linear-SS17-isolated-embed",
+]
+
+
+@pytest.mark.parametrize(
+    ("periodic", "fluid_kwargs", "use_ions", "verify_resolve"),
+    _CHECKPOINT_CASES,
+    ids=_CHECKPOINT_IDS,
+)
+def test_fluid_checkpoint_roundtrip(
+    periodic: tuple[bool, bool, bool],
+    fluid_kwargs: dict[str, Any],
+    use_ions: bool,
+    verify_resolve: bool,
+    tmp_path: Path,
+) -> None:
+    """Verify Fluid config/parameter attrs and `phi` state save and reload cleanly."""
+    grid = make_test_grid(shape=(12, 12, 12), periodic=periodic)
+    coulomb = Coulomb(grid=grid)
+    f0 = Fluid(grid=grid, coulomb=coulomb, **fluid_kwargs)
+
+    n, rho_tilde, _, _ = make_solute_fields(grid)
+    rho_tilde = rho_tilde + ~(make_gaussian_field(grid, peak=0.08, width=0.9)[0])
+    ions = (
+        MockIons(
+            n_ions=1,
+            positions=torch.tensor(
+                [[0.48, 0.51, 0.49]], dtype=torch.double, device=rc.device
+            ),
+            symbols=["O"],
+            pseudopotentials=[MockPS(atomic_number=8, Z_nuc=8.0, Z=6.0)],
+            slices=[slice(0, 1)],
+            Z=torch.tensor([8.0], dtype=torch.double, device=rc.device),
+        )
+        if use_ions
+        else None
+    )
+    sigma = (
+        FieldR(
+            grid,
+            data=FieldR(grid, data=n.data[0])
+            .gradient(zero_nyquist=True)
+            .data.square()
+            .sum(dim=0),
+        )
+        if f0.model.need_sigma
+        else None
+    )
+    f0.update(
+        n,
+        rho_tilde,
+        phi_o_offset=0.1,
+        ions=ions,  # type: ignore[arg-type]
+        sigma=sigma,
+    )
+    e0 = float(f0.model.energy)
+    phi0 = f0.model.phi_tilde.data.clone()
+
+    cp_file = str(tmp_path / "fluid_ckpt.h5")
+    if rc.n_procs > 1:
+        cp_file = rc.comm.bcast(cp_file, root=0)
+    with Checkpoint(cp_file, writable=True) as cp:
+        f0.save_checkpoint(
+            CheckpointPath(cp).relative("fluid"), CheckpointContext("end")
+        )
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+    # Restart without repeating YAML parameters (matching System.add_child + initialize=False flow):
+    coulomb1 = Coulomb(grid=grid, initialize=False)
+    with Checkpoint(cp_file) as cp:
+        host = TreeNode()
+        host.add_child(
+            "fluid",
+            Fluid,
+            None,
+            CheckpointPath(cp),
+            grid=grid,
+            coulomb=coulomb1,
+        )
+        f1: Fluid = host.fluid  # type: ignore[attr-defined]
+        coulomb1.initialize_kernels(f1.enabled)
+        f1.initialize_grid()
+
+    assert f1.enabled == f0.enabled
+    assert type(f1.model) is type(f0.model)
+    assert f1.solvent == f0.solvent
+    assert f1.model.T == pytest.approx(f0.model.T)
+    assert f1.model.ions == f0.model.ions
+    assert f1.cavity_mask.enabled == f0.cavity_mask.enabled
+    assert type(f1.cavity_mask.mask) is type(f0.cavity_mask.mask)
+    if isinstance(f0.model, (Linear, Nonlinear)):
+        assert type(f1.model.variant) is type(f0.model.variant)
+    assert torch.allclose(
+        (~f1.model.phi_tilde).data,
+        (~FieldH(f1.model.grid, data=phi0)).data,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+    if verify_resolve:
+        f1.update(
+            n,
+            rho_tilde,
+            phi_o_offset=0.1,
+            ions=ions,  # type: ignore[arg-type]
+            sigma=sigma,
+        )
+        assert float(f1.model.energy) == pytest.approx(e0, rel=1e-12, abs=1e-12)
+        if isinstance(f1.model, (Linear, SaLSA)):
+            rho_in = (
+                rho_tilde.clone()
+                if (f1.embedder is None)
+                else ~f1.embedder.expand(~rho_tilde)
+            )
+            if f1.model.zero_nyquist:
+                rho_in.zero_nyquist()
+            assert f1.model.solve(rho_in, f1.model.phi_tilde) == 0
+
+
+def test_fluid_checkpoint_overrides_and_shape_mismatch(tmp_path: Path) -> None:
+    """Verify YAML overrides win over checkpoint attrs and grid-size changes don't crash."""
+    grid0 = make_test_grid(shape=(12, 12, 12))
+    coul0 = Coulomb(grid=grid0)
+    f0 = Fluid(
+        grid=grid0,
+        coulomb=coul0,
+        solvent="H2O",
+        ions=IONS_1M_NACL,
+        linear=dict(threshold=1e-10, GLSSA13=dict(nc=5e-4)),
+    )
+    n0, rho0, _, _ = make_solute_fields(grid0)
+    f0.update(n0, rho0, phi_o_offset=0.0)
+
+    cp_file = str(tmp_path / "override.h5")
+    if rc.n_procs > 1:
+        cp_file = rc.comm.bcast(cp_file, root=0)
+    with Checkpoint(cp_file, writable=True) as cp:
+        f0.save_checkpoint(
+            CheckpointPath(cp).relative("fluid"), CheckpointContext("end")
+        )
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+    # 1. Partial override of child parameter + grid size change (should skip phi cleanly):
+    grid1 = make_test_grid(shape=(16, 16, 16))
+    with Checkpoint(cp_file) as cp:
+        h1 = TreeNode()
+        h1.add_child(
+            "fluid",
+            Fluid,
+            dict(linear=dict(threshold=1e-12)),
+            CheckpointPath(cp),
+            grid=grid1,
+            coulomb=Coulomb(grid=grid1),
+        )
+        f1: Fluid = h1.fluid  # type: ignore[attr-defined]
+    assert isinstance(f1.model, Linear)
+    assert f1.model.threshold == pytest.approx(1e-12)
+    assert isinstance(f1.model.variant, GLSSA13)
+    assert f1.model.variant.nc == pytest.approx(5e-4)
+    assert torch.all(f1.model.phi_tilde.data == 0.0)
+
+    # 2. Switch model on restart while preserving Fluid-level solvent/T/ions:
+    with Checkpoint(cp_file) as cp:
+        h2 = TreeNode()
+        h2.add_child(
+            "fluid",
+            Fluid,
+            dict(nonlinear=dict(grad_threshold=1e-7)),
+            CheckpointPath(cp),
+            grid=grid0,
+            coulomb=Coulomb(grid=grid0),
+        )
+        f2: Fluid = h2.fluid  # type: ignore[attr-defined]
+    assert isinstance(f2.model, Nonlinear)
+    assert f2.model.ions == f0.model.ions
