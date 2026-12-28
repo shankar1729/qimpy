@@ -1,5 +1,6 @@
 """Isodensity-cavity solvation model variants."""
 
+from functools import cache
 from typing import Literal, NamedTuple
 
 import torch
@@ -44,7 +45,14 @@ class LA12(TreeNode):
             :yaml:`Transition width of cavity in log(n).`
         """
         super().__init__()
-        set_component_properties(solvent, LA12_PARAMS, dict(nc=nc, sigma=sigma), self)
+        set_component_properties(
+            solvent, self._get_params(), dict(nc=nc, sigma=sigma), self
+        )
+
+    @staticmethod
+    @cache
+    def _get_params() -> dict[str, "LA12_Params"]:
+        return {"H2O": LA12_Params(nc=7e-4, sigma=0.6)}
 
     def update_shape(self, fields: CavityFields) -> None:
         n_in = fields.n
@@ -88,9 +96,6 @@ class LA12_Params(NamedTuple):
 
     nc: float  #: threshold electron density
     sigma: float  #: transition width in log(n)
-
-
-LA12_PARAMS: dict[str, LA12_Params] = {"H2O": LA12_Params(nc=7e-4, sigma=0.6)}
 
 
 class GLSSA13(TreeNode):
@@ -144,8 +149,46 @@ class GLSSA13(TreeNode):
         self.zero_nyquist = bool(zero_nyquist)
 
     @staticmethod
+    @cache
     def _get_params(linear: bool) -> dict[str, "GLSSA13_Params"]:
-        return GLSSA13_LINEAR_PARAMS if linear else GLSSA13_NONLINEAR_PARAMS
+        shared: dict[str, GLSSA13_Params] = {
+            "CHCl3": GLSSA13_Params(nc=2.4e-5, sigma=0.6, cavity_tension=-9.066e-6),
+            "CH3CN": GLSSA13_Params(nc=1.8e-4, sigma=0.6, cavity_tension=-6.3e-7),
+            "CH2Cl2": GLSSA13_Params(nc=9.3e-4, sigma=0.6, cavity_tension=-2.7e-6),
+            "Ethanol": GLSSA13_Params(nc=1.3e-3, sigma=0.6, cavity_tension=-5.1e-6),
+            "Methanol": GLSSA13_Params(nc=6.5e-4, sigma=0.6, cavity_tension=-5.2e-6),
+            "EthylEther": GLSSA13_Params(
+                nc=2.63e-4, sigma=0.6, cavity_tension=-1.08e-5
+            ),
+            "Chlorobenzene": GLSSA13_Params(
+                nc=4.28e-5, sigma=0.6, cavity_tension=-6.2e-6
+            ),
+            "Isobutanol": GLSSA13_Params(
+                nc=1.51e-3, sigma=0.6, cavity_tension=-8.96e-6
+            ),
+            "EC": GLSSA13_Params(nc=1.8e-3, sigma=0.6, cavity_tension=1.55e-5),
+            "PC": GLSSA13_Params(nc=9.8e-4, sigma=0.6, cavity_tension=9.53e-6),
+            "THF": GLSSA13_Params(nc=1.6e-3, sigma=0.6, cavity_tension=-1.7e-6),
+            "DMSO": GLSSA13_Params(nc=9.5e-4, sigma=0.6, cavity_tension=8.42e-6),
+        }
+        if linear:
+            return {
+                "H2O": GLSSA13_Params(nc=3.7e-4, sigma=0.6, cavity_tension=5.4e-6),
+                **shared,
+                # Nonpolar solvents (`p_mol = 0`, Linear only):
+                "CCl4": GLSSA13_Params(nc=1.15e-4, sigma=0.6, cavity_tension=-8.99e-6),
+                "EthyleneGlycol": GLSSA13_Params(
+                    nc=5.4e-4, sigma=0.6, cavity_tension=1.15e-5
+                ),
+                "Glyme": GLSSA13_Params(nc=8.36e-5, sigma=0.6, cavity_tension=-8.03e-6),
+                "CarbonDisulfide": GLSSA13_Params(
+                    nc=1.6e-5, sigma=0.6, cavity_tension=-6.8e-6
+                ),
+            }
+        return {
+            "H2O": GLSSA13_Params(nc=1.0e-3, sigma=0.6, cavity_tension=9.5e-6),
+            **shared,
+        }
 
     # Share cavity definition with LA12 (only differs in fit nc values):
     shape_ion = LA12.shape_ion
@@ -181,8 +224,15 @@ class SS17(GLSSA13):
     """
 
     @staticmethod
+    @cache
     def _get_params(linear: bool) -> dict[str, "GLSSA13_Params"]:
-        return SS17_LINEAR_PARAMS if linear else SS17_NONLINEAR_PARAMS
+        if linear:
+            return {
+                "H2O": GLSSA13_Params(nc=1.4e-3, sigma=0.6, cavity_tension=4.2e-5),
+            }
+        return {
+            "H2O": GLSSA13_Params(nc=2.2e-3, sigma=0.6, cavity_tension=2.6e-5),
+        }
 
 
 class GLSSA13_Params(NamedTuple):
@@ -191,45 +241,6 @@ class GLSSA13_Params(NamedTuple):
     nc: float  #: threshold electron density
     sigma: float  #: transition width in log(n)
     cavity_tension: float  #: Cavitation energy per unit area
-
-
-_GLSSA13_SHARED_PARAMS: dict[str, GLSSA13_Params] = {
-    "CHCl3": GLSSA13_Params(nc=2.4e-5, sigma=0.6, cavity_tension=-9.066e-6),
-    "CH3CN": GLSSA13_Params(nc=1.8e-4, sigma=0.6, cavity_tension=-6.3e-7),
-    "CH2Cl2": GLSSA13_Params(nc=9.3e-4, sigma=0.6, cavity_tension=-2.7e-6),
-    "Ethanol": GLSSA13_Params(nc=1.3e-3, sigma=0.6, cavity_tension=-5.1e-6),
-    "Methanol": GLSSA13_Params(nc=6.5e-4, sigma=0.6, cavity_tension=-5.2e-6),
-    "EthylEther": GLSSA13_Params(nc=2.63e-4, sigma=0.6, cavity_tension=-1.08e-5),
-    "Chlorobenzene": GLSSA13_Params(nc=4.28e-5, sigma=0.6, cavity_tension=-6.2e-6),
-    "Isobutanol": GLSSA13_Params(nc=1.51e-3, sigma=0.6, cavity_tension=-8.96e-6),
-    "EC": GLSSA13_Params(nc=1.8e-3, sigma=0.6, cavity_tension=1.55e-5),
-    "PC": GLSSA13_Params(nc=9.8e-4, sigma=0.6, cavity_tension=9.53e-6),
-    "THF": GLSSA13_Params(nc=1.6e-3, sigma=0.6, cavity_tension=-1.7e-6),
-    "DMSO": GLSSA13_Params(nc=9.5e-4, sigma=0.6, cavity_tension=8.42e-6),
-}
-
-GLSSA13_LINEAR_PARAMS: dict[str, GLSSA13_Params] = {
-    "H2O": GLSSA13_Params(nc=3.7e-4, sigma=0.6, cavity_tension=5.4e-6),
-    **_GLSSA13_SHARED_PARAMS,
-    # Nonpolar solvents (`p_mol = 0`, Linear only):
-    "CCl4": GLSSA13_Params(nc=1.15e-4, sigma=0.6, cavity_tension=-8.99e-6),
-    "EthyleneGlycol": GLSSA13_Params(nc=5.4e-4, sigma=0.6, cavity_tension=1.15e-5),
-    "Glyme": GLSSA13_Params(nc=8.36e-5, sigma=0.6, cavity_tension=-8.03e-6),
-    "CarbonDisulfide": GLSSA13_Params(nc=1.6e-5, sigma=0.6, cavity_tension=-6.8e-6),
-}
-
-GLSSA13_NONLINEAR_PARAMS: dict[str, GLSSA13_Params] = {
-    "H2O": GLSSA13_Params(nc=1.0e-3, sigma=0.6, cavity_tension=9.5e-6),
-    **_GLSSA13_SHARED_PARAMS,
-}
-
-SS17_LINEAR_PARAMS: dict[str, GLSSA13_Params] = {
-    "H2O": GLSSA13_Params(nc=1.4e-3, sigma=0.6, cavity_tension=4.2e-5),
-}
-
-SS17_NONLINEAR_PARAMS: dict[str, GLSSA13_Params] = {
-    "H2O": GLSSA13_Params(nc=2.2e-3, sigma=0.6, cavity_tension=2.6e-5),
-}
 
 
 SCCS_ParamName = Literal[
@@ -297,14 +308,15 @@ class SCCS(TreeNode):
             :yaml:`Whether to zero Nyquist frequencies in gradient/divergence.`
         """
         super().__init__()
-        if parameterization not in SCCS_PARAMS:
+        params = self._get_params()
+        if parameterization not in params:
             raise InvalidInputException(
                 f"{parameterization=} not supported for SCCS. "
-                f"Available options: {', '.join(SCCS_PARAMS.keys())}"
+                f"Available options: {', '.join(params.keys())}"
             )
         set_component_properties(
             solvent,
-            SCCS_PARAMS[parameterization],
+            params[parameterization],
             dict(
                 rho_min=rho_min,
                 rho_max=rho_max,
@@ -317,6 +329,30 @@ class SCCS(TreeNode):
         self.rho_delta = float(rho_delta)
         self.zero_nyquist = bool(zero_nyquist)
         self.epsilon_0 = float(epsilon_0)
+
+    @staticmethod
+    @cache
+    def _get_params() -> dict[SCCS_ParamName, dict[str, "SCCS_Params"]]:
+        dyn_per_cm = 1e-3 * Unit.MAP["N"] / Unit.MAP["m"]
+        gpa = Unit.MAP["GPa"]
+        return {
+            "g09": {"H2O": SCCS_Params(1.00e-4, 1.50e-3, 2.50 * dyn_per_cm, 0.0)},
+            "g03": {"H2O": SCCS_Params(1.00e-4, 5.00e-3, 11.5 * dyn_per_cm, 0.0)},
+            "g03p": {"H2O": SCCS_Params(3.00e-4, 3.00e-3, 12.0 * dyn_per_cm, 0.0)},
+            "g09beta": {
+                "H2O": SCCS_Params(1.00e-4, 1.50e-3, 11.0 * dyn_per_cm, -0.08 * gpa)
+            },
+            "g03beta": {
+                "H2O": SCCS_Params(1.00e-4, 5.00e-3, 50.0 * dyn_per_cm, -0.35 * gpa)
+            },
+            "g03pbeta": {
+                "H2O": SCCS_Params(3.00e-4, 3.00e-3, 20.0 * dyn_per_cm, -0.08 * gpa)
+            },
+            "cation": {
+                "H2O": SCCS_Params(2.00e-4, 3.50e-3, 5.00 * dyn_per_cm, 0.125 * gpa)
+            },
+            "anion": {"H2O": SCCS_Params(2.40e-3, 1.55e-2, 0.0, 0.450 * gpa)},
+        }
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
@@ -442,37 +478,6 @@ class SCCS_Params(NamedTuple):
     rho_max: float  #: Upper electron density cutoff
     cavity_tension: float  #: Cavitation energy per unit area
     cavity_pressure: float  #: Cavitation pressure (volume term)
-
-
-_DYN_PER_CM = 1e-3 * Unit.MAP["N"] / Unit.MAP["m"]
-_GPA = Unit.MAP["GPa"]
-
-SCCS_PARAMS: dict[SCCS_ParamName, dict[str, SCCS_Params]] = {
-    "g09": {
-        "H2O": SCCS_Params(1.00e-4, 1.50e-3, 2.50 * _DYN_PER_CM, 0.0),
-    },
-    "g03": {
-        "H2O": SCCS_Params(1.00e-4, 5.00e-3, 11.5 * _DYN_PER_CM, 0.0),
-    },
-    "g03p": {
-        "H2O": SCCS_Params(3.00e-4, 3.00e-3, 12.0 * _DYN_PER_CM, 0.0),
-    },
-    "g09beta": {
-        "H2O": SCCS_Params(1.00e-4, 1.50e-3, 11.0 * _DYN_PER_CM, -0.08 * _GPA),
-    },
-    "g03beta": {
-        "H2O": SCCS_Params(1.00e-4, 5.00e-3, 50.0 * _DYN_PER_CM, -0.35 * _GPA),
-    },
-    "g03pbeta": {
-        "H2O": SCCS_Params(3.00e-4, 3.00e-3, 20.0 * _DYN_PER_CM, -0.08 * _GPA),
-    },
-    "cation": {
-        "H2O": SCCS_Params(2.00e-4, 3.50e-3, 5.00 * _DYN_PER_CM, 0.125 * _GPA),
-    },
-    "anion": {
-        "H2O": SCCS_Params(2.40e-3, 1.55e-2, 0.0, 0.450 * _GPA),
-    },
-}
 
 
 def surface_cavitation(

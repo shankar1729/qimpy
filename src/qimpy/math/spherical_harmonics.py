@@ -6,7 +6,6 @@ import numpy as np
 import torch
 
 from qimpy import rc
-from . import _spherical_harmonics_data as shdata
 
 # List exported symbols for doc generation
 __all__ = [
@@ -21,13 +20,15 @@ __all__ = [
 ]
 
 
-L_MAX: int = shdata.L_MAX  #: Maximum l for calculation of harmonics
-L_MAX_HLF: int = shdata.L_MAX_HLF  #: Maximum l of harmonics in products
+L_MAX: int = 6  #: Maximum l for calculation of harmonics
+L_MAX_HLF: int = 3  #: Maximum l of harmonics in products
 
 
 @cache
 def _get_YLM_RECUR() -> list[torch.Tensor]:
     """Get spherical harmonic coefficients as tensors on target device."""
+    from . import _spherical_harmonics_data as shdata
+
     result = []
     for l, (i1, i2, coeff) in enumerate(shdata.YLM_RECUR):
         if l < 2:
@@ -59,7 +60,7 @@ def get_harmonics_and_prime(
     as a first additional dimension of length 3. (Empty if `compute_prime` is False.)
     """
     YLM_RECUR = _get_YLM_RECUR()
-    assert l_max <= shdata.L_MAX
+    assert l_max <= L_MAX
     shape = r.shape[:-1]  # shape of r except for Cartesian direction
     Y = torch.empty(((l_max + 1) ** 2,) + shape, dtype=r.dtype, device=r.device)
     Y_prime = (
@@ -128,7 +129,9 @@ def get_product_coefficients(l_max: int) -> torch.Tensor:
     """Expansion coefficients of products of real harmonics (real Gaunt coefficients)
     for l <= `l_max`, as a tensor of shape ((l_max+1)^2, (l_max+1)^2, (2 l_max+1)^2),
     with each (l, m) indexed by l(l+1)+m, as for the harmonics above."""
-    assert l_max <= shdata.L_MAX_HLF
+    assert l_max <= L_MAX_HLF
+    from . import _spherical_harmonics_data as shdata
+
     n_lm = (l_max + 1) ** 2
     result = torch.zeros((n_lm, n_lm, (2 * l_max + 1) ** 2), device=rc.device)
     for (i_lm1, i_lm2), (i_LM, coeff) in shdata.YLM_PROD.items():

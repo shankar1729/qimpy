@@ -21,8 +21,8 @@ from qimpy.io import (
 from . import CavityFields, Fluid, Linear, Nonlinear, SaLSA
 from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
-    ION_PROPERTIES,
     FluidIon,
+    get_ion_properties,
     resolve_ions,
 )
 from .conftest import (
@@ -36,17 +36,6 @@ from .conftest import (
     make_test_grid,
 )
 from .variants import CANDLE, CANON, GLSSA13, LA12, SCCS, SGA13, SS17, SoftSphere
-from .variants._isodensity import (
-    GLSSA13_LINEAR_PARAMS,
-    GLSSA13_NONLINEAR_PARAMS,
-    SCCS_PARAMS,
-    SS17_LINEAR_PARAMS,
-    SS17_NONLINEAR_PARAMS,
-)
-from .variants._soft_sphere import (
-    SOFT_SPHERE_LINEAR_PARAMS,
-    SOFT_SPHERE_NONLINEAR_PARAMS,
-)
 
 _VARIANT_CASES: list[tuple[type, dict[str, Any]]] = [
     (LA12, {}),
@@ -56,7 +45,10 @@ _VARIANT_CASES: list[tuple[type, dict[str, Any]]] = [
     (SoftSphere, {}),
     (CANON, {}),
     (SGA13, {}),
-    *[(SCCS, {"parameterization": p, "epsilon_0": 78.4}) for p in SCCS_PARAMS.keys()],
+    *[
+        (SCCS, {"parameterization": p, "epsilon_0": 78.4})
+        for p in SCCS._get_params().keys()
+    ],
 ]
 _VARIANT_IDS = [
     "LA12",
@@ -66,7 +58,7 @@ _VARIANT_IDS = [
     "SoftSphere",
     "CANON",
     "SGA13",
-    *[f"SCCS-{p}" for p in SCCS_PARAMS.keys()],
+    *[f"SCCS-{p}" for p in SCCS._get_params().keys()],
 ]
 
 
@@ -227,13 +219,13 @@ def test_fluid_null_and_validation() -> None:
 
     assert (
         SoftSphere(solvent="Ethanol").cavity_scale
-        == SOFT_SPHERE_LINEAR_PARAMS["Ethanol"].cavity_scale
+        == SoftSphere._get_params(True)["Ethanol"].cavity_scale
     )
     assert (
         Fluid(
             grid=grid, coulomb=coulomb, solvent="H2O", nonlinear=dict(SoftSphere={})
         ).model.variant.cavity_scale
-        == SOFT_SPHERE_NONLINEAR_PARAMS["H2O"].cavity_scale
+        == SoftSphere._get_params(False)["H2O"].cavity_scale
     )
     for bad_ss in (
         dict(sigma=0.0),
@@ -244,19 +236,19 @@ def test_fluid_null_and_validation() -> None:
         with pytest.raises(InvalidInputException):
             SoftSphere(solvent="H2O", **bad_ss)
 
-    assert GLSSA13(solvent="CH3CN").nc == GLSSA13_LINEAR_PARAMS["CH3CN"].nc
-    assert SS17(solvent="H2O").nc == SS17_LINEAR_PARAMS["H2O"].nc
+    assert GLSSA13(solvent="CH3CN").nc == GLSSA13._get_params(True)["CH3CN"].nc
+    assert SS17(solvent="H2O").nc == SS17._get_params(True)["H2O"].nc
     assert (
         Fluid(
             grid=grid, coulomb=coulomb, solvent="H2O", linear=dict(SS17={})
         ).model.variant.cavity_tension
-        == SS17_LINEAR_PARAMS["H2O"].cavity_tension
+        == SS17._get_params(True)["H2O"].cavity_tension
     )
     ss_nl = Fluid(grid=grid, coulomb=coulomb, solvent="H2O", nonlinear=dict(SS17={}))
-    assert ss_nl.model.variant.nc == SS17_NONLINEAR_PARAMS["H2O"].nc
+    assert ss_nl.model.variant.nc == SS17._get_params(False)["H2O"].nc
     assert (
         ss_nl.model.variant.cavity_tension
-        == SS17_NONLINEAR_PARAMS["H2O"].cavity_tension
+        == SS17._get_params(False)["H2O"].cavity_tension
     )
     with pytest.raises(InvalidInputException):
         SS17(solvent="CH3CN")
@@ -290,7 +282,7 @@ def test_fluid_null_and_validation() -> None:
     )
     assert resolved_override == [
         FluidIon("Na+", N_ION_1M, +1.0, 1.2 * Unit.MAP["Angstrom"]),
-        FluidIon("Cl-", N_ION_1M, -1.0, ION_PROPERTIES["Cl-"].Rhs),
+        FluidIon("Cl-", N_ION_1M, -1.0, get_ion_properties()["Cl-"].Rhs),
     ]
     assert resolve_ions({"Na+": 0.0, "Cl-": 0.0}) == []
 
@@ -302,8 +294,8 @@ def test_fluid_null_and_validation() -> None:
     assert np.isclose(f_screened.model.screening_length, expected_lambda, rtol=1e-12)
 
     gl_nl = GLSSA13(solvent="H2O", linear=False)
-    assert gl_nl.nc == GLSSA13_NONLINEAR_PARAMS["H2O"].nc
-    assert gl_nl.cavity_tension == GLSSA13_NONLINEAR_PARAMS["H2O"].cavity_tension
+    assert gl_nl.nc == GLSSA13._get_params(False)["H2O"].nc
+    assert gl_nl.cavity_tension == GLSSA13._get_params(False)["H2O"].cavity_tension
     with pytest.raises(InvalidInputException):
         Nonlinear(grid=grid, coulomb=coulomb)
     with pytest.raises(InvalidInputException):

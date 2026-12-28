@@ -4,7 +4,6 @@ from collections.abc import Sequence
 import math
 
 import numpy as np
-from scipy.special import expi
 import torch
 
 from qimpy import rc
@@ -261,6 +260,8 @@ class _Expi(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx: Any, x: torch.Tensor) -> torch.Tensor:
+        from scipy.special import expi
+
         ctx.save_for_backward(x)
         return rc.from_np(expi(rc.to_np(x))).to(dtype=x.dtype)
 

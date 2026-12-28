@@ -222,7 +222,7 @@ def test_vdw_d3_tad_dftd3_tables() -> None:
     """Verify D3 elemental/XC parameter tables against tad-dftd3."""
     td3 = pytest.importorskip("tad_dftd3")
     tad_mctc = pytest.importorskip("tad_mctc")
-    from qimpy.dft.ions.vdw._d3 import _D3_XC_BJ, _D3_XC_ZERO, _load_d3_data
+    from qimpy.dft.ions.vdw._d3 import _get_xc_table, _load_d3_data
 
     qdata = _load_d3_data()
     r4r2_ref = td3.data.R4R2(dtype=torch.double)[1:95]
@@ -247,7 +247,8 @@ def test_vdw_d3_tad_dftd3_tables() -> None:
                 np.sort(c6_q.ravel()), np.sort(c6_t.ravel()), rtol=0.0, atol=1e-12
             )
 
-    for mode, table in (("bj", _D3_XC_BJ), ("zero", _D3_XC_ZERO)):
+    for mode in ("bj", "zero"):
+        table = _get_xc_table(mode)
         for name, vals in table.items():
             try:
                 tp = td3.param.get_functional_params(

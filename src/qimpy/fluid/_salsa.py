@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections.abc import Mapping
+from functools import cache
 import math
 from typing import Any, NamedTuple
 
@@ -31,14 +32,14 @@ from ._nonlocal import (
     z_full_core,
 )
 from ._solvent_properties import (
-    CAVITATION_PROPERTIES,
     DEFAULT_TEMPERATURE,
-    DIELECTRIC_PROPERTIES,
-    ION_SITES,
-    SOLVENT_SITES,
     FluidIon,
     FluidSite,
     calc_kappa_sq,
+    get_cavitation_properties,
+    get_dielectric_properties,
+    get_ion_sites,
+    get_solvent_sites,
     resolve_ions,
     set_component_properties,
 )
@@ -173,25 +174,28 @@ class SaLSA(LinearSolve[FieldH]):
             raise InvalidInputException("SaLSA `sigma` must be positive.")
         if self.T <= 0.0:
             raise InvalidInputException("SaLSA `T` must be positive.")
-        if solvent not in SOLVENT_SITES:
+        solvent_sites = get_solvent_sites()
+        if solvent not in solvent_sites:
             raise InvalidInputException(
                 f"{solvent=} not parameterized with molecular sites for SaLSA. "
-                f"Available options: {', '.join(SOLVENT_SITES.keys())}"
+                f"Available options: {', '.join(solvent_sites.keys())}"
             )
 
         set_component_properties(
             solvent,
-            DIELECTRIC_PROPERTIES,
+            get_dielectric_properties(),
             dict(epsilon_0=epsilon_0, epsilon_inf=epsilon_inf),
             self,
         )
         set_component_properties(
             solvent,
-            CAVITATION_PROPERTIES,
+            get_cavitation_properties(),
             dict(N_bulk=N_bulk, R_vdw=R_vdw, P_vap=P_vap, sigma_bulk=sigma_bulk),
             self,
         )
-        set_component_properties(solvent, SALSA_PARAMS, dict(vdw_scale=vdw_scale), self)
+        set_component_properties(
+            solvent, _get_salsa_params(), dict(vdw_scale=vdw_scale), self
+        )
         self.epsilon_0 = float(self.epsilon_0)
         self.epsilon_inf = float(self.epsilon_inf)
         self.N_bulk = float(self.N_bulk)
@@ -218,7 +222,7 @@ class SaLSA(LinearSolve[FieldH]):
         self.screening_length = (
             math.sqrt(self.epsilon_0 / self.kappa_sq) if self.kappa_sq else None
         )
-        self._solvent_sites = SOLVENT_SITES[solvent]
+        self._solvent_sites = solvent_sites[solvent]
         self._cavity = variants.LA12(nc=self.nc, sigma=self.sigma)
         self._Gmax_radial = -1.0
         self.energy = Energy(name="Afluid")
@@ -313,9 +317,10 @@ class SaLSA(LinearSolve[FieldH]):
         components: list[tuple[float, tuple[FluidSite, ...], list[torch.Tensor]]] = [
             (self.N_bulk, self._solvent_sites, solvent_charge)
         ]
+        ion_sites = get_ion_sites()
         for ion in self.ions:
-            if ion.name in ION_SITES:
-                sites = ION_SITES[ion.name]
+            if ion.name in ion_sites:
+                sites = ion_sites[ion.name]
             else:
                 sites = (
                     FluidSite(
@@ -798,9 +803,12 @@ class SaLSA_Params(NamedTuple):
     vdw_scale: float  #: Dispersion scaling factor (D2 s6)
 
 
-SALSA_PARAMS: dict[str, SaLSA_Params] = {
-    "H2O": SaLSA_Params(vdw_scale=0.50),
-    "CHCl3": SaLSA_Params(vdw_scale=0.88),
-    "CCl4": SaLSA_Params(vdw_scale=1.06),
-    "CH3CN": SaLSA_Params(vdw_scale=0.37),
-}
+@cache
+def _get_salsa_params() -> dict[str, SaLSA_Params]:
+    """Return cached dispersion scaling parameters for SaLSA solvents."""
+    return {
+        "H2O": SaLSA_Params(vdw_scale=0.50),
+        "CHCl3": SaLSA_Params(vdw_scale=0.88),
+        "CCl4": SaLSA_Params(vdw_scale=1.06),
+        "CH3CN": SaLSA_Params(vdw_scale=0.37),
+    }

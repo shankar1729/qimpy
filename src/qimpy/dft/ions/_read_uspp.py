@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from functools import cache
+
 import numpy as np
 import torch
 
@@ -32,7 +34,7 @@ def read_uspp(ps: ions.Pseudopotential, filename: str) -> None:
     if tuple(version[:2]) < (7, 3):
         raise ValueError(f"USPP format {version} older than 7.3 in {filename}")
     ps.atomic_number = int(round(Z_all_electron))
-    ps.element = _ELEMENTS[ps.atomic_number]
+    ps.element = _get_elements()[ps.atomic_number]
     log.info(f"  {ps.element} pseudopotential")
     log.info(f"  Generated using USPP {version_str}  Date: {date_str}")
 
@@ -170,5 +172,7 @@ class _FortranRecords:
         return int(np.frombuffer(self.buffer, "<i4", 1, offset)[0])
 
 
-#: Chemical symbol of each atomic number (inverse of `symbols.ATOMIC_NUMBERS`)
-_ELEMENTS: dict[int, str] = {Z: symbol for symbol, Z in symbols.ATOMIC_NUMBERS.items()}
+@cache
+def _get_elements() -> dict[int, str]:
+    """Chemical symbol of each atomic number (inverse of `symbols.ATOMIC_NUMBERS`)."""
+    return {Z: symbol for symbol, Z in symbols.ATOMIC_NUMBERS.items()}

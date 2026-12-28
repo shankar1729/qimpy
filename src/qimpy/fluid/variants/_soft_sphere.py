@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections.abc import Mapping
+from functools import cache
 import json
 import math
 from typing import NamedTuple
@@ -83,7 +84,7 @@ class SoftSphere(TreeNode):
         super().__init__()
         set_component_properties(
             solvent,
-            SOFT_SPHERE_LINEAR_PARAMS if linear else SOFT_SPHERE_NONLINEAR_PARAMS,
+            self._get_params(linear),
             dict(
                 sigma=sigma,
                 cavity_tension=cavity_tension,
@@ -122,6 +123,28 @@ class SoftSphere(TreeNode):
         self._shape_ion = None
         self._cache = None
         self._grad_cache = None
+
+    @staticmethod
+    @cache
+    def _get_params(linear: bool) -> dict[str, "SoftSphere_Params"]:
+        dyn_per_cm = 1e-3 * Unit.MAP["N"] / Unit.MAP["m"]
+        if linear:
+            return {
+                "H2O": SoftSphere_Params(
+                    sigma=0.5, cavity_tension=9.67e-6, cavity_scale=1.11
+                ),
+                "Ethanol": SoftSphere_Params(
+                    sigma=0.5, cavity_tension=-4.0 * dyn_per_cm, cavity_scale=1.22
+                ),
+            }
+        return {
+            "H2O": SoftSphere_Params(
+                sigma=0.5, cavity_tension=1.02e-5, cavity_scale=1.00
+            ),
+            "Ethanol": SoftSphere_Params(
+                sigma=0.5, cavity_tension=-4.0 * dyn_per_cm, cavity_scale=1.22
+            ),
+        }
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
@@ -435,23 +458,6 @@ class SoftSphere_Params(NamedTuple):
     sigma: float  #: Sphere transition width [a0]
     cavity_tension: float  #: Surface tension for cavitation [Eh/a0^2]
     cavity_scale: float  #: Multiplicative factor on atomic radii
-
-
-_DYN_PER_CM = 1e-3 * Unit.MAP["N"] / Unit.MAP["m"]
-
-SOFT_SPHERE_LINEAR_PARAMS: dict[str, SoftSphere_Params] = {
-    "H2O": SoftSphere_Params(sigma=0.5, cavity_tension=9.67e-6, cavity_scale=1.11),
-    "Ethanol": SoftSphere_Params(
-        sigma=0.5, cavity_tension=-4.0 * _DYN_PER_CM, cavity_scale=1.22
-    ),
-}
-
-SOFT_SPHERE_NONLINEAR_PARAMS: dict[str, SoftSphere_Params] = {
-    "H2O": SoftSphere_Params(sigma=0.5, cavity_tension=1.02e-5, cavity_scale=1.00),
-    "Ethanol": SoftSphere_Params(
-        sigma=0.5, cavity_tension=-4.0 * _DYN_PER_CM, cavity_scale=1.22
-    ),
-}
 
 
 def _get_uff_radius(atomic_number: int) -> float:

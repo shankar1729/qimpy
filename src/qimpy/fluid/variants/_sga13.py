@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections.abc import Sequence
+from functools import cache
 import json
 import math
 from typing import NamedTuple
@@ -24,9 +25,9 @@ from .._nonlocal import (
     wda_cavitation,
 )
 from .._solvent_properties import (
-    CAVITATION_PROPERTIES,
     DEFAULT_TEMPERATURE,
-    SOLVENT_SITES,
+    get_cavitation_properties,
+    get_solvent_sites,
     set_component_properties,
 )
 
@@ -109,28 +110,29 @@ class SGA13(TreeNode):
         self.zero_nyquist = bool(zero_nyquist)
         set_component_properties(
             solvent,
-            SGA13_PARAMS,
+            self._get_params(),
             dict(vdw_scale=vdw_scale, R_es=R_es),
             self,
         )
         if isinstance(sites, str):
             sites = json.loads(sites)
         if sites is None:
+            solvent_sites = get_solvent_sites()
             sites = (
                 [
                     (
                         site.atomic_number,
                         tuple(math.hypot(*pos) for pos in site.positions),
                     )
-                    for site in SOLVENT_SITES[solvent]
+                    for site in solvent_sites[solvent]
                     if site.atomic_number != 0
                 ]
-                if (solvent in SOLVENT_SITES)
+                if (solvent in solvent_sites)
                 else ()
             )
         set_component_properties(
             solvent,
-            CAVITATION_PROPERTIES,
+            get_cavitation_properties(),
             dict(N_bulk=N_bulk, R_vdw=R_vdw, P_vap=P_vap, sigma_bulk=sigma_bulk),
             self,
         )
@@ -161,6 +163,16 @@ class SGA13(TreeNode):
 
         self._rex = (self.R_vdw - self.R_es, self.R_vdw)
         self._kernels = None
+
+    @staticmethod
+    @cache
+    def _get_params() -> dict[str, "SGA13_Params"]:
+        return {
+            "H2O": SGA13_Params(vdw_scale=0.538, R_es=1.42),
+            "CHCl3": SGA13_Params(vdw_scale=1.315, R_es=2.22),
+            "CCl4": SGA13_Params(vdw_scale=1.238, R_es=1.90),
+            "CH3CN": SGA13_Params(vdw_scale=0.6, R_es=2.6),
+        }
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
@@ -420,11 +432,3 @@ class SGA13_Params(NamedTuple):
 
     vdw_scale: float  #: Dispersion scaling factor (D2 s6)
     R_es: float  #: Electrostatic solvent radius [a0]
-
-
-SGA13_PARAMS: dict[str, SGA13_Params] = {
-    "H2O": SGA13_Params(vdw_scale=0.538, R_es=1.42),
-    "CHCl3": SGA13_Params(vdw_scale=1.315, R_es=2.22),
-    "CCl4": SGA13_Params(vdw_scale=1.238, R_es=1.90),
-    "CH3CN": SGA13_Params(vdw_scale=0.6, R_es=2.6),
-}

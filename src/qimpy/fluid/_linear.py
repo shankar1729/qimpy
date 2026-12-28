@@ -24,9 +24,9 @@ from ._mask import apply_cavity_mask
 from ._nonlocal import vector_field_stress
 from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
-    DIELECTRIC_PROPERTIES,
     FluidIon,
     calc_kappa_sq,
+    get_dielectric_properties,
     resolve_ions,
     set_component_properties,
 )
@@ -124,7 +124,7 @@ class Linear(LinearSolve[FieldH]):
         self.coulomb = coulomb
         self.T = float(T)
         set_component_properties(
-            solvent, DIELECTRIC_PROPERTIES, dict(epsilon_0=epsilon_0), self
+            solvent, get_dielectric_properties(), dict(epsilon_0=epsilon_0), self
         )
         self.epsilon_0 = float(self.epsilon_0)
         self.ions = resolve_ions(ions)

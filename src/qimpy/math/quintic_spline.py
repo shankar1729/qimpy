@@ -10,7 +10,6 @@ from typing import overload
 
 import numpy as np
 import torch
-from scipy.linalg import solve_banded
 
 
 def get_coeff(samples: torch.Tensor) -> torch.Tensor:
@@ -28,6 +27,8 @@ def get_coeff(samples: torch.Tensor) -> torch.Tensor:
     :class:`Interpolator`.
     """
     N = samples.shape[-1]
+    from scipy.linalg import solve_banded
+
     # Set up pentadiagonal system for quintic blip coefficients:
     off1 = 13.0 / 33  # value of quintic blip function one grid point away
     off2 = 1.0 / 66  # value of quintic blip function two grid points away

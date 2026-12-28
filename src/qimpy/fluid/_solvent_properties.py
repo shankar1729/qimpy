@@ -1,5 +1,6 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 import json
 import math
 from typing import Any, NamedTuple
@@ -17,68 +18,71 @@ class DielectricProperty(NamedTuple):
     N_bulk: float  #: Bulk number density of molecules
 
 
-DIELECTRIC_PROPERTIES: dict[str, DielectricProperty] = {
-    "H2O": DielectricProperty(
-        epsilon_0=78.4, epsilon_inf=1.77, p_mol=0.92466, N_bulk=4.9383e-3
-    ),
-    "CHCl3": DielectricProperty(
-        epsilon_0=4.8069, epsilon_inf=2.09, p_mol=0.49091, N_bulk=1.109e-3
-    ),
-    "CCl4": DielectricProperty(
-        epsilon_0=2.238, epsilon_inf=2.13, p_mol=0.0, N_bulk=9.205e-4
-    ),
-    "CH3CN": DielectricProperty(
-        epsilon_0=38.8, epsilon_inf=1.81, p_mol=1.89, N_bulk=1.709e-3
-    ),
-    "DMC": DielectricProperty(
-        epsilon_0=3.1, epsilon_inf=1.87, p_mol=0.16, N_bulk=1.059e-3
-    ),
-    "EC": DielectricProperty(
-        epsilon_0=90.5, epsilon_inf=2.00, p_mol=2.88, N_bulk=1.339e-3
-    ),
-    "PC": DielectricProperty(
-        epsilon_0=64.0, epsilon_inf=2.02, p_mol=2.95, N_bulk=1.039e-3
-    ),
-    "DMF": DielectricProperty(
-        epsilon_0=38.0, epsilon_inf=2.05, p_mol=2.19, N_bulk=1.153e-3
-    ),
-    "THF": DielectricProperty(
-        epsilon_0=7.6, epsilon_inf=1.98, p_mol=0.90, N_bulk=1.100e-3
-    ),
-    "DMSO": DielectricProperty(
-        epsilon_0=48.0, epsilon_inf=2.19, p_mol=1.56, N_bulk=1.256e-3
-    ),
-    "CH2Cl2": DielectricProperty(
-        epsilon_0=9.08, epsilon_inf=1.424, p_mol=0.89, N_bulk=1.392e-3
-    ),
-    "Ethanol": DielectricProperty(
-        epsilon_0=24.3, epsilon_inf=1.361, p_mol=0.76, N_bulk=1.528e-3
-    ),
-    "Methanol": DielectricProperty(
-        epsilon_0=32.66, epsilon_inf=1.328, p_mol=0.791, N_bulk=2.203e-3
-    ),
-    "Octanol": DielectricProperty(
-        epsilon_0=10.30, epsilon_inf=2.036, p_mol=0.661, N_bulk=5.646e-4
-    ),
-    "EthylEther": DielectricProperty(
-        epsilon_0=4.34, epsilon_inf=1.82, p_mol=0.487, N_bulk=8.5e-4
-    ),
-    "Chlorobenzene": DielectricProperty(
-        epsilon_0=5.69, epsilon_inf=2.32, p_mol=0.72, N_bulk=8.74e-4
-    ),
-    "Isobutanol": DielectricProperty(
-        epsilon_0=17.93, epsilon_inf=1.949, p_mol=0.646, N_bulk=9.668e-4
-    ),
-    "CarbonDisulfide": DielectricProperty(
-        epsilon_0=2.641, epsilon_inf=2.641, p_mol=0.0, N_bulk=1.48e-3
-    ),
-    "Glyme": DielectricProperty(
-        epsilon_0=7.20, epsilon_inf=1.90, p_mol=0.0, N_bulk=8.586e-4
-    ),
-    "EthyleneGlycol": DielectricProperty(
-        epsilon_0=41.4, epsilon_inf=1.43, p_mol=0.0, N_bulk=1.60e-3
-    ),
-}
+@cache
+def get_dielectric_properties() -> dict[str, DielectricProperty]:
+    """Return cached solvent dielectric property presets keyed by solvent name."""
+    return {
+        "H2O": DielectricProperty(
+            epsilon_0=78.4, epsilon_inf=1.77, p_mol=0.92466, N_bulk=4.9383e-3
+        ),
+        "CHCl3": DielectricProperty(
+            epsilon_0=4.8069, epsilon_inf=2.09, p_mol=0.49091, N_bulk=1.109e-3
+        ),
+        "CCl4": DielectricProperty(
+            epsilon_0=2.238, epsilon_inf=2.13, p_mol=0.0, N_bulk=9.205e-4
+        ),
+        "CH3CN": DielectricProperty(
+            epsilon_0=38.8, epsilon_inf=1.81, p_mol=1.89, N_bulk=1.709e-3
+        ),
+        "DMC": DielectricProperty(
+            epsilon_0=3.1, epsilon_inf=1.87, p_mol=0.16, N_bulk=1.059e-3
+        ),
+        "EC": DielectricProperty(
+            epsilon_0=90.5, epsilon_inf=2.00, p_mol=2.88, N_bulk=1.339e-3
+        ),
+        "PC": DielectricProperty(
+            epsilon_0=64.0, epsilon_inf=2.02, p_mol=2.95, N_bulk=1.039e-3
+        ),
+        "DMF": DielectricProperty(
+            epsilon_0=38.0, epsilon_inf=2.05, p_mol=2.19, N_bulk=1.153e-3
+        ),
+        "THF": DielectricProperty(
+            epsilon_0=7.6, epsilon_inf=1.98, p_mol=0.90, N_bulk=1.100e-3
+        ),
+        "DMSO": DielectricProperty(
+            epsilon_0=48.0, epsilon_inf=2.19, p_mol=1.56, N_bulk=1.256e-3
+        ),
+        "CH2Cl2": DielectricProperty(
+            epsilon_0=9.08, epsilon_inf=1.424, p_mol=0.89, N_bulk=1.392e-3
+        ),
+        "Ethanol": DielectricProperty(
+            epsilon_0=24.3, epsilon_inf=1.361, p_mol=0.76, N_bulk=1.528e-3
+        ),
+        "Methanol": DielectricProperty(
+            epsilon_0=32.66, epsilon_inf=1.328, p_mol=0.791, N_bulk=2.203e-3
+        ),
+        "Octanol": DielectricProperty(
+            epsilon_0=10.30, epsilon_inf=2.036, p_mol=0.661, N_bulk=5.646e-4
+        ),
+        "EthylEther": DielectricProperty(
+            epsilon_0=4.34, epsilon_inf=1.82, p_mol=0.487, N_bulk=8.5e-4
+        ),
+        "Chlorobenzene": DielectricProperty(
+            epsilon_0=5.69, epsilon_inf=2.32, p_mol=0.72, N_bulk=8.74e-4
+        ),
+        "Isobutanol": DielectricProperty(
+            epsilon_0=17.93, epsilon_inf=1.949, p_mol=0.646, N_bulk=9.668e-4
+        ),
+        "CarbonDisulfide": DielectricProperty(
+            epsilon_0=2.641, epsilon_inf=2.641, p_mol=0.0, N_bulk=1.48e-3
+        ),
+        "Glyme": DielectricProperty(
+            epsilon_0=7.20, epsilon_inf=1.90, p_mol=0.0, N_bulk=8.586e-4
+        ),
+        "EthyleneGlycol": DielectricProperty(
+            epsilon_0=41.4, epsilon_inf=1.43, p_mol=0.0, N_bulk=1.60e-3
+        ),
+    }
 
 
 def antoine_pvap(T: float, A: float, B: float, C: float) -> float:
@@ -99,44 +103,48 @@ class CavitationProperty(NamedTuple):
     sigma_bulk: float  #: Bulk liquid surface tension [Eh/a0^2]
 
 
-CAVITATION_PROPERTIES: dict[str, CavitationProperty] = {
-    "H2O": CavitationProperty(
-        N_bulk=4.9383e-3,
-        R_vdw=1.385 * Unit.MAP["Angstrom"],
-        P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 7.31549, 1794.88, -34.764),
-        sigma_bulk=4.62e-5,
-    ),
-    "CHCl3": CavitationProperty(
-        N_bulk=1.109e-3,
-        R_vdw=2.53 * Unit.MAP["Angstrom"],
-        P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 5.96288, 1106.94, -54.598),
-        sigma_bulk=1.71e-5,
-    ),
-    "CCl4": CavitationProperty(
-        N_bulk=9.205e-4,
-        R_vdw=2.69 * Unit.MAP["Angstrom"],
-        P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 6.10445, 1265.63, -41.002),
-        sigma_bulk=1.68e-5,
-    ),
-    "CH3CN": CavitationProperty(
-        N_bulk=1.709e-3,
-        R_vdw=2.12 * Unit.MAP["Angstrom"],
-        P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 6.52111, 1492.375, -24.208),
-        sigma_bulk=1.88e-5,
-    ),
-    "DMSO": CavitationProperty(
-        N_bulk=1.256e-3,
-        R_vdw=2.378 * Unit.MAP["Angstrom"],
-        P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 7.23039, 2239.161, -29.215),
-        sigma_bulk=2.80e-5,
-    ),
-    "Octanol": CavitationProperty(
-        N_bulk=5.646e-4,
-        R_vdw=3.348 * Unit.MAP["Angstrom"],
-        P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 8.47682, 2603.359, -48.799),
-        sigma_bulk=1.766e-5,
-    ),
-}
+@cache
+def get_cavitation_properties() -> dict[str, CavitationProperty]:
+    """Return cached solvent cavitation property presets keyed by solvent name."""
+    a0 = Unit.MAP["Angstrom"]
+    return {
+        "H2O": CavitationProperty(
+            N_bulk=4.9383e-3,
+            R_vdw=1.385 * a0,
+            P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 7.31549, 1794.88, -34.764),
+            sigma_bulk=4.62e-5,
+        ),
+        "CHCl3": CavitationProperty(
+            N_bulk=1.109e-3,
+            R_vdw=2.53 * a0,
+            P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 5.96288, 1106.94, -54.598),
+            sigma_bulk=1.71e-5,
+        ),
+        "CCl4": CavitationProperty(
+            N_bulk=9.205e-4,
+            R_vdw=2.69 * a0,
+            P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 6.10445, 1265.63, -41.002),
+            sigma_bulk=1.68e-5,
+        ),
+        "CH3CN": CavitationProperty(
+            N_bulk=1.709e-3,
+            R_vdw=2.12 * a0,
+            P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 6.52111, 1492.375, -24.208),
+            sigma_bulk=1.88e-5,
+        ),
+        "DMSO": CavitationProperty(
+            N_bulk=1.256e-3,
+            R_vdw=2.378 * a0,
+            P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 7.23039, 2239.161, -29.215),
+            sigma_bulk=2.80e-5,
+        ),
+        "Octanol": CavitationProperty(
+            N_bulk=5.646e-4,
+            R_vdw=3.348 * a0,
+            P_vap=antoine_pvap(DEFAULT_TEMPERATURE, 8.47682, 2603.359, -48.799),
+            sigma_bulk=1.766e-5,
+        ),
+    }
 
 
 class IonProperty(NamedTuple):
@@ -156,13 +164,17 @@ class FluidIon:
     Rhs: float  #: Hard-sphere radius [a0]
 
 
-ION_PROPERTIES: dict[str, IonProperty] = {
-    "Na+": IonProperty(Z=+1.0, Rhs=0.986 * Unit.MAP["Angstrom"]),
-    "K+": IonProperty(Z=+1.0, Rhs=1.433 * Unit.MAP["Angstrom"]),
-    "Cl-": IonProperty(Z=-1.0, Rhs=1.837 * Unit.MAP["Angstrom"]),
-    "F-": IonProperty(Z=-1.0, Rhs=1.27 * Unit.MAP["Angstrom"]),
-    "ClO4-": IonProperty(Z=-1.0, Rhs=2.34 * Unit.MAP["Angstrom"]),
-}
+@cache
+def get_ion_properties() -> dict[str, IonProperty]:
+    """Return cached electrolyte ion property presets keyed by ion name."""
+    a0 = Unit.MAP["Angstrom"]
+    return {
+        "Na+": IonProperty(Z=+1.0, Rhs=0.986 * a0),
+        "K+": IonProperty(Z=+1.0, Rhs=1.433 * a0),
+        "Cl-": IonProperty(Z=-1.0, Rhs=1.837 * a0),
+        "F-": IonProperty(Z=-1.0, Rhs=1.27 * a0),
+        "ClO4-": IonProperty(Z=-1.0, Rhs=2.34 * a0),
+    }
 
 
 def set_component_properties(
@@ -202,7 +214,7 @@ def _resolve_single_ion(
     Z: float | None = None,
     Rhs: UnitOrFloat | None = None,
 ) -> FluidIon:
-    """Resolve one ion entry from `ION_PROPERTIES` with optional overrides."""
+    """Resolve one ion entry from :func:`get_ion_properties` with optional overrides."""
     if concentration is None:
         raise InvalidInputException(
             f"`concentration` must be specified for ion {name!r}."
@@ -215,7 +227,7 @@ def _resolve_single_ion(
     rhs_val = None if (Rhs is None) else float(Rhs)
 
     ion = FluidIon(name=name, concentration=conc, Z=0.0, Rhs=0.0)
-    set_component_properties(name, ION_PROPERTIES, dict(Z=Z, Rhs=rhs_val), ion)
+    set_component_properties(name, get_ion_properties(), dict(Z=Z, Rhs=rhs_val), ion)
     ion.Z = float(ion.Z)
     ion.Rhs = float(ion.Rhs)
     if abs(ion.Z) <= 1e-12:
@@ -241,7 +253,7 @@ def resolve_ions(
     """Resolve ion mapping (or JSON string from checkpoint) into `FluidIon` entries.
 
     Each value in `ions` may be a scalar/`Unit` concentration (loading defaults
-    from `ION_PROPERTIES`), a parameter dict with `concentration` and optional
+    from :func:`get_ion_properties`), a parameter dict with `concentration` and optional
     `Z`/`Rhs` overrides, or a `FluidIon` instance.
     """
     if isinstance(ions, str):
@@ -296,16 +308,13 @@ class FluidSite(NamedTuple):
     a_pol: float = 0.0  #: Exponential decay length of site polarizability [a0]
 
 
-_A0 = Unit.MAP["Angstrom"]
-_SIGMA_NUC_H = (1.20 * _A0) / 6.0
-_SIGMA_NUC_C = (1.70 * _A0) / 6.0
-_SIGMA_NUC_N = (1.55 * _A0) / 6.0
-_SIGMA_NUC_O = (1.52 * _A0) / 6.0
-_SIGMA_NUC_CL = (1.75 * _A0) / 6.0
+def _site_sigma_nuc(vdw_radius_angstrom: float) -> float:
+    return (vdw_radius_angstrom * Unit.MAP["Angstrom"]) / 6.0
 
 
 def _h2o_sites() -> tuple[FluidSite, ...]:
-    r_OH = 0.967 * _A0
+    a0 = Unit.MAP["Angstrom"]
+    r_OH = 0.967 * a0
     half_theta = 0.5 * 104.2 * math.pi / 180.0
     y_H = r_OH * math.sin(half_theta)
     z_H = r_OH * math.cos(half_theta)
@@ -319,7 +328,7 @@ def _h2o_sites() -> tuple[FluidSite, ...]:
             sigma_elec=0.36823,
             rc_elec=0.51523,
             Z_nuc=6.0,
-            sigma_nuc=_SIGMA_NUC_O,
+            sigma_nuc=_site_sigma_nuc(1.52),
             alpha=3.73,
             a_pol=0.32,
         ),
@@ -332,7 +341,7 @@ def _h2o_sites() -> tuple[FluidSite, ...]:
             sigma_elec=2.0 * 0.34641 / math.sqrt(math.pi),
             rc_elec=0.0,
             Z_nuc=1.0,
-            sigma_nuc=_SIGMA_NUC_H,
+            sigma_nuc=_site_sigma_nuc(1.20),
             alpha=3.30,
             a_pol=0.39,
         ),
@@ -340,9 +349,10 @@ def _h2o_sites() -> tuple[FluidSite, ...]:
 
 
 def _chcl3_sites() -> tuple[FluidSite, ...]:
-    z_C = 0.523 * _A0
-    r_CCl = 1.804 * _A0
-    r_CH = 1.091 * _A0
+    a0 = Unit.MAP["Angstrom"]
+    z_C = 0.523 * a0
+    r_CCl = 1.804 * a0
+    r_CH = 1.091 * a0
     theta = 107.8 * math.pi / 180.0
     rho_Cl = r_CCl * math.sin(theta)
     z_Cl = z_C + r_CCl * math.cos(theta)
@@ -357,7 +367,7 @@ def _chcl3_sites() -> tuple[FluidSite, ...]:
             sigma_elec=0.48,
             rc_elec=0.67,
             Z_nuc=4.0,
-            sigma_nuc=_SIGMA_NUC_C,
+            sigma_nuc=_site_sigma_nuc(1.70),
             alpha=6.05,
             a_pol=0.36,
         ),
@@ -370,7 +380,7 @@ def _chcl3_sites() -> tuple[FluidSite, ...]:
             sigma_elec=2.0 * 0.36 / math.sqrt(math.pi),
             rc_elec=0.0,
             Z_nuc=1.0,
-            sigma_nuc=_SIGMA_NUC_H,
+            sigma_nuc=_site_sigma_nuc(1.20),
             alpha=9.13,
             a_pol=0.41,
         ),
@@ -387,7 +397,7 @@ def _chcl3_sites() -> tuple[FluidSite, ...]:
             sigma_elec=0.51,
             rc_elec=1.01,
             Z_nuc=7.0,
-            sigma_nuc=_SIGMA_NUC_CL,
+            sigma_nuc=_site_sigma_nuc(1.75),
             alpha=15.8,
             a_pol=0.46,
         ),
@@ -395,7 +405,8 @@ def _chcl3_sites() -> tuple[FluidSite, ...]:
 
 
 def _ccl4_sites() -> tuple[FluidSite, ...]:
-    r_CCl = 1.801 * _A0
+    a0 = Unit.MAP["Angstrom"]
+    r_CCl = 1.801 * a0
     s8_9 = math.sqrt(8.0) / 3.0
     s3_2 = math.sqrt(0.75)
     return (
@@ -408,7 +419,7 @@ def _ccl4_sites() -> tuple[FluidSite, ...]:
             sigma_elec=0.37,
             rc_elec=0.53,
             Z_nuc=4.0,
-            sigma_nuc=_SIGMA_NUC_C,
+            sigma_nuc=_site_sigma_nuc(1.70),
             alpha=5.24,
             a_pol=0.35,
         ),
@@ -426,7 +437,7 @@ def _ccl4_sites() -> tuple[FluidSite, ...]:
             sigma_elec=0.52,
             rc_elec=1.04,
             Z_nuc=7.0,
-            sigma_nuc=_SIGMA_NUC_CL,
+            sigma_nuc=_site_sigma_nuc(1.75),
             alpha=18.1,
             a_pol=0.47,
         ),
@@ -434,10 +445,11 @@ def _ccl4_sites() -> tuple[FluidSite, ...]:
 
 
 def _ch3cn_sites() -> tuple[FluidSite, ...]:
-    z_C2 = 0.165 * _A0
-    r_CC = 1.462 * _A0
-    r_CN = 1.161 * _A0
-    r_CH = 1.098 * _A0
+    a0 = Unit.MAP["Angstrom"]
+    z_C2 = 0.165 * a0
+    r_CC = 1.462 * a0
+    r_CN = 1.161 * a0
+    r_CH = 1.098 * a0
     theta = 110.22 * math.pi / 180.0
     rho_H = r_CH * math.sin(theta)
     z_H = z_C2 - r_CC + r_CH * math.cos(theta)
@@ -450,7 +462,7 @@ def _ch3cn_sites() -> tuple[FluidSite, ...]:
             Z_elec=4.7128,
             a_elec=0.44,
             Z_nuc=4.0,
-            sigma_nuc=_SIGMA_NUC_C,
+            sigma_nuc=_site_sigma_nuc(1.70),
             alpha=4.49,
             a_pol=0.35,
         ),
@@ -461,7 +473,7 @@ def _ch3cn_sites() -> tuple[FluidSite, ...]:
             Z_elec=3.4832,
             a_elec=0.39,
             Z_nuc=4.0,
-            sigma_nuc=_SIGMA_NUC_C,
+            sigma_nuc=_site_sigma_nuc(1.70),
             alpha=7.18,
             a_pol=0.39,
         ),
@@ -476,7 +488,7 @@ def _ch3cn_sites() -> tuple[FluidSite, ...]:
             Z_elec=0.7659,
             a_elec=0.28,
             Z_nuc=1.0,
-            sigma_nuc=_SIGMA_NUC_H,
+            sigma_nuc=_site_sigma_nuc(1.20),
             alpha=4.33,
             a_pol=0.37,
         ),
@@ -487,23 +499,26 @@ def _ch3cn_sites() -> tuple[FluidSite, ...]:
             Z_elec=5.5063,
             a_elec=0.37,
             Z_nuc=5.0,
-            sigma_nuc=_SIGMA_NUC_N,
+            sigma_nuc=_site_sigma_nuc(1.55),
             alpha=5.85,
             a_pol=0.35,
         ),
     )
 
 
-SOLVENT_SITES: dict[str, tuple[FluidSite, ...]] = {
-    "H2O": _h2o_sites(),
-    "CHCl3": _chcl3_sites(),
-    "CCl4": _ccl4_sites(),
-    "CH3CN": _ch3cn_sites(),
-}
+@cache
+def get_solvent_sites() -> dict[str, tuple[FluidSite, ...]]:
+    """Return cached molecular site geometries/densities keyed by solvent name."""
+    return {
+        "H2O": _h2o_sites(),
+        "CHCl3": _chcl3_sites(),
+        "CCl4": _ccl4_sites(),
+        "CH3CN": _ch3cn_sites(),
+    }
 
 
 def _clo4_sites() -> tuple[FluidSite, ...]:
-    d = 1.563 * _A0 / math.sqrt(3.0)
+    d = 1.563 * Unit.MAP["Angstrom"] / math.sqrt(3.0)
     return (
         FluidSite(
             "Cl",
@@ -514,7 +529,7 @@ def _clo4_sites() -> tuple[FluidSite, ...]:
             sigma_elec=0.45657,
             rc_elec=0.93371,
             Z_nuc=7.0,
-            sigma_nuc=_SIGMA_NUC_CL,
+            sigma_nuc=_site_sigma_nuc(1.75),
         ),
         FluidSite(
             "O",
@@ -525,63 +540,66 @@ def _clo4_sites() -> tuple[FluidSite, ...]:
             sigma_elec=0.37371,
             rc_elec=0.51636,
             Z_nuc=6.0,
-            sigma_nuc=_SIGMA_NUC_O,
+            sigma_nuc=_site_sigma_nuc(1.52),
         ),
     )
 
 
-ION_SITES: dict[str, tuple[FluidSite, ...]] = {
-    "Na+": (
-        FluidSite(
-            "Na",
-            11,
-            ((0.0, 0.0, 0.0),),
-            Z_elec=8.1383,
-            a_elec=0.19682,
-            sigma_elec=0.41314,
-            rc_elec=0.71491,
-            Z_nuc=9.1383,
-            sigma_nuc=(1.16 * _A0) / 6.0,
+@cache
+def get_ion_sites() -> dict[str, tuple[FluidSite, ...]]:
+    """Return cached electrolyte ion site geometries/densities keyed by ion name."""
+    return {
+        "Na+": (
+            FluidSite(
+                "Na",
+                11,
+                ((0.0, 0.0, 0.0),),
+                Z_elec=8.1383,
+                a_elec=0.19682,
+                sigma_elec=0.41314,
+                rc_elec=0.71491,
+                Z_nuc=9.1383,
+                sigma_nuc=_site_sigma_nuc(1.16),
+            ),
         ),
-    ),
-    "K+": (
-        FluidSite(
-            "K",
-            19,
-            ((0.0, 0.0, 0.0),),
-            Z_elec=8.3230,
-            a_elec=0.35529,
-            sigma_elec=0.45583,
-            rc_elec=0.82179,
-            Z_nuc=9.3230,
-            sigma_nuc=(1.51 * _A0) / 6.0,
+        "K+": (
+            FluidSite(
+                "K",
+                19,
+                ((0.0, 0.0, 0.0),),
+                Z_elec=8.3230,
+                a_elec=0.35529,
+                sigma_elec=0.45583,
+                rc_elec=0.82179,
+                Z_nuc=9.3230,
+                sigma_nuc=_site_sigma_nuc(1.51),
+            ),
         ),
-    ),
-    "Cl-": (
-        FluidSite(
-            "Cl",
-            17,
-            ((0.0, 0.0, 0.0),),
-            Z_elec=9.6677,
-            a_elec=0.54615,
-            sigma_elec=2.0 * 0.54615 / math.sqrt(math.pi),
-            rc_elec=0.0,
-            Z_nuc=8.6677,
-            sigma_nuc=(1.67 * _A0) / 6.0,
+        "Cl-": (
+            FluidSite(
+                "Cl",
+                17,
+                ((0.0, 0.0, 0.0),),
+                Z_elec=9.6677,
+                a_elec=0.54615,
+                sigma_elec=2.0 * 0.54615 / math.sqrt(math.pi),
+                rc_elec=0.0,
+                Z_nuc=8.6677,
+                sigma_nuc=_site_sigma_nuc(1.67),
+            ),
         ),
-    ),
-    "F-": (
-        FluidSite(
-            "F",
-            9,
-            ((0.0, 0.0, 0.0),),
-            Z_elec=8.0,
-            a_elec=0.38886,
-            sigma_elec=2.0 * 0.38886 / math.sqrt(math.pi),
-            rc_elec=0.0,
-            Z_nuc=7.0,
-            sigma_nuc=(1.19 * _A0) / 6.0,
+        "F-": (
+            FluidSite(
+                "F",
+                9,
+                ((0.0, 0.0, 0.0),),
+                Z_elec=8.0,
+                a_elec=0.38886,
+                sigma_elec=2.0 * 0.38886 / math.sqrt(math.pi),
+                rc_elec=0.0,
+                Z_nuc=7.0,
+                sigma_nuc=_site_sigma_nuc(1.19),
+            ),
         ),
-    ),
-    "ClO4-": _clo4_sites(),
-}
+        "ClO4-": _clo4_sites(),
+    }

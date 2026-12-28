@@ -6,7 +6,6 @@ import math
 from typing import Any
 
 import numpy as np
-from scipy import optimize
 import torch
 
 from qimpy import Energy, TreeNode, log, rc
@@ -18,9 +17,9 @@ from qimpy.math import quintic_spline
 from qimpy.profiler import stopwatch
 from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
-    DIELECTRIC_PROPERTIES,
     FluidIon,
     calc_kappa_sq,
+    get_dielectric_properties,
     resolve_ions,
     set_component_properties,
 )
@@ -176,7 +175,7 @@ class Nonlinear(Minimize[FieldH]):
         self._linear_screening = bool(linear_screening)
         set_component_properties(
             solvent,
-            DIELECTRIC_PROPERTIES,
+            get_dielectric_properties(),
             dict(
                 epsilon_0=epsilon_0,
                 epsilon_inf=epsilon_inf,
@@ -604,6 +603,8 @@ class _DielectricLookup:
         if linear:
             self.poly_coeff = None
             return
+        from scipy import optimize
+
         X = (eps_inf - 1.0) * T / (4.0 * math.pi * Np * p_mol)
 
         def calc_functions(eps: float) -> tuple[float, float]:
@@ -708,6 +709,7 @@ class _ScreeningLookup:
         if linear:
             self.poly_coeff = None
             return
+        from scipy import optimize
 
         self.NT = N_ion * T
         self.Z_by_T = Z_anion / T

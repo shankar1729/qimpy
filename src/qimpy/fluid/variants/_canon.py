@@ -1,6 +1,7 @@
 """CANON (Charge-Asymmetric Nonlinear Optimally-Nonlocal) fluid variant."""
 
 from __future__ import annotations
+from functools import cache
 import math
 from typing import NamedTuple
 
@@ -18,7 +19,7 @@ from .._nonlocal import (
     spherical_shell_kernel,
     spherical_shell_kernel_prime_by_G,
 )
-from .._solvent_properties import CAVITATION_PROPERTIES, set_component_properties
+from .._solvent_properties import get_cavitation_properties, set_component_properties
 from ._isodensity import surface_cavitation
 
 
@@ -86,7 +87,7 @@ class CANON(TreeNode):
         super().__init__()
         set_component_properties(
             solvent,
-            CANON_PARAMS,
+            self._get_params(),
             dict(
                 eta_w_diel=eta_w_diel,
                 cavity_tension=cavity_tension,
@@ -95,7 +96,7 @@ class CANON(TreeNode):
             self,
         )
         set_component_properties(
-            solvent, CAVITATION_PROPERTIES, dict(R_vdw=R_vdw), self
+            solvent, get_cavitation_properties(), dict(R_vdw=R_vdw), self
         )
         self.eta_w_diel = float(self.eta_w_diel)
         self.cavity_tension = float(self.cavity_tension)
@@ -123,6 +124,17 @@ class CANON(TreeNode):
         self._shape_ion = None
         self._rho_tilde = None
         self._kernels = None
+
+    @staticmethod
+    @cache
+    def _get_params() -> dict[str, "CANON_Params"]:
+        return {
+            "H2O": CANON_Params(
+                eta_w_diel=2.4,
+                cavity_tension=5.0e-5,
+                phi_cavity=-0.035,
+            ),
+        }
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
@@ -399,12 +411,3 @@ class CANON_Params(NamedTuple):
     eta_w_diel: float  #: Dielectric cavity expansion width [a0]
     cavity_tension: float  #: Cavitation + dispersion surface tension [Eh/a0^2]
     phi_cavity: float  #: Cavity potential for charge asymmetry [Eh]
-
-
-CANON_PARAMS: dict[str, CANON_Params] = {
-    "H2O": CANON_Params(
-        eta_w_diel=2.4,
-        cavity_tension=5.0e-5,
-        phi_cavity=-0.035,
-    ),
-}

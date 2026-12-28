@@ -2,8 +2,6 @@ from __future__ import annotations
 from typing import NamedTuple
 
 import numpy as np
-from scipy.integrate import quad_vec
-from scipy.special import exp1, i0e, j0, j1, k0, k0e, k1
 import torch
 
 from qimpy import log, rc
@@ -274,6 +272,8 @@ class KernelCylindrical(KernelCached):
         RG_plane = Rc * G.G_plane
         RG_axis = Rc * G.G_axis
         RG_axis_safe = torch.where(G.G_axis > 0.0, RG_axis, 1.0)
+        from scipy.special import j0, j1, k0, k1
+
         J0 = rc.from_np(j0(rc.to_np(RG_plane)))
         J1 = rc.from_np(j1(rc.to_np(RG_plane)))
         K0 = rc.from_np(k0(rc.to_np(RG_axis_safe)))
@@ -601,6 +601,8 @@ class _Cbar:
 
 def _cbar_k0(sigma: float, rho: np.ndarray, rho0: float = 1.0) -> np.ndarray:
     """Compute Cbar_0^sigma(rho) analytically via exponential integral E_1."""
+    from scipy.special import exp1
+
     hlf_sigma_inv_sq = 0.5 / (sigma * sigma)
     x = hlf_sigma_inv_sq * (rho * rho)
     x0 = hlf_sigma_inv_sq * (rho0 * rho0)
@@ -617,6 +619,9 @@ def _cbar_k0(sigma: float, rho: np.ndarray, rho0: float = 1.0) -> np.ndarray:
 
 def _log_cbar_k_positive(ks: np.ndarray, sigma: float, rhos: np.ndarray) -> np.ndarray:
     """Compute log(Cbar_k^sigma(rho)) for k > 0 across shape (len(ks), len(rhos))."""
+    from scipy.integrate import quad_vec
+    from scipy.special import i0e, k0e
+
     K_grid, R_grid = np.broadcast_arrays(ks[:, None] * sigma, rhos[None, :] / sigma)
     asymp = R_grid * (R_grid - 2.0 * K_grid) > 100.0
     out = np.empty_like(R_grid)

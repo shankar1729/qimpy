@@ -5,7 +5,6 @@ from numbers import Integral
 import numpy as np
 import torch
 import torch.distributed as dist
-from scipy import optimize
 
 from qimpy import rc, log, TreeNode, Energy, dft
 from qimpy.profiler import stopwatch
@@ -374,6 +373,8 @@ class Fillings(TreeNode):
             sigma_cur = self.sigma
             compute_NM(np.array([]))  # both mu and B are fixed
         elif not self.M_constrain:
+            from scipy import optimize
+
             # Only mu is free: use a stable bracketing algorithm
             # --- Find a bracketing interval:
             def root_func1d(mu: float) -> float:
@@ -392,6 +393,8 @@ class Fillings(TreeNode):
             mu_max = expand_range(+1)
             self.mu = optimize.brentq(root_func1d, mu_min, mu_max)
         else:  # B is free: use a quasi-Newton method
+            from scipy import optimize
+
             # Find mu and/or B to match N and/or M as appropriate:
             # --- start with a larger sigma and reduce down for stability:
             eig_diff_max = globalreduce.max(eig.diff(dim=-1), el.kpoints.group).item()

@@ -1,6 +1,7 @@
 """CANDLE (charge-asymmetric nonlocally-determined local-electric) solvation variant."""
 
 from __future__ import annotations
+from functools import cache
 import math
 from typing import NamedTuple
 
@@ -11,8 +12,8 @@ from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.io import CheckpointContext, CheckpointPath
 from .._cavity import CavityFields
 from .._solvent_properties import (
-    CAVITATION_PROPERTIES,
     DEFAULT_TEMPERATURE,
+    get_cavitation_properties,
     set_component_properties,
 )
 from .._nonlocal import (
@@ -113,7 +114,7 @@ class CANDLE(TreeNode):
         super().__init__()
         set_component_properties(
             solvent,
-            CANDLE_PARAMS,
+            self._get_params(),
             dict(
                 nc=nc,
                 sigma=sigma,
@@ -126,7 +127,7 @@ class CANDLE(TreeNode):
         )
         set_component_properties(
             solvent,
-            CAVITATION_PROPERTIES,
+            get_cavitation_properties(),
             dict(N_bulk=N_bulk, R_vdw=R_vdw, P_vap=P_vap, sigma_bulk=sigma_bulk),
             self,
         )
@@ -134,6 +135,28 @@ class CANDLE(TreeNode):
         self.zero_nyquist = zero_nyquist
         self.sigma_vdw = _compute_sigma_vdw(self.Z_tot, self.R_vdw, self.nc)
         self._kernels = None
+
+    @staticmethod
+    @cache
+    def _get_params() -> dict[str, "CANDLE_Params"]:
+        return {
+            "H2O": CANDLE_Params(
+                nc=1.42e-3,
+                sigma=0.5**0.5,
+                eta_w_diel=1.46,
+                p_cavity=36.5,
+                Z_tot=8.0,
+                sqrt_c6_eff=0.770,
+            ),
+            "CH3CN": CANDLE_Params(
+                nc=1.42e-3,
+                sigma=0.5**0.5,
+                eta_w_diel=3.15,
+                p_cavity=-31.0,
+                Z_tot=16.0,
+                sqrt_c6_eff=2.21,
+            ),
+        }
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, context: CheckpointContext
@@ -462,23 +485,3 @@ class CANDLE_Params(NamedTuple):
     p_cavity: float  #: Electric-field asymmetry sensitivity [e*a0/Eh]
     Z_tot: float  #: Total valence electrons per solvent molecule
     sqrt_c6_eff: float  #: sqrt(effective solvent C6) [sqrt(J/mol)*nm^3]
-
-
-CANDLE_PARAMS: dict[str, CANDLE_Params] = {
-    "H2O": CANDLE_Params(
-        nc=1.42e-3,
-        sigma=0.5**0.5,
-        eta_w_diel=1.46,
-        p_cavity=36.5,
-        Z_tot=8.0,
-        sqrt_c6_eff=0.770,
-    ),
-    "CH3CN": CANDLE_Params(
-        nc=1.42e-3,
-        sigma=0.5**0.5,
-        eta_w_diel=3.15,
-        p_cavity=-31.0,
-        Z_tot=16.0,
-        sqrt_c6_eff=2.21,
-    ),
-}
