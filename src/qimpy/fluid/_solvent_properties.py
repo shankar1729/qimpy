@@ -263,3 +263,312 @@ def resolve_ions(
 def calc_kappa_sq(ions: Sequence[FluidIon], T: float) -> float:
     """Return bulk Debye screening factor ``4*pi * sum(N_i * Z_i**2) / T`` [a0^-2]."""
     return (4.0 * math.pi / T) * sum(ion.concentration * (ion.Z**2) for ion in ions)
+
+
+class FluidSite(NamedTuple):
+    """Molecular site geometry and radial density/polarizability parameters."""
+
+    name: str  #: Site identifier
+    atomic_number: int  #: Nuclear atomic number (0 for dummy/void sites)
+    positions: tuple[tuple[float, float, float], ...]  #: Site coordinates [a0]
+    Z_elec: float = 0.0  #: Site electron count
+    a_elec: float = 0.0  #: Exponential decay length of site electron density [a0]
+    sigma_elec: float = (
+        0.0  #: Optional erfc smoothing width for peaked exponential [a0]
+    )
+    rc_elec: float = 0.0  #: Optional cutoff radius for peaked exponential [a0]
+    Z_nuc: float = 0.0  #: Site core/nuclear positive charge
+    sigma_nuc: float = 0.0  #: Gaussian width of nuclear charge [a0]
+    alpha: float = 0.0  #: Site static dipole polarizability [a0^3]
+    a_pol: float = 0.0  #: Exponential decay length of site polarizability [a0]
+
+
+_A0 = Unit.MAP["Angstrom"]
+_SIGMA_NUC_H = (1.20 * _A0) / 6.0
+_SIGMA_NUC_C = (1.70 * _A0) / 6.0
+_SIGMA_NUC_N = (1.55 * _A0) / 6.0
+_SIGMA_NUC_O = (1.52 * _A0) / 6.0
+_SIGMA_NUC_CL = (1.75 * _A0) / 6.0
+
+
+def _h2o_sites() -> tuple[FluidSite, ...]:
+    r_OH = 0.967 * _A0
+    half_theta = 0.5 * 104.2 * math.pi / 180.0
+    y_H = r_OH * math.sin(half_theta)
+    z_H = r_OH * math.cos(half_theta)
+    return (
+        FluidSite(
+            "O",
+            8,
+            ((0.0, 0.0, 0.0),),
+            Z_elec=6.826,
+            a_elec=0.36935,
+            sigma_elec=0.36823,
+            rc_elec=0.51523,
+            Z_nuc=6.0,
+            sigma_nuc=_SIGMA_NUC_O,
+            alpha=3.73,
+            a_pol=0.32,
+        ),
+        FluidSite(
+            "H",
+            1,
+            ((0.0, -y_H, z_H), (0.0, +y_H, z_H)),
+            Z_elec=0.587,
+            a_elec=0.34641,
+            sigma_elec=2.0 * 0.34641 / math.sqrt(math.pi),
+            rc_elec=0.0,
+            Z_nuc=1.0,
+            sigma_nuc=_SIGMA_NUC_H,
+            alpha=3.30,
+            a_pol=0.39,
+        ),
+    )
+
+
+def _chcl3_sites() -> tuple[FluidSite, ...]:
+    z_C = 0.523 * _A0
+    r_CCl = 1.804 * _A0
+    r_CH = 1.091 * _A0
+    theta = 107.8 * math.pi / 180.0
+    rho_Cl = r_CCl * math.sin(theta)
+    z_Cl = z_C + r_CCl * math.cos(theta)
+    s3_2 = math.sqrt(0.75)
+    return (
+        FluidSite(
+            "C",
+            6,
+            ((0.0, 0.0, z_C),),
+            Z_elec=4.256,
+            a_elec=0.49,
+            sigma_elec=0.48,
+            rc_elec=0.67,
+            Z_nuc=4.0,
+            sigma_nuc=_SIGMA_NUC_C,
+            alpha=6.05,
+            a_pol=0.36,
+        ),
+        FluidSite(
+            "H",
+            1,
+            ((0.0, 0.0, z_C + r_CH),),
+            Z_elec=0.756,
+            a_elec=0.36,
+            sigma_elec=2.0 * 0.36 / math.sqrt(math.pi),
+            rc_elec=0.0,
+            Z_nuc=1.0,
+            sigma_nuc=_SIGMA_NUC_H,
+            alpha=9.13,
+            a_pol=0.41,
+        ),
+        FluidSite(
+            "Cl",
+            17,
+            (
+                (0.0, rho_Cl, z_Cl),
+                (+s3_2 * rho_Cl, -0.5 * rho_Cl, z_Cl),
+                (-s3_2 * rho_Cl, -0.5 * rho_Cl, z_Cl),
+            ),
+            Z_elec=6.996,
+            a_elec=0.45,
+            sigma_elec=0.51,
+            rc_elec=1.01,
+            Z_nuc=7.0,
+            sigma_nuc=_SIGMA_NUC_CL,
+            alpha=15.8,
+            a_pol=0.46,
+        ),
+    )
+
+
+def _ccl4_sites() -> tuple[FluidSite, ...]:
+    r_CCl = 1.801 * _A0
+    s8_9 = math.sqrt(8.0) / 3.0
+    s3_2 = math.sqrt(0.75)
+    return (
+        FluidSite(
+            "C",
+            6,
+            ((0.0, 0.0, 0.0),),
+            Z_elec=4.980,
+            a_elec=0.61,
+            sigma_elec=0.37,
+            rc_elec=0.53,
+            Z_nuc=4.0,
+            sigma_nuc=_SIGMA_NUC_C,
+            alpha=5.24,
+            a_pol=0.35,
+        ),
+        FluidSite(
+            "Cl",
+            17,
+            (
+                (0.0, 0.0, r_CCl),
+                (0.0, r_CCl * s8_9, -r_CCl / 3.0),
+                (+s3_2 * r_CCl * s8_9, -0.5 * r_CCl * s8_9, -r_CCl / 3.0),
+                (-s3_2 * r_CCl * s8_9, -0.5 * r_CCl * s8_9, -r_CCl / 3.0),
+            ),
+            Z_elec=6.755,
+            a_elec=0.44,
+            sigma_elec=0.52,
+            rc_elec=1.04,
+            Z_nuc=7.0,
+            sigma_nuc=_SIGMA_NUC_CL,
+            alpha=18.1,
+            a_pol=0.47,
+        ),
+    )
+
+
+def _ch3cn_sites() -> tuple[FluidSite, ...]:
+    z_C2 = 0.165 * _A0
+    r_CC = 1.462 * _A0
+    r_CN = 1.161 * _A0
+    r_CH = 1.098 * _A0
+    theta = 110.22 * math.pi / 180.0
+    rho_H = r_CH * math.sin(theta)
+    z_H = z_C2 - r_CC + r_CH * math.cos(theta)
+    s3_2 = math.sqrt(0.75)
+    return (
+        FluidSite(
+            "C1",
+            6,
+            ((0.0, 0.0, z_C2 - r_CC),),
+            Z_elec=4.7128,
+            a_elec=0.44,
+            Z_nuc=4.0,
+            sigma_nuc=_SIGMA_NUC_C,
+            alpha=4.49,
+            a_pol=0.35,
+        ),
+        FluidSite(
+            "C2",
+            6,
+            ((0.0, 0.0, z_C2),),
+            Z_elec=3.4832,
+            a_elec=0.39,
+            Z_nuc=4.0,
+            sigma_nuc=_SIGMA_NUC_C,
+            alpha=7.18,
+            a_pol=0.39,
+        ),
+        FluidSite(
+            "H",
+            1,
+            (
+                (0.0, rho_H, z_H),
+                (+s3_2 * rho_H, -0.5 * rho_H, z_H),
+                (-s3_2 * rho_H, -0.5 * rho_H, z_H),
+            ),
+            Z_elec=0.7659,
+            a_elec=0.28,
+            Z_nuc=1.0,
+            sigma_nuc=_SIGMA_NUC_H,
+            alpha=4.33,
+            a_pol=0.37,
+        ),
+        FluidSite(
+            "N",
+            7,
+            ((0.0, 0.0, z_C2 + r_CN),),
+            Z_elec=5.5063,
+            a_elec=0.37,
+            Z_nuc=5.0,
+            sigma_nuc=_SIGMA_NUC_N,
+            alpha=5.85,
+            a_pol=0.35,
+        ),
+    )
+
+
+SOLVENT_SITES: dict[str, tuple[FluidSite, ...]] = {
+    "H2O": _h2o_sites(),
+    "CHCl3": _chcl3_sites(),
+    "CCl4": _ccl4_sites(),
+    "CH3CN": _ch3cn_sites(),
+}
+
+
+def _clo4_sites() -> tuple[FluidSite, ...]:
+    d = 1.563 * _A0 / math.sqrt(3.0)
+    return (
+        FluidSite(
+            "Cl",
+            17,
+            ((0.0, 0.0, 0.0),),
+            Z_elec=6.2308,
+            a_elec=0.48793,
+            sigma_elec=0.45657,
+            rc_elec=0.93371,
+            Z_nuc=7.0,
+            sigma_nuc=_SIGMA_NUC_CL,
+        ),
+        FluidSite(
+            "O",
+            8,
+            ((d, d, d), (d, -d, -d), (-d, d, -d), (-d, -d, d)),
+            Z_elec=6.4423,
+            a_elec=0.36013,
+            sigma_elec=0.37371,
+            rc_elec=0.51636,
+            Z_nuc=6.0,
+            sigma_nuc=_SIGMA_NUC_O,
+        ),
+    )
+
+
+ION_SITES: dict[str, tuple[FluidSite, ...]] = {
+    "Na+": (
+        FluidSite(
+            "Na",
+            11,
+            ((0.0, 0.0, 0.0),),
+            Z_elec=8.1383,
+            a_elec=0.19682,
+            sigma_elec=0.41314,
+            rc_elec=0.71491,
+            Z_nuc=9.1383,
+            sigma_nuc=(1.16 * _A0) / 6.0,
+        ),
+    ),
+    "K+": (
+        FluidSite(
+            "K",
+            19,
+            ((0.0, 0.0, 0.0),),
+            Z_elec=8.3230,
+            a_elec=0.35529,
+            sigma_elec=0.45583,
+            rc_elec=0.82179,
+            Z_nuc=9.3230,
+            sigma_nuc=(1.51 * _A0) / 6.0,
+        ),
+    ),
+    "Cl-": (
+        FluidSite(
+            "Cl",
+            17,
+            ((0.0, 0.0, 0.0),),
+            Z_elec=9.6677,
+            a_elec=0.54615,
+            sigma_elec=2.0 * 0.54615 / math.sqrt(math.pi),
+            rc_elec=0.0,
+            Z_nuc=8.6677,
+            sigma_nuc=(1.67 * _A0) / 6.0,
+        ),
+    ),
+    "F-": (
+        FluidSite(
+            "F",
+            9,
+            ((0.0, 0.0, 0.0),),
+            Z_elec=8.0,
+            a_elec=0.38886,
+            sigma_elec=2.0 * 0.38886 / math.sqrt(math.pi),
+            rc_elec=0.0,
+            Z_nuc=7.0,
+            sigma_nuc=(1.19 * _A0) / 6.0,
+        ),
+    ),
+    "ClO4-": _clo4_sites(),
+}

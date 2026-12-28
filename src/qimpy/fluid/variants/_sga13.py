@@ -9,7 +9,7 @@ import torch
 
 from qimpy import Energy, TreeNode
 from qimpy.grid import FieldH, FieldR, Grid
-from qimpy.io import CheckpointPath, InvalidInputException, Unit
+from qimpy.io import CheckpointPath, InvalidInputException
 from .._cavity import CavityFields
 from .._nonlocal import (
     ball_expansion_kernel,
@@ -21,6 +21,7 @@ from .._nonlocal import (
 from .._solvent_properties import (
     CAVITATION_PROPERTIES,
     DEFAULT_TEMPERATURE,
+    SOLVENT_SITES,
     set_component_properties,
 )
 
@@ -108,9 +109,22 @@ class SGA13(TreeNode):
         set_component_properties(
             solvent,
             SGA13_PARAMS,
-            dict(vdw_scale=vdw_scale, R_es=R_es, sites=sites),
+            dict(vdw_scale=vdw_scale, R_es=R_es),
             self,
         )
+        if sites is None:
+            sites = (
+                [
+                    (
+                        site.atomic_number,
+                        tuple(math.hypot(*pos) for pos in site.positions),
+                    )
+                    for site in SOLVENT_SITES[solvent]
+                    if site.atomic_number != 0
+                ]
+                if (solvent in SOLVENT_SITES)
+                else ()
+            )
         set_component_properties(
             solvent,
             CAVITATION_PROPERTIES,
@@ -124,7 +138,7 @@ class SGA13(TreeNode):
         self.P_vap = float(self.P_vap)
         self.sigma_bulk = float(self.sigma_bulk)
         self.sites = tuple(
-            (int(Z), tuple(float(r) for r in radii)) for Z, radii in self.sites
+            (int(Z), tuple(float(r) for r in radii)) for Z, radii in sites
         )
 
         if self.nc <= 0.0:
@@ -281,7 +295,7 @@ class SGA13(TreeNode):
         self._shape_vdw.requires_grad_(False, clear=True)
 
 
-# --- Solvent molecular site geometries and SGA13 parameters ---
+# --- SGA13 solvent parameter table ---
 
 
 class SGA13_Params(NamedTuple):
@@ -289,52 +303,11 @@ class SGA13_Params(NamedTuple):
 
     vdw_scale: float  #: Dispersion scaling factor (D2 s6)
     R_es: float  #: Electrostatic solvent radius [a0]
-    sites: tuple[
-        tuple[int, tuple[float, ...]], ...
-    ]  #: Atomic sites `(Z, (r_site, ...))`
-
-
-_A0 = Unit.MAP["Angstrom"]
-
-
-def _chcl3_sites() -> tuple[tuple[int, tuple[float, ...]], ...]:
-    z_C = 0.523 * _A0
-    r_CCl = 1.804 * _A0
-    r_CH = 1.091 * _A0
-    theta = 107.8 * math.pi / 180.0
-    r_Cl = math.hypot(r_CCl * math.sin(theta), z_C + r_CCl * math.cos(theta))
-    return (
-        (6, (z_C,)),
-        (1, (z_C + r_CH,)),
-        (17, (r_Cl, r_Cl, r_Cl)),
-    )
-
-
-def _ch3cn_sites() -> tuple[tuple[int, tuple[float, ...]], ...]:
-    z_C2 = 0.165 * _A0
-    r_CC = 1.462 * _A0
-    r_CN = 1.161 * _A0
-    r_CH = 1.098 * _A0
-    theta = 110.22 * math.pi / 180.0
-    r_H = math.hypot(r_CH * math.sin(theta), z_C2 - r_CC + r_CH * math.cos(theta))
-    return (
-        (6, (abs(z_C2 - r_CC), z_C2)),
-        (1, (r_H, r_H, r_H)),
-        (7, (z_C2 + r_CN,)),
-    )
 
 
 SGA13_PARAMS: dict[str, SGA13_Params] = {
-    "H2O": SGA13_Params(
-        vdw_scale=0.538,
-        R_es=1.42,
-        sites=((8, (0.0,)), (1, (0.967 * _A0, 0.967 * _A0))),
-    ),
-    "CHCl3": SGA13_Params(vdw_scale=1.315, R_es=2.22, sites=_chcl3_sites()),
-    "CCl4": SGA13_Params(
-        vdw_scale=1.238,
-        R_es=1.90,
-        sites=((6, (0.0,)), (17, (1.801 * _A0,) * 4)),
-    ),
-    "CH3CN": SGA13_Params(vdw_scale=0.6, R_es=2.6, sites=_ch3cn_sites()),
+    "H2O": SGA13_Params(vdw_scale=0.538, R_es=1.42),
+    "CHCl3": SGA13_Params(vdw_scale=1.315, R_es=2.22),
+    "CCl4": SGA13_Params(vdw_scale=1.238, R_es=1.90),
+    "CH3CN": SGA13_Params(vdw_scale=0.6, R_es=2.6),
 }

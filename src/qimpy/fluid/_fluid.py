@@ -10,6 +10,7 @@ from qimpy.grid.coulomb import Coulomb
 from ._cavity import CavityFields
 from ._linear import Linear
 from ._nonlinear import Nonlinear
+from ._salsa import SaLSA
 from ._solvent_properties import DEFAULT_TEMPERATURE
 
 
@@ -52,6 +53,7 @@ class Fluid(TreeNode):
         ions: Mapping[str, Any] | None = None,
         linear: dict | Linear | None = None,
         nonlinear: dict | Nonlinear | None = None,
+        salsa: dict | SaLSA | None = None,
     ) -> None:
         """Specify one of the supported fluid models.
         Defaults to the Null model (no solvation) if none specified.
@@ -68,6 +70,8 @@ class Fluid(TreeNode):
             :yaml:`Linear-response solvation model.`
         nonlinear
             :yaml:`Nonlinear Poisson-Boltzmann / steric solvation model.`
+        salsa
+            :yaml:`Spherically-averaged liquid susceptibility ansatz (SaLSA) model.`
         """
         super().__init__()
         self.grid = grid
@@ -89,6 +93,7 @@ class Fluid(TreeNode):
             ChildOptions("null", Null, None, grid=grid),
             ChildOptions("linear", Linear, linear, **_model_kwargs(linear)),
             ChildOptions("nonlinear", Nonlinear, nonlinear, **_model_kwargs(nonlinear)),
+            ChildOptions("salsa", SaLSA, salsa, **_model_kwargs(salsa)),
             have_default=True,
         )
         self.enabled = not isinstance(self.model, Null)

@@ -13,7 +13,7 @@ from qimpy.grid.coulomb import Coulomb
 from qimpy.io import InvalidInputException, Unit
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
-from . import CavityFields, Fluid, Linear, Nonlinear
+from . import CavityFields, Fluid, Linear, Nonlinear, SaLSA
 from .variants import CANDLE, CANON, GLSSA13, LA12, SCCS, SGA13, SS17, SoftSphere
 from .variants._isodensity import (
     GLSSA13_LINEAR_PARAMS,
@@ -431,6 +431,20 @@ _FLUID_GRADIENT_CASES: list[
         ),
         0.15,
     ),
+    (
+        "salsa",
+        (True, True, True),
+        {},
+        dict(threshold=1e-12, l_max=2),
+        0.06,
+    ),
+    (
+        "salsa",
+        (False, False, False),
+        {},
+        dict(threshold=1e-12, ions=_IONS_1M_NACL),
+        0.12,
+    ),
 ]
 _FLUID_GRADIENT_IDS = [
     "LA12",
@@ -461,6 +475,8 @@ _FLUID_GRADIENT_IDS = [
     "NL-CANON-ionspacing-embed",
     "SGA13",
     "NL-SGA13-isolated-embed",
+    "SaLSA",
+    "SaLSA-isolated-screened",
 ]
 
 
@@ -620,6 +636,34 @@ def test_fluid_null_and_validation() -> None:
 
     for sol in ("H2O", "CHCl3", "CCl4", "CH3CN"):
         assert SGA13(solvent=sol).vdw_scale > 0.0
+        salsa_sol = SaLSA(grid=grid, coulomb=coulomb, solvent=sol)
+        assert salsa_sol.vdw_scale > 0.0
+        assert salsa_sol.screening_length is None
+    conc = 0.5 * Unit.MAP["M"]
+    salsa_electrolyte = SaLSA(
+        grid=grid,
+        coulomb=coulomb,
+        solvent="H2O",
+        ions={
+            "Na+": conc,
+            "ClO4-": 2.0 * conc,
+            "Custom+": dict(concentration=conc, Z=1.0, Rhs=2.5),
+        },
+    )
+    assert salsa_electrolyte.screening_length is not None
+    with pytest.raises(InvalidInputException):
+        SaLSA(grid=grid, coulomb=coulomb, solvent="Ethanol")
+    for bad_kwargs in (
+        dict(l_max=-1),
+        dict(l_max=7),
+        dict(nc=0.0),
+        dict(sigma=0.0),
+        dict(vdw_scale=-0.1),
+        dict(epsilon_0=0.5),
+        dict(T=0.0),
+    ):
+        with pytest.raises(InvalidInputException):
+            SaLSA(grid=grid, coulomb=coulomb, solvent="H2O", **bad_kwargs)
     with pytest.raises(InvalidInputException):
         SGA13(solvent="H2O", nc=0.0)
     with pytest.raises(InvalidInputException):
