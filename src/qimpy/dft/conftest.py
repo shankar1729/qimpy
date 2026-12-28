@@ -206,7 +206,7 @@ def system_Si_perturbed(make_dft_system: Callable[..., System]) -> System:
 
 
 @pytest.fixture
-def system_Si_vdw(make_dft_system: Callable[..., System]) -> System:
+def system_Si_d2(make_dft_system: Callable[..., System]) -> System:
     return make_dft_system(
         "Fd3m_diamond", delta=0.01, ultrasoft=True, ke_cutoff=10.0, vdw="d2"
     )
@@ -344,73 +344,17 @@ def system_H2O_fluid(test_pseudo_dir: Path) -> System:
 
 
 @pytest.fixture
-def system_H2O_isolated_fluid(test_pseudo_dir: Path) -> System:
-    conc = 1.0 * Unit.MAP["M"]
-    return _make_H2O_system(
-        test_pseudo_dir,
-        periodic=(False, False, False),
-        fluid=dict(
-            solvent="H2O",
-            ions={"Na+": conc, "Cl-": conc},
-            linear=dict(
-                threshold=1e-11,
-                GLSSA13=dict(),
-            ),
-        ),
-        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
-    )
-
-
-@pytest.fixture
-def system_H2O_candle(test_pseudo_dir: Path) -> System:
-    conc = 1.0 * Unit.MAP["M"]
-    return _make_H2O_system(
-        test_pseudo_dir,
-        periodic=(False, False, False),
-        fluid=dict(
-            solvent="H2O",
-            ions={"Na+": conc, "Cl-": conc},
-            linear=dict(
-                threshold=1e-11,
-                CANDLE=dict(),
-            ),
-        ),
-        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
-    )
-
-
-@pytest.fixture
 def system_H2O_nonlinear(test_pseudo_dir: Path) -> System:
     conc = 1.0 * Unit.MAP["M"]
     return _make_H2O_system(
         test_pseudo_dir,
-        periodic=(False, False, False),
         fluid=dict(
             solvent="H2O",
             ions={"Na+": conc, "Cl-": conc},
             nonlinear=dict(
                 energy_threshold=1e-11,
-                grad_threshold=1e-6,
+                grad_threshold=1e-7,
                 GLSSA13=dict(),
-            ),
-        ),
-        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
-    )
-
-
-@pytest.fixture
-def system_H2O_soft_sphere(test_pseudo_dir: Path) -> System:
-    conc = 1.0 * Unit.MAP["M"]
-    return _make_H2O_system(
-        test_pseudo_dir,
-        periodic=(False, False, False),
-        fluid=dict(
-            solvent="H2O",
-            ions={"Na+": conc, "Cl-": conc},
-            nonlinear=dict(
-                energy_threshold=1e-11,
-                grad_threshold=1e-6,
-                SoftSphere=dict(ion_spacing=0.4, cavity_pressure=-1e-6),
             ),
         ),
         scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
@@ -428,43 +372,9 @@ def system_H2O_canon(test_pseudo_dir: Path) -> System:
             ions={"Na+": conc, "Cl-": conc},
             nonlinear=dict(
                 energy_threshold=1e-11,
-                grad_threshold=1e-6,
+                grad_threshold=1e-7,
                 CANON=dict(ion_spacing=0.6, cavity_pressure=-1e-6),
             ),
-        ),
-        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
-    )
-
-
-@pytest.fixture
-def system_H2O_sga13(test_pseudo_dir: Path) -> System:
-    conc = 1.0 * Unit.MAP["M"]
-    return _make_H2O_system(
-        test_pseudo_dir,
-        periodic=(False, False, False),
-        fluid=dict(
-            solvent="H2O",
-            ions={"Na+": conc, "Cl-": conc},
-            nonlinear=dict(
-                energy_threshold=1e-11,
-                grad_threshold=1e-6,
-                SGA13={},
-            ),
-        ),
-        scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
-    )
-
-
-@pytest.fixture
-def system_H2O_salsa(test_pseudo_dir: Path) -> System:
-    conc = 1.0 * Unit.MAP["M"]
-    return _make_H2O_system(
-        test_pseudo_dir,
-        periodic=(False, False, False),
-        fluid=dict(
-            solvent="H2O",
-            ions={"Na+": conc, "Cl-": conc},
-            salsa=dict(threshold=1e-11),
         ),
         scf=dict(n_iterations=40, energy_threshold=1e-10, residual_threshold=1e-9),
     )
