@@ -156,13 +156,14 @@ class Coulomb(TreeNode):
         # Determine ionic width from maximum grid spacing
         grid = self.grid
         lattice = grid.lattice
-        h_max = (
-            (lattice.Rbasis.norm(dim=0).to(rc.cpu) / torch.tensor(grid.shape))
-            .max()
-            .item()
-        )
-        self.ion_width = 2.2 * h_max  # Best balance from test_nyquist()
-        log.info(f"Ionic width for embedding / fluids: {self.ion_width:f}")
+        if not hasattr(self, "ion_width"):
+            h_max = (
+                (lattice.Rbasis.norm(dim=0).to(rc.cpu) / torch.tensor(grid.shape))
+                .max()
+                .item()
+            )
+            self.ion_width = 2.2 * h_max  # Best balance from test_nyquist()
+            log.info(f"Ionic width for embedding / fluids: {self.ion_width:f}")
 
         # Initialize embedder, if required:
         i_periodic = [i for (i, x) in enumerate(lattice.periodic) if x]

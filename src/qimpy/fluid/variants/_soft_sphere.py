@@ -213,24 +213,32 @@ class SoftSphere(TreeNode):
             energy=energy,
             zero_nyquist=self.zero_nyquist,
             cavity_pressure=self.cavity_pressure,
+            lattice_grad=fields.lattice_grad,
         )
 
     def propagate_shape_grad(self, fields: CavityFields) -> None:
-        """Propagate dielectric and ionic cavity gradients to `ions.positions.grad`."""
+        """Propagate dielectric and ionic cavity gradients to `ions.positions.grad` and `lattice_grad`."""
         ions = fields.ions
+        need_forces = (ions is not None) and ions.positions.requires_grad
+        need_stress = fields.lattice_grad is not None
         if (
             (ions is None)
-            or (not ions.positions.requires_grad)
+            or (not (need_forces or need_stress))
             or (self._grad_cache is None)
         ):
             return
-        assert ions.positions.grad is not None
         grid, pos_fluid, inv_dim_scale, reps, radii, radii_ion = self._grad_cache
 
-        pos_grad = torch.zeros_like(pos_fluid)
+        pos_grad = torch.zeros_like(pos_fluid) if need_forces else None
+        local_lattice_grad = (
+            torch.zeros((3, 3), dtype=torch.double, device=rc.device)
+            if need_stress
+            else None
+        )
         if self.shape.requires_grad and (self.shape.grad is not None):
             _accumulate_soft_sphere_grad(
                 pos_grad,
+                local_lattice_grad,
                 grid,
                 pos_fluid,
                 reps,
@@ -247,6 +255,7 @@ class SoftSphere(TreeNode):
         ):
             _accumulate_soft_sphere_grad(
                 pos_grad,
+                local_lattice_grad,
                 grid,
                 pos_fluid,
                 reps,
@@ -256,11 +265,18 @@ class SoftSphere(TreeNode):
                 self._shape_ion.grad,
             )
 
-        if (grid.group is not None) and (grid.group.size() > 1):
-            dist.all_reduce(pos_grad, group=grid.group)
-        if inv_dim_scale is not None:
-            pos_grad *= inv_dim_scale
-        ions.positions.grad += pos_grad
+        if pos_grad is not None:
+            assert ions.positions.grad is not None
+            if (grid.group is not None) and (grid.group.size() > 1):
+                dist.all_reduce(pos_grad, group=grid.group)
+            if inv_dim_scale is not None:
+                pos_grad *= inv_dim_scale
+            ions.positions.grad += pos_grad
+        if local_lattice_grad is not None:
+            assert fields.lattice_grad is not None
+            if (grid.group is not None) and (grid.group.size() > 1):
+                dist.all_reduce(local_lattice_grad, group=grid.group)
+            fields.lattice_grad += local_lattice_grad
 
 
 # --- Periodic lattice image selection and vectorized soft-sphere kernels ---
@@ -343,7 +359,8 @@ def _compute_soft_sphere_shape(
 
 
 def _accumulate_soft_sphere_grad(
-    pos_grad: torch.Tensor,
+    pos_grad: torch.Tensor | None,
+    lattice_grad: torch.Tensor | None,
     grid: Grid,
     pos_fluid: torch.Tensor,
     reps: torch.Tensor,
@@ -352,7 +369,7 @@ def _accumulate_soft_sphere_grad(
     shape: FieldR,
     shape_grad: FieldR,
 ) -> None:
-    """Accumulate local-rank gradient wrt `pos_fluid` from `shape_grad`."""
+    """Accumulate local-rank gradients wrt `pos_fluid` and `lattice_grad` from `shape_grad`."""
     x_grid = _get_grid_coords(grid)
     shape_flat = shape.data.reshape(-1)
     s_grad_flat = shape_grad.data.reshape(-1)
@@ -389,8 +406,13 @@ def _accumulate_soft_sphere_grad(
             denom = torch.where(valid, f * dr, 1.0)
             weight = (dV * s_grad_flat[idx_blk] * shape_flat[idx_blk])[None, None, :]
             coeff = torch.where(valid, weight * df_ddr / denom, 0.0)
-            grad_cart = torch.einsum("arp, arpc -> ac", coeff, r_vec)
-            pos_grad[a0:a1] += grad_cart @ Rbasis
+            if pos_grad is not None:
+                grad_cart = torch.einsum("arp, arpc -> ac", coeff, r_vec)
+                pos_grad[a0:a1] += grad_cart @ Rbasis
+            if lattice_grad is not None:
+                lattice_grad += torch.einsum(
+                    "arp, arpc, arpd -> cd", coeff, r_vec, r_vec
+                )
 
 
 # --- Solvation parameters and UFF atomic radii (Z = 1..103) ---

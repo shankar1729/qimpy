@@ -6,13 +6,14 @@ from typing import Any
 import numpy as np
 import torch
 
-from qimpy import log, Energy, TreeNode
+from qimpy import log, Energy, TreeNode, rc
 from qimpy.io import CheckpointPath
 from qimpy.algorithms import LinearSolve
 from qimpy.grid import Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from qimpy.profiler import stopwatch
 from ._cavity import CavityFields, Variant, init_variant
+from ._nonlocal import vector_field_stress
 from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
     DIELECTRIC_PROPERTIES,
@@ -159,7 +160,9 @@ class Linear(LinearSolve[FieldH]):
     def set_grid(self, grid: Grid) -> None:
         """Set solver grid and initialize potential field and preconditioner grid data."""
         self.grid = grid
-        self.phi_tilde = FieldH(grid)
+        self._cached_Gbasis = grid.lattice.Gbasis
+        if not hasattr(self, "phi_tilde") or (self.phi_tilde.grid is not grid):
+            self.phi_tilde = FieldH(grid)
         self.Gsq = (
             grid.get_gradient_operator("H", self.zero_nyquist).imag.square().sum(dim=0)
         )
@@ -201,6 +204,8 @@ class Linear(LinearSolve[FieldH]):
     @stopwatch
     def update(self, fields: CavityFields) -> None:
         """Solve linear Poisson-Boltzmann equation and update energy and gradients."""
+        if self.grid.lattice.Gbasis is not self._cached_Gbasis:
+            self.set_grid(self.grid)
         n = fields.n
         rho_tilde = fields.rho_tilde
         assert rho_tilde is not None
@@ -226,12 +231,11 @@ class Linear(LinearSolve[FieldH]):
         need_n_grad = n.requires_grad or (
             (fields.sigma is not None) and fields.sigma.requires_grad
         )
-        if need_n_grad or need_forces:
-            grad_phi_sq = (
-                (~self.phi_tilde.gradient(zero_nyquist=self.zero_nyquist))
-                .data.square()
-                .sum(dim=0)
-            )
+        need_stress = fields.lattice_grad is not None
+        need_shape_grad = need_n_grad or need_forces or need_stress
+        if need_shape_grad:
+            grad_phi = ~self.phi_tilde.gradient(zero_nyquist=self.zero_nyquist)
+            grad_phi_sq = grad_phi.data.square().sum(dim=0)
             shape.requires_grad_(True)
             shape.grad = FieldR(
                 self.grid, data=(-(self.epsilon_0 - 1) / (8 * np.pi)) * grad_phi_sq
@@ -254,8 +258,20 @@ class Linear(LinearSolve[FieldH]):
         phi_ext_tilde.o += fields.phi_o_offset
         self.energy["muShift"] = -fields.phi_o_offset * rho_tilde.integral()
 
+        # Stress from electrostatics and volume terms:
+        if need_stress:
+            assert fields.lattice_grad is not None
+            fields.lattice_grad += (
+                (self.energy["Acoulomb"] + self.energy["muShift"])
+                * torch.eye(3, dtype=torch.double, device=rc.device)
+                - 0.5 * self.coulomb.kernel_fluid.stress(rho_tilde, rho_tilde)
+                + vector_field_stress(
+                    grad_phi * ((-1.0 / (4.0 * np.pi)) * self.epsilon[None]), grad_phi
+                )
+            )
+
         # Propagate gradients as needed:
-        if need_n_grad or need_forces or rho_tilde.requires_grad:
+        if need_shape_grad or rho_tilde.requires_grad:
             self.variant.propagate_shape_grad(fields)
         if rho_tilde.requires_grad:
             grad_rho = self.phi_tilde - phi_ext_tilde

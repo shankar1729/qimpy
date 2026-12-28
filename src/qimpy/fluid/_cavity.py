@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+import torch
+
 import qimpy
 from qimpy import Energy, TreeNode
 from qimpy.grid import Embedder, FieldH, FieldR
@@ -25,6 +27,9 @@ class CavityFields:
     ions: qimpy.dft.ions.Ions | None = None  #: Optional ions for radii/dispersion/cores
     embedder: Embedder | None = None  #: Embedding helper when fluid uses expanded cell
     coulomb: Coulomb | None = None  #: Coulomb evaluator on the fluid cell
+    lattice_grad: torch.Tensor | None = (
+        None  #: Optional `(3, 3)` strain gradient accumulator when computing stress
+    )
 
 
 class Variant(Protocol):

@@ -2,8 +2,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Protocol
 
+import torch
+
 import qimpy
-from qimpy import TreeNode, Energy
+from qimpy import TreeNode, Energy, rc
 from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
@@ -119,8 +121,13 @@ class Fluid(TreeNode):
         ions: qimpy.dft.ions.Ions | None = None,
         *,
         sigma: FieldR | None = None,
+        lattice_grad: torch.Tensor | None = None,
     ) -> None:
         """Evaluate fluid model on `n` and `rho_tilde`, embedding if configured."""
+        if (
+            self.coulomb.embedder if self.coulomb.fluid_mode else None
+        ) is not self.embedder:
+            self.initialize_grid()
         if self.embedder is None:
             self.model.update(
                 CavityFields(
@@ -129,6 +136,7 @@ class Fluid(TreeNode):
                     rho_tilde=rho_tilde,
                     phi_o_offset=phi_o_offset,
                     ions=ions,
+                    lattice_grad=lattice_grad,
                 )
             )
             return
@@ -155,6 +163,7 @@ class Fluid(TreeNode):
                 phi_o_offset=phi_o_offset,
                 ions=ions,
                 embedder=self.embedder,
+                lattice_grad=lattice_grad,
             )
         )
 
@@ -224,13 +233,22 @@ class FluidTerm:
             sigma.requires_grad_(requires_grad, clear=True)
         rho_tilde = fields.n_tilde[0] + system.ions.rho_tilde  # total solute charge
         rho_tilde.requires_grad_(requires_grad, clear=True)
+        lattice_grad = (
+            torch.zeros((3, 3), dtype=torch.double, device=rc.device)
+            if system.lattice.requires_grad
+            else None
+        )
         self.fluid.update(
             fields.n,
             rho_tilde,
             system.ions.phi_o_offset,
             ions=system.ions,
             sigma=sigma,
+            lattice_grad=lattice_grad,
         )
+        if lattice_grad is not None:
+            assert system.lattice.grad is not None
+            system.lattice.grad += lattice_grad
         if requires_grad and (sigma is not None):
             assert (
                 (sigma.grad is not None)
@@ -262,8 +280,24 @@ class FluidTerm:
         if not self.fluid.enabled:
             return
         ions = system.ions
-        if not (ions.rho_tilde.requires_grad or ions.n_core_tilde.requires_grad):
+        if not (
+            ions.rho_tilde.requires_grad
+            or ions.n_core_tilde.requires_grad
+            or ions.positions.requires_grad
+            or system.lattice.requires_grad
+        ):
             return
         rho_tilde = self._evaluate(system, fields, requires_grad=True)
         if ions.rho_tilde.requires_grad:
             ions.rho_tilde.grad += rho_tilde.grad
+            if system.lattice.requires_grad:
+                assert system.lattice.grad is not None
+                eye3 = torch.eye(3, dtype=torch.double, device=rc.device)
+                system.lattice.grad -= (rho_tilde.grad ^ ions.rho_tilde) * eye3
+        if system.lattice.requires_grad:
+            assert system.lattice.grad is not None
+            eye3 = torch.eye(3, dtype=torch.double, device=rc.device)
+            # Model adds +muShift * I treating phi_o_offset constant; in DFT phi_o_offset ~ 1/V:
+            system.lattice.grad -= (
+                float(self.fluid.model.energy.get("muShift", 0.0)) * eye3
+            )

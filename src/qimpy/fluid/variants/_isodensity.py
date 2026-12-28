@@ -5,10 +5,11 @@ from typing import Literal, NamedTuple
 import torch
 import numpy as np
 
-from qimpy import TreeNode, Energy
+from qimpy import TreeNode, Energy, rc
 from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from qimpy.grid import FieldR
 from .._cavity import CavityFields
+from .._nonlocal import vector_field_stress
 from .._solvent_properties import set_component_properties
 
 
@@ -55,7 +56,7 @@ class LA12(TreeNode):
 
     def propagate_shape_grad(self, fields: CavityFields) -> None:
         n_in = fields.n
-        if n_in.grad is None:
+        if (not n_in.requires_grad) or (n_in.grad is None):
             return
         assert self.shape.grad is not None
         eta = np.sqrt(0.5) / self.sigma
@@ -144,6 +145,7 @@ class GLSSA13(TreeNode):
             cavity_tension=self.cavity_tension,
             energy=energy,
             zero_nyquist=self.zero_nyquist,
+            lattice_grad=fields.lattice_grad,
         )
 
 
@@ -331,9 +333,14 @@ class SCCS(TreeNode):
 
     def update_energy(self, energy: Energy, fields: CavityFields) -> None:
         """Quantum-surface tension and cavitation volume energy."""
+        lattice_grad = fields.lattice_grad
         if self.cavity_pressure:
             volume = self.shape.grid.lattice.volume - self.shape.integral().detach()
             energy["Apressure"] = self.cavity_pressure * volume
+            if lattice_grad is not None:
+                lattice_grad += float(energy["Apressure"]) * torch.eye(
+                    3, dtype=torch.double, device=rc.device
+                )
             if self.shape.requires_grad:
                 assert self.shape.grad is not None
                 self.shape.grad -= float(self.cavity_pressure)
@@ -341,6 +348,7 @@ class SCCS(TreeNode):
         if self.cavity_tension:
             n = self._n.data
             need_grad = self.shape.requires_grad
+            need_deriv = need_grad or (lattice_grad is not None)
             shape_plus, dshape_plus = self._eval_shape(
                 n + 0.5 * self.rho_delta, need_grad=need_grad
             )
@@ -356,20 +364,25 @@ class SCCS(TreeNode):
                 / self.rho_delta
             )
             energy["Acavity"] = self.cavity_tension * surface_area
-            if need_grad:
-                assert (dshape_plus is not None) and (dshape_minus is not None)
+            if need_deriv:
                 inv_Dn_len = torch.where(Dn_len > 0.0, 1.0 / Dn_len, 0.0)
                 Dn_grad = FieldR(
                     Dn.grid, data=Dn.data * (tension_scale * dshape_delta * inv_Dn_len)
                 )
-                self._n_surface_grad = (
-                    tension_scale * Dn_len * (dshape_minus - dshape_plus)
-                    - Dn_grad.divergence(zero_nyquist=self.zero_nyquist).data
-                )
+                if lattice_grad is not None:
+                    lattice_grad += float(energy["Acavity"]) * torch.eye(
+                        3, dtype=torch.double, device=rc.device
+                    ) + vector_field_stress(Dn_grad, Dn)
+                if need_grad:
+                    assert (dshape_plus is not None) and (dshape_minus is not None)
+                    self._n_surface_grad = (
+                        tension_scale * Dn_len * (dshape_minus - dshape_plus)
+                        - Dn_grad.divergence(zero_nyquist=self.zero_nyquist).data
+                    )
 
     def propagate_shape_grad(self, fields: CavityFields) -> None:
         n_in = fields.n
-        if n_in.grad is None:
+        if (not n_in.requires_grad) or (n_in.grad is None):
             return
         assert self.shape.grad is not None
         _, dshape = self._eval_shape(n_in.data[0], need_grad=True)
@@ -426,6 +439,7 @@ def surface_cavitation(
     energy: Energy,
     zero_nyquist: bool,
     cavity_pressure: float = 0.0,
+    lattice_grad: torch.Tensor | None = None,
 ) -> None:
     """Evaluate surface-tension (`Acavity`) and volume (`Apressure`) cavitation terms."""
     if cavity_tension:
@@ -433,17 +447,27 @@ def surface_cavitation(
         surface_density = FieldR(Dshape.grid, data=Dshape.data.norm(dim=0))
         surface_area = surface_density.integral().detach()
         energy["Acavity"] = cavity_tension * surface_area
-        if shape.requires_grad:
-            assert shape.grad is not None
+        if shape.requires_grad or (lattice_grad is not None):
             inv_surface_density = torch.where(
                 surface_density.data > 0.0, 1.0 / surface_density.data, 0.0
             )
-            shape.grad -= cavity_tension * FieldR(
-                Dshape.grid, data=Dshape.data * inv_surface_density
-            ).divergence(zero_nyquist=zero_nyquist)
+            tension_grad = FieldR(
+                Dshape.grid, data=Dshape.data * (cavity_tension * inv_surface_density)
+            )
+            if lattice_grad is not None:
+                lattice_grad += float(energy["Acavity"]) * torch.eye(
+                    3, dtype=torch.double, device=rc.device
+                ) + vector_field_stress(tension_grad, Dshape)
+            if shape.requires_grad:
+                assert shape.grad is not None
+                shape.grad -= tension_grad.divergence(zero_nyquist=zero_nyquist)
     if cavity_pressure:
         volume = shape.grid.lattice.volume - shape.integral().detach()
         energy["Apressure"] = cavity_pressure * volume
+        if lattice_grad is not None:
+            lattice_grad += float(energy["Apressure"]) * torch.eye(
+                3, dtype=torch.double, device=rc.device
+            )
         if shape.requires_grad:
             assert shape.grad is not None
             shape.grad -= float(cavity_pressure)

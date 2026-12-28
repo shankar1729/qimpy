@@ -33,7 +33,7 @@ def _check_central_diff(
         ("system_Si_exx", True, True),
         ("system_Si_uspp_exx", True, True),
         ("system_H2O", False, True),
-        ("system_H2O_fluid", False, True),
+        ("system_H2O_fluid", True, True),
         ("system_H2O_isolated_fluid", False, True),
         ("system_H2O_candle", False, True),
         ("system_H2O_nonlinear", False, True),

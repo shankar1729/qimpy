@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 import math
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 
-from qimpy import Energy, TreeNode
+from qimpy import Energy, TreeNode, rc
 from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.io import CheckpointPath
 from .._cavity import CavityFields
@@ -17,12 +17,16 @@ from .._solvent_properties import (
 )
 from .._nonlocal import (
     accumulate_sf_forces,
+    convolve_stress,
     fluid_dispersion,
     fluid_ion_positions,
     gaussian_kernel,
-    get_fluid_Gmag,
+    gaussian_kernel_prime_by_G,
+    get_fluid_G,
     spherical_shell_kernel,
+    spherical_shell_kernel_prime_by_G,
     structure_factors,
+    vector_field_stress,
     wda_cavitation,
     z_full_core,
 )
@@ -51,7 +55,7 @@ class CANDLE(TreeNode):
 
     shape: FieldR  #: dielectric cavity shape function
     _shape_vdw: FieldR  #: vdW/cavitation cavity shape function
-    _kernels: tuple[Grid, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+    _kernels: tuple[Any, ...] | None
 
     def __init__(
         self,
@@ -123,17 +127,42 @@ class CANDLE(TreeNode):
         self.sigma_vdw = _compute_sigma_vdw(self.Z_tot, self.R_vdw, self.nc)
         self._kernels = None
 
-    def _get_kernels(
-        self, grid: Grid
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return cached `(Gmag, w_vdw, w_eta, w_cavity)` on `grid`."""
-        if (self._kernels is None) or (self._kernels[0] is not grid):
-            Gmag = get_fluid_Gmag(grid)
+    def _get_kernels(self, grid: Grid) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Return cached `(G_cart, Gmag, w_vdw, w_eta, w_cavity, w_vdw_p, w_eta_p, w_cav_p)` on `grid`."""
+        if (
+            (self._kernels is None)
+            or (self._kernels[0] is not grid)
+            or (self._kernels[1] is not grid.lattice.Gbasis)
+        ):
+            G_cart, Gmag = get_fluid_G(grid)
             w_vdw = gaussian_kernel(Gmag, self.sigma_vdw)
             w_eta = spherical_shell_kernel(Gmag, self.eta_w_diel)
             w_cavity = spherical_shell_kernel(Gmag, 2.0 * self.R_vdw)
-            self._kernels = (grid, Gmag, w_vdw, w_eta, w_cavity)
-        return self._kernels[1:]
+            w_vdw_p = gaussian_kernel_prime_by_G(w_vdw, self.sigma_vdw)
+            w_eta_p = spherical_shell_kernel_prime_by_G(Gmag, self.eta_w_diel)
+            w_cavity_p = spherical_shell_kernel_prime_by_G(Gmag, 2.0 * self.R_vdw)
+            self._kernels = (
+                grid,
+                grid.lattice.Gbasis,
+                G_cart,
+                Gmag,
+                w_vdw,
+                w_eta,
+                w_cavity,
+                w_vdw_p,
+                w_eta_p,
+                w_cavity_p,
+            )
+        return self._kernels[2:]
 
     def update_shape(self, fields: CavityFields) -> None:
         n_in = fields.n
@@ -141,7 +170,7 @@ class CANDLE(TreeNode):
         ions = fields.ions
         embedder = fields.embedder
         grid = n_in.grid
-        _, w_vdw, w_eta, _ = self._get_kernels(grid)
+        _, _, w_vdw, w_eta, _, _, _, _ = self._get_kernels(grid)
 
         # Convolve n (+ deep-core delta charges if present) with Gaussian solvent model:
         n_cav_tilde = (~FieldR(grid, data=n_in.data[0])).data.clone()
@@ -152,7 +181,13 @@ class CANDLE(TreeNode):
             for sf, zf in zip(sf_list, z_fc):
                 if zf:
                     n_cav_tilde += zf * sf
-            self._ion_sf_cache: tuple | None = (iG, phases, z_fc, inv_dim_scale)
+            self._ion_sf_cache: tuple | None = (
+                iG,
+                sf_list,
+                phases,
+                z_fc,
+                inv_dim_scale,
+            )
         else:
             self._ion_sf_cache = None
 
@@ -189,6 +224,10 @@ class CANDLE(TreeNode):
 
         self._shape_vdw = FieldR(grid, data=shape_vdw_data)
         self._grad_cache = (
+            n_cav_tilde,
+            phi_ext_tilde,
+            Dn,
+            Dphi,
             active,
             n_safe,
             norm_fac,
@@ -207,10 +246,15 @@ class CANDLE(TreeNode):
     def update_energy(self, energy: Energy, fields: CavityFields) -> None:
         ions = fields.ions
         embedder = fields.embedder
+        lattice_grad = fields.lattice_grad
         grid = self._shape_vdw.grid
-        Gmag, w_vdw, _, w_cavity = self._get_kernels(grid)
+        G_cart, Gmag, w_vdw, _, w_cavity, w_vdw_p, _, w_cavity_p = self._get_kernels(
+            grid
+        )
         need_forces = (ions is not None) and ions.positions.requires_grad
-        need_grad = self.shape.requires_grad or need_forces
+        need_grad = (
+            self.shape.requires_grad or need_forces or (lattice_grad is not None)
+        )
         self._shape_vdw.requires_grad_(need_grad, clear=True)
 
         wda_cavitation(
@@ -222,6 +266,9 @@ class CANDLE(TreeNode):
             T=self.T,
             energy=energy,
             w_cavity=w_cavity,
+            lattice_grad=lattice_grad,
+            G_cart=G_cart,
+            w_cavity_prime_by_G=w_cavity_p,
         )
         fluid_dispersion(
             self._shape_vdw,
@@ -232,6 +279,9 @@ class CANDLE(TreeNode):
             embedder=embedder,
             energy=energy,
             Gmag=Gmag,
+            lattice_grad=lattice_grad,
+            G_cart=G_cart,
+            site_weight_derivs=[w_vdw_p],
         )
 
     def propagate_shape_grad(self, fields: CavityFields) -> None:
@@ -239,13 +289,15 @@ class CANDLE(TreeNode):
         ions = fields.ions
         coulomb = fields.coulomb
         rho_tilde = fields.rho_tilde
+        lattice_grad = fields.lattice_grad
+        need_stress = lattice_grad is not None
         rho_tilde_grad = (
             rho_tilde.grad
             if ((rho_tilde is not None) and rho_tilde.requires_grad)
             else None
         )
         grid = self._shape_vdw.grid
-        _, w_vdw, w_eta, _ = self._get_kernels(grid)
+        G_cart, _, w_vdw, w_eta, _, w_vdw_p, w_eta_p, _ = self._get_kernels(grid)
 
         A_shape_vdw = (
             self._shape_vdw.grad.data.clone()
@@ -254,9 +306,18 @@ class CANDLE(TreeNode):
         )
         if self.shape.grad is not None:
             A_shape_vdw += self.shape.grad.convolve(w_eta).data
+            if need_stress:
+                assert lattice_grad is not None
+                lattice_grad += convolve_stress(
+                    G_cart, w_eta_p, ~self.shape.grad, ~self._shape_vdw
+                )
         self._shape_vdw.requires_grad_(False, clear=True)
 
         (
+            n_cav_tilde,
+            phi_ext_tilde,
+            Dn,
+            Dphi,
             active,
             n_safe,
             norm_fac,
@@ -278,28 +339,56 @@ class CANDLE(TreeNode):
         A_n_ex = FieldR(grid, data=torch.where(active, A_comb / n_safe, 0.0))
         A_x = torch.where(active, A_comb * (-dlogn_max) * asymm_x, 0.0)
         A_Dn = FieldR(grid, data=(A_x * x_e_dot_E * norm_fac) * (E_field - e * e_dot_E))
+        A_Dphi = FieldR(grid, data=(-A_x * x_e_dot_E) * e)
+        if need_stress:
+            assert lattice_grad is not None
+            lattice_grad += vector_field_stress(
+                A_Dn, FieldR(grid, data=Dn)
+            ) + vector_field_stress(A_Dphi, FieldR(grid, data=Dphi))
+
         A_n_ex_tot = A_n_ex - A_Dn.divergence(zero_nyquist=self.zero_nyquist)
-        A_n_tilde = FieldH(grid, data=self.Z_tot * w_vdw * (~A_n_ex_tot).data)
+        A_n_ex_tilde = ~A_n_ex_tot
+        A_n_tilde = FieldH(grid, data=self.Z_tot * w_vdw * A_n_ex_tilde.data)
+        if need_stress:
+            assert lattice_grad is not None
+            lattice_grad += self.Z_tot * convolve_stress(
+                G_cart, w_vdw_p, A_n_ex_tilde, FieldH(grid, data=n_cav_tilde)
+            )
 
-        if n_in.grad is not None:
+        if n_in.requires_grad and (n_in.grad is not None):
             n_in.grad.data[0] += (~A_n_tilde).data
-        if (
-            (ions is not None)
-            and ions.positions.requires_grad
-            and (self._ion_sf_cache is not None)
-        ):
-            iG, phases, z_fc, inv_dim_scale = self._ion_sf_cache
-            sf_grads = [(zf * A_n_tilde.data) if zf else None for zf in z_fc]
-            accumulate_sf_forces(ions, grid, iG, phases, sf_grads, inv_dim_scale)
+        if self._ion_sf_cache is not None:
+            iG, sf_list, phases, z_fc, inv_dim_scale = self._ion_sf_cache
+            if (ions is not None) and ions.positions.requires_grad:
+                sf_grads = [(zf * A_n_tilde.data) if zf else None for zf in z_fc]
+                accumulate_sf_forces(ions, grid, iG, phases, sf_grads, inv_dim_scale)
+            if need_stress:
+                assert lattice_grad is not None
+                eye3 = torch.eye(3, dtype=torch.double, device=rc.device)
+                for sf, zf in zip(sf_list, z_fc):
+                    if zf:
+                        lattice_grad -= (
+                            zf * (A_n_tilde ^ FieldH(grid, data=sf))
+                        ) * eye3
 
-        if (rho_tilde_grad is not None) and (coulomb is not None):
-            A_Dphi = FieldR(grid, data=(-A_x * x_e_dot_E) * e)
-            A_phi_vdw_tilde = ~(-A_Dphi.divergence(zero_nyquist=self.zero_nyquist))
-            A_phi_ext_tilde = FieldH(grid, data=w_vdw * A_phi_vdw_tilde.data)
-            grad_rho = coulomb.kernel_fluid(A_phi_ext_tilde)
-            if self.zero_nyquist:
-                grad_rho.zero_nyquist()
-            rho_tilde_grad += grad_rho
+        if (rho_tilde_grad is not None) or need_stress:
+            if coulomb is not None:
+                A_phi_vdw_tilde = ~(-A_Dphi.divergence(zero_nyquist=self.zero_nyquist))
+                A_phi_ext_tilde = FieldH(grid, data=w_vdw * A_phi_vdw_tilde.data)
+                if (
+                    need_stress
+                    and (phi_ext_tilde is not None)
+                    and (rho_tilde is not None)
+                ):
+                    assert lattice_grad is not None
+                    lattice_grad += convolve_stress(
+                        G_cart, w_vdw_p, A_phi_vdw_tilde, phi_ext_tilde
+                    ) + coulomb.kernel_fluid.stress(A_phi_ext_tilde, rho_tilde)
+                if rho_tilde_grad is not None:
+                    grad_rho = coulomb.kernel_fluid(A_phi_ext_tilde)
+                    if self.zero_nyquist:
+                        grad_rho.zero_nyquist()
+                    rho_tilde_grad += grad_rho
 
 
 def _compute_sigma_vdw(Z_tot: float, R_vdw: float, nc: float) -> float:

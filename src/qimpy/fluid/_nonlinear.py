@@ -26,6 +26,7 @@ from ._solvent_properties import (
 )
 from . import variants
 from ._cavity import CavityFields, Variant, init_variant
+from ._nonlocal import vector_field_stress
 
 
 class Nonlinear(Minimize[FieldH]):
@@ -235,7 +236,9 @@ class Nonlinear(Minimize[FieldH]):
     def set_grid(self, grid: Grid) -> None:
         """Configure potential field and diagonal G-space preconditioner on `grid`."""
         self.grid = grid
-        self.phi_tilde = FieldH(grid)
+        self._cached_Gbasis = grid.lattice.Gbasis
+        if not hasattr(self, "phi_tilde") or (self.phi_tilde.grid is not grid):
+            self.phi_tilde = FieldH(grid)
         self._Gsq = (
             grid.get_gradient_operator("H", self.zero_nyquist).imag.square().sum(dim=0)
         )
@@ -312,6 +315,8 @@ class Nonlinear(Minimize[FieldH]):
     @stopwatch
     def update(self, fields: CavityFields) -> None:
         """Solve nonlinear Poisson-Boltzmann equation and update energy and gradients."""
+        if self.grid.lattice.Gbasis is not self._cached_Gbasis:
+            self.set_grid(self.grid)
         n = fields.n
         rho_tilde = fields.rho_tilde
         assert rho_tilde is not None
@@ -342,13 +347,14 @@ class Nonlinear(Minimize[FieldH]):
         need_n_grad = n.requires_grad or (
             (fields.sigma is not None) and fields.sigma.requires_grad
         )
-        need_shape_grad = need_n_grad or need_forces
+        need_stress = fields.lattice_grad is not None
+        need_shape_grad = need_n_grad or need_forces or need_stress
 
         Kinv_phi = FieldH(self.grid, data=(self._Gsq / (4.0 * np.pi)) * phi_tilde.data)
         minus_F_vac = -0.5 * (Kinv_phi ^ phi_tilde)
         Dphi = (~phi_tilde.gradient(zero_nyquist=self.zero_nyquist)).data
-        F_diel, _, F_shape_diel = self._dielectric.apply(
-            s, Dphi, need_dphi=False, need_shape=need_shape_grad
+        F_diel, F_Dphi, F_shape_diel = self._dielectric.apply(
+            s, Dphi, need_dphi=need_stress, need_shape=need_shape_grad
         )
         F = F_diel
         F_shape = F_shape_diel
@@ -387,6 +393,18 @@ class Nonlinear(Minimize[FieldH]):
         # Corrections due to ion width:
         phi_ext_tilde.o += fields.phi_o_offset
         self.energy["muShift"] = -fields.phi_o_offset * rho_tilde.integral()
+
+        # Stress from electrostatics and volume terms:
+        if need_stress:
+            assert (fields.lattice_grad is not None) and (F_Dphi is not None)
+            Dphi_field = FieldR(self.grid, data=Dphi)
+            fields.lattice_grad += (
+                (self.energy["Acoulomb"] + self.energy["muShift"])
+                * torch.eye(3, dtype=torch.double, device=rc.device)
+                - 0.5 * self.coulomb.kernel_fluid.stress(rho_tilde, rho_tilde)
+                + vector_field_stress(Dphi_field * (-1.0 / (4.0 * np.pi)), Dphi_field)
+                + vector_field_stress(FieldR(self.grid, data=-F_Dphi), Dphi_field)
+            )
 
         # Propagate gradients as needed:
         if need_shape_grad or rho_tilde.requires_grad:
