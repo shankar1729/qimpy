@@ -4,7 +4,9 @@ fermi_circle:
   n_theta: 32
   n_r: 1
   tau_p: .inf
-  tau_ee: .inf
+  scattering_ee:
+    constant:
+      tau_ee: .inf
   r_c: .inf
   specularity: 1.0
 

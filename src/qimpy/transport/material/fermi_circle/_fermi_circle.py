@@ -9,8 +9,9 @@ from qimpy import rc
 from qimpy.mpi import ProcessGrid
 from qimpy.profiler import stopwatch
 from qimpy.io import CheckpointPath, CheckpointContext, InvalidInputException
-from ..advect import limiter
-from . import Material, fermi
+from ...advect import limiter
+from .. import Material, fermi
+from ._scattering_ee import ScatteringEE
 
 
 class FermiCircle(Material):
@@ -24,7 +25,7 @@ class FermiCircle(Material):
     m_star: float  #: Effective mass
     T: float  #: Temperature
     tau_inv_p: float  #: Momentum relaxation rate
-    tau_inv_ee: float  #: Electron internal scattering rate (momentum-conserving)
+    scattering_ee: ScatteringEE  #: Electron-electron scattering rate model
     theta0: float  #: Initial angle in fermi circle grid
     specularity: float  #: Specularity of reflection at all boundaries
     r_c: float  #: Cyclotron radius for extenral magnetic field (disabled if infinity)
@@ -41,7 +42,7 @@ class FermiCircle(Material):
         m_star: float = np.inf,
         T: float = 0.0,
         tau_p: float = np.inf,
-        tau_ee: float = np.inf,
+        scattering_ee: ScatteringEE | dict | str | None = None,
         r_c: float = np.inf,
         theta0: float = 0.0,
         specularity: float = 1.0,
@@ -74,11 +75,12 @@ class FermiCircle(Material):
             If `n_r` > 1, this controls the equilibrium Fermi distribution about
             which the change in occupations are referenced. It also controls the Fermi
             distributions used in defining the contacts and the `tau_p` relaxation.
-            The `n_r` = 1 case does not resolve energies and is effectively T = 0.
+            The `n_r` = 1 case does not resolve energies and is effectively T = 0
+            (except as the reference temperature for Fermi-liquid scattering).
         tau_p
             :yaml:`Momentum relaxation time.`
-        tau_ee
-            :yaml:`Electron-electron scattering time (momentum-conserving).`
+        scattering_ee
+            :yaml:`Electron-electron scattering model (momentum-conserving).`
         theta0
             :yaml:`Angle of first k-point.`
         r_c
@@ -94,7 +96,6 @@ class FermiCircle(Material):
         self.vF = vF
         self.r_c = r_c
         self.tau_inv_p = 1.0 / tau_p
-        self.tau_inv_ee = 1.0 / tau_ee
 
         # Initialize angular k grid:
         self.n_theta = n_theta
@@ -133,15 +134,25 @@ class FermiCircle(Material):
 
         # Create theta grid on Fermi circle:
         self.k[:] = (k_hat[:, None] * k_r[:, None]).flatten(0, 1)
+        self.k_hat = k_hat.repeat_interleave(n_r, dim=0)
         self.v[:, 0] = (k_hat[:, None] * v_r[:, None]).flatten(0, 1)
         self.E[:, 0] = E_r.repeat(n_theta)
         if n_r > 1:
             self.fermi0 = fermi(self.E[:, 0], 0.0, T)  # Reference Fermi distribution
         self.specularity = specularity
 
-        # Cached normalizations for collision intergal
+        self.add_child(
+            "scattering_ee",
+            ScatteringEE,
+            scattering_ee,
+            checkpoint_in,
+            fermi_circle=self,
+        )
+
+        # Cached normalizations for collision integral:
         self.nk_inv = 1.0 / n_theta
         self.vv_inv = torch.linalg.inv(torch.einsum("...i, ...j -> ij", self.v, self.v))
+        self._nj_basis = torch.cat((torch.ones_like(self.wk)[None], self.v[:, 0].T))
 
         # Initialize F*drho/dk calculator, if needed:
         if np.isfinite(r_c):
@@ -162,7 +173,6 @@ class FermiCircle(Material):
         attrs["m_star"] = self.m_star
         attrs["T"] = self.T
         attrs["tau_p"] = (1.0 / self.tau_inv_p) if self.tau_inv_p else np.inf
-        attrs["tau_ee"] = (1.0 / self.tau_inv_ee) if self.tau_inv_ee else np.inf
         attrs["r_c"] = self.r_c
         attrs["theta0"] = self.theta0
         attrs["specularity"] = self.specularity
@@ -188,8 +198,9 @@ class FermiCircle(Material):
         result = torch.zeros_like(rho)
         if self.tau_inv_p:
             result += self.tau_inv_p * (self.get_rho_stationary(rho) - rho)
-        if self.tau_inv_ee:
-            result += self.tau_inv_ee * (self.get_rho_comoving(rho) - rho)
+        if self.scattering_ee.enabled:
+            tau_inv_ee, rho_comoving = self._comoving_state(rho)
+            result += tau_inv_ee * (rho_comoving - rho)
 
         # Fields:
         if self.F_theta:  # k-space advection due to magnetic fields:
@@ -236,31 +247,82 @@ class FermiCircle(Material):
 
     def get_rho_comoving(self, rho: torch.Tensor) -> torch.Tensor:
         """Get the comoving rho that matches `rho` in energy, density and current."""
+        return self._comoving_state(rho)[1]
+
+    def _comoving_state(
+        self, rho: torch.Tensor
+    ) -> tuple[torch.Tensor | float, torch.Tensor]:
+        """Compute local relaxation rate(s) and conserved comoving rho target."""
         v = self.transport_velocity
         if self.n_r == 1:
-            rho_v_sum = torch.einsum("...k, ki -> ...i", rho, v)
-            rho_v = torch.einsum("...i, ij, kj -> ...k", rho_v_sum, self.vv_inv, v)
-            return rho.mean(dim=-1, keepdim=True) + rho_v
+            rho_v_coeff = torch.einsum("...k, ki, ij -> ...j", rho, v, self.vv_inv)
+            if self.scattering_ee.is_constant:
+                rho_v = torch.einsum("...j, kj -> ...k", rho_v_coeff, v)
+                tau_inv = self.scattering_ee.get_rate(
+                    self.k_hat, self.T, rho_v_coeff * (self.vF / self.kF)
+                )
+                return tau_inv, rho.mean(dim=-1, keepdim=True) + rho_v
 
-        # Find T, mu, Efield (for each spatial point) to match energy, density, current:
-        TOL = 1e-12
-        MAX_ITER = 30  # Usually converges in ~ 3 - 4 steps
+            u_ov_vF = rho_v_coeff * (self.vF / self.kF)
+            tau_inv = self.scattering_ee.get_rate(self.k_hat, self.T, u_ov_vF)
+            assert isinstance(tau_inv, torch.Tensor)
+            w_eff = (
+                tau_inv / tau_inv.mean(dim=-1, keepdim=True).clamp(min=1e-30)
+            ) * self.wk
+            basis = self._nj_basis
+            rhs = torch.einsum("rk, rk, ik -> ri", rho, w_eff, basis)
+            gram = torch.einsum("rk, ik, jk -> rij", w_eff, basis, basis)
+            coeff = torch.linalg.solve(gram, rhs)
+            return tau_inv, torch.einsum("ri, ik -> rk", coeff, basis)
+
+        # Solve unweighted local equilibrium matching energy, density, and current:
         enj_op = torch.cat((self.E.T, torch.ones_like(self.wk)[None], v.T))  # 4 x n_k
-        enj0 = ((rho + self.fermi0)[:, None] * enj_op) @ self.wk  # target e, n, jx, jy
-        params = torch.zeros_like(enj0)  # T, mu, ex, ey parameters to match enj0
+        params = torch.zeros((len(rho), 4), dtype=rho.dtype, device=rho.device)
         params[:, 0] = self.T
         f = self.fermi0.tile((len(rho), 1))
-        for i_iter in range(MAX_ITER):
-            err = (f[:, None] * enj_op) @ self.wk - enj0
+        w_unweighted = self.wk.expand(len(rho), -1)
+        params, f = self._solve_comoving_newton(rho, enj_op, params, f, w_unweighted)
+        if self.scattering_ee.is_constant:
+            tau_inv = self.scattering_ee.get_rate(
+                self.k_hat, params[:, :1], params[:, 2:4] / self.kF
+            )
+            return tau_inv, f - self.fermi0
+
+        # Evaluate k-dependent rate and polish weighted moments for exact conservation:
+        mu_eff = params[:, 1:] @ enj_op[1:]
+        tau_inv = self.scattering_ee.get_rate(
+            self.k_hat, params[:, :1], params[:, 2:4] / self.kF, self.E[:, 0] - mu_eff
+        )
+        assert isinstance(tau_inv, torch.Tensor)
+        w_eff = (
+            tau_inv / tau_inv.mean(dim=-1, keepdim=True).clamp(min=1e-30)
+        ) * self.wk
+        _, f = self._solve_comoving_newton(rho, enj_op, params, f, w_eff)
+        return tau_inv, f - self.fermi0
+
+    def _solve_comoving_newton(
+        self,
+        rho: torch.Tensor,
+        enj_op: torch.Tensor,
+        params: torch.Tensor,
+        f: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Find (T, mu, ex, ey) matching weighted {E, n, jx, jy} moments of rho."""
+        TOL = 1e-12
+        MAX_ITER = 30  # Usually converges in ~ 3 - 4 steps
+        rho_tot = rho + self.fermi0
+        weights_norm = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-30)
+        for _ in range(MAX_ITER):
+            err = torch.einsum("rk, ik, rk -> ri", f - rho_tot, enj_op, weights_norm)
             active = torch.where(err.norm(dim=1) > TOL)[0]  # not yet converged
             if not len(active):
-                return f - self.fermi0  # all converged
-            # Newton update:
+                return params, f  # all converged
             f_active = f[active]
             mu_eff = params[active, 1:] @ enj_op[1:]
             T = params[active, 0]
             derr_dparams = torch.einsum(
-                "rk, ik, rjk, k -> rij",
+                "rk, ik, rjk, rk -> rij",
                 (f_active * (1.0 - f_active)) / T[:, None],
                 enj_op,
                 torch.cat(
@@ -270,10 +332,11 @@ class FermiCircle(Material):
                     ),
                     dim=1,
                 ),
-                self.wk,
+                weights_norm[active],
             )
             delta_params = torch.linalg.solve(derr_dparams, -err[active])
             params[active] += delta_params.clamp(-self.T, self.T)  # bound for stability
+            params[active, 0] = params[active, 0].clamp(min=0.05 * self.T)
             mu_eff = params[active, 1:] @ enj_op[1:]
             T = params[active, 0]
             f[active] = fermi(self.E[:, 0], mu_eff, T[:, None])

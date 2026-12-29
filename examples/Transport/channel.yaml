@@ -6,7 +6,9 @@ fermi_circle:
   # dk_r: 0.1
   # T: 0.1
   # tau_p: 0.2
-  tau_ee: 0.1
+  scattering_ee:
+    constant:
+      tau_ee: 0.1
   r_c: .inf
   specularity: 1.0
 
