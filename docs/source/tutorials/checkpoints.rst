@@ -60,14 +60,26 @@ Continuing vs. Overriding Settings
    (Works identically for ``python -m qimpy.transport -i frame0100.h5``.)
    QimPy reconstructs all component parameters from the checkpoint's HDF5
    attributes, loads saved arrays, and restores the original ``checkpoint`` and
-   ``save`` settings—updating the output checkpoint just as the original YAML run
+   ``save`` settings, updating the output checkpoint just as the original YAML run
    would have done.
 
-2. **Continue and override specific settings (YAML + ``checkpoint-in``)**:
+2. **Continue and override specific settings (``--override`` or ``checkpoint-in``)**:
 
-   Create a new YAML file (e.g., ``extend.yaml``) pointing to the previous
-   checkpoint via ``checkpoint-in``, specifying only the settings you want to
-   change or add:
+   For quick parameter adjustments, such as running additional relaxation, MD, or
+   time-evolution steps, pass ``-O`` / ``--override`` directly alongside an existing
+   checkpoint (or YAML file) without creating a new input file:
+
+   .. code-block:: bash
+
+       python -m qimpy.dft -i relax.h5 -O geometry.relax.n-iterations=30
+
+   You can pass multiple ``key.path=value`` entries (using YAML syntax, including units,
+   lists, and ``null``) or inline YAML mappings, e.g. also redirecting the output
+   checkpoint with ``checkpoint=extend.h5``.
+
+   For larger modifications, create a short YAML file (e.g., ``extend.yaml``) pointing
+   to the previous checkpoint via ``checkpoint-in``, specifying only the settings you want
+   to change or add:
 
    .. code-block:: yaml
 
@@ -81,8 +93,8 @@ Continuing vs. Overriding Settings
    to ``extend.h5``, ``relax.h5`` is left untouched.
 
 .. note::
-   When changing incompatible options during a restart—such as switching
-   between relaxation and molecular dynamics or switching fluid models—only
+   When changing incompatible options during a restart, such as switching
+   between relaxation and molecular dynamics or switching fluid models, only
    compatible state is loaded; incompatible child state is ignored cleanly.
 
 Fixed-Hamiltonian (``fixed-H``) Calculations
@@ -208,5 +220,5 @@ Configuration attributes (HDF5 ``attrs``) and small structural datasets needed t
 reconstruct the system (such as ``lattice``, ``ions`` symbols/types/positions/``Q``/``M``,
 ``symmetries``, ``kpoints``, and ``basis`` index tables) are always written whenever a
 checkpoint is created, regardless of ``save`` settings. Attribute writes are not
-logged individually—the calculation log succinctly prints only the HDF5 path and
+logged individually; the calculation log succinctly prints only the HDF5 path and
 variable datasets written at each stage.

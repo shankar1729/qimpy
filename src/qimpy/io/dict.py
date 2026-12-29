@@ -1,10 +1,11 @@
 """Utilities to manipulate dictionaries used as input to constructors."""
 
-__all__ = ["key_cleanup", "flatten", "unflatten", "merge", "remove_units"]
-
-from typing import Callable
+from __future__ import annotations
+from collections.abc import Callable
 
 from . import Unit
+
+__all__ = ["key_cleanup", "flatten", "unflatten", "merge", "remove_units"]
 
 
 def key_cleanup(params: dict) -> dict:
@@ -45,23 +46,35 @@ def unflatten(d: dict) -> dict:
     return result
 
 
-def merge(d_list: list[dict]) -> dict:
+def merge(d_list: list[dict], *, match_hyphens: bool = False) -> dict:
     """Merge a list of nested dictionaries `d_list`.
     The dictionaries are processed in order, with each dictionary overriding
-    values associated with keys present in previous dictionaries."""
+    values associated with keys present in previous dictionaries.
+    If `match_hyphens` is True, keys differing only by '-' vs '_' are treated as
+    the same key and merged in place."""
     result: dict = {}
+    canonical: dict[str, str] = {}  # key.replace('-', '_') -> key in result
     for d in d_list:
         for key, value in d.items():
+            target_key = key
+            if match_hyphens and (key not in result):
+                norm = key.replace("-", "_")
+                target_key = canonical.get(norm, key)
             if isinstance(value, dict):
-                prev = result.get(key)
-                result[key] = merge([prev if isinstance(prev, dict) else {}, value])
+                prev = result.get(target_key)
+                result[target_key] = merge(
+                    [prev if isinstance(prev, dict) else {}, value],
+                    match_hyphens=match_hyphens,
+                )
             else:
-                result[key] = value
+                result[target_key] = value
+            if match_hyphens:
+                canonical[target_key.replace("-", "_")] = target_key
     return result
 
 
 def remove_units(d: dict) -> dict:
-    """Recursively remove any units (convert each qimpy.mpi.Unit to float)."""
+    """Recursively remove any units (convert each qimpy.io.Unit to float)."""
     return {
         key: (
             value

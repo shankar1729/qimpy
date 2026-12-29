@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from qimpy import dft, log, rc
+from qimpy import dft, io, log, rc
 from qimpy.io import Checkpoint
 
 
@@ -307,6 +307,17 @@ def test_checkpoint_stages_templates_and_restart_isolation(
     override_sys.run()
     assert Path(override_file).exists()
     assert Path(end_file).stat().st_mtime_ns == end_mtime_ns
+
+    # Same continuation using CLI --override parsing on .h5 checkpoint:
+    cli_override_file = str(mpi_tmp_path / "cli_override.h5")
+    cli_input = io.yaml.load_cli_input(
+        end_file,
+        [f"checkpoint={cli_override_file}", "geometry.relax.n-iterations=2"],
+    )
+    cli_sys = dft.System(**cli_input)
+    cli_sys.run()
+    assert Path(cli_override_file).exists()
+    assert cli_sys.geometry.action.n_iterations == 2
 
 
 def test_dynamics_checkpoint_attrs_roundtrip(

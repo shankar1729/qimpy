@@ -6,7 +6,13 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc, log
-from qimpy.io import Checkpoint, CheckpointContext, CheckpointPath, log_config
+from qimpy.io import (
+    Checkpoint,
+    CheckpointContext,
+    CheckpointPath,
+    log_config,
+    yaml as qyaml,
+)
 from qimpy.mpi import globalreduce, ProcessGrid
 from .. import Transport
 from ..material import FermiCircle
@@ -472,6 +478,17 @@ def test_transport_checkpoint_stages_and_restart(tmp_path: Path) -> None:
     with Checkpoint(end_file) as cp:
         pass
     assert rho_end.shape[0] == len(t1.geometry.mesh.cells)
+
+    # CLI --override restart extending time evolution without modifying `end_file`:
+    ext_file = str(Path(shared) / "extended.h5")
+    t2 = Transport(
+        **qyaml.load_cli_input(
+            end_file, ["time-evolution.t-max=0.3", f"checkpoint={ext_file}"]
+        )
+    )
+    t2.run()
+    assert t2.time_evolution.t >= 0.3
+    assert Path(ext_file).exists()
 
 
 def main():

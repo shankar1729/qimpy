@@ -20,8 +20,8 @@ def main():
 
     .. code-block:: bash
 
-        python -m qimpy.transport (-h | -v | -i FILE) [-o FILE] [-c C] [-p Pr Pk]
-                               [-n] [-d] [-m FILE] [-V]
+        python -m qimpy.transport (-h | -v | -i FILE) [-o FILE] [-O OVERRIDE ...]
+                                    [-c C] [-p Pr Pk] [-n] [-d] [-m FILE] [-V]
 
     optional arguments:
 
@@ -32,6 +32,9 @@ def main():
                             input YAML or checkpoint h5
       -o FILE, --output-file FILE
                             output file (stdout if unspecified)
+      -O OVERRIDE [OVERRIDE ...], --override OVERRIDE [OVERRIDE ...]
+                            override input or checkpoint parameters (e.g.
+                            time-evolution.t-max=20)
       -c C, --cores C       number of cores per process (overridden by SLURM)
 
       -p Pr Pk, --process-grid Pr Pk
@@ -96,6 +99,16 @@ def main():
             "--output-file",
             metavar="FILE",
             help="output file (stdout if unspecified)",
+        )
+        parser.add_argument(
+            "-O",
+            "--override",
+            action="extend",
+            nargs="+",
+            default=[],
+            metavar="OVERRIDE",
+            help="override input or checkpoint parameters "
+            "(e.g. time-evolution.t-max=20 or inline YAML mapping)",
         )
         parser.add_argument(
             "-c",
@@ -181,19 +194,7 @@ def main():
     # Configure hardware resources
     rc.init(cores_override=args.cores)
 
-    if args.input_file.endswith(".h5"):
-        # Continue from checkpoint:
-        input_dict = dict(checkpoint_in=args.input_file)
-    else:
-        # Load input parameters from YAML file:
-        input_dict = io.dict.key_cleanup(io.yaml.load(args.input_file))
-        # --- Set default checkpoint file (if not specified in input):
-        input_dict.setdefault(
-            "checkpoint", os.path.splitext(args.input_file)[0] + ".h5"
-        )
-        # --- Include processed input in log:
-        log.info(f"\n# Processed input:\n{io.yaml.dump(input_dict)}")
-        input_dict = io.dict.remove_units(input_dict)  # Remove units
+    input_dict = io.yaml.load_cli_input(args.input_file, args.override)
 
     # Initialize system with input parameters:
     transport = Transport(process_grid_shape=tuple(args.process_grid), **input_dict)

@@ -66,27 +66,19 @@ but does not yet reach the maximum force or energy-difference convergence criter
 Fortunately, the output of the calculation is automatically saved to the default HDF5 checkpoint file `water.h5` (named from `water.yaml`),
 where it stores the converged wavefunctions, the updated geometry and more (check :code:`h5dump --header water.h5`).
 
-To continue the calculation with more relaxation steps, create a short continuation YAML
-input ``water_continue.yaml`` that reads the saved state via ``checkpoint-in`` and
-overrides ``n-iterations`` (setting ``checkpoint: water.h5`` explicitly so the continuation updates ``water.h5`` rather than writing to the default ``water_continue.h5``):
-
-.. code-block:: yaml
-
-    checkpoint-in: water.h5
-    checkpoint: water.h5
-    geometry:
-      relax:
-        n-iterations: 20
-
-Note that QimPy does **not** automatically reload ``water.h5`` when re-running
-``water.yaml`` unless ``checkpoint-in`` is specified (or ``water.h5`` itself is passed
-to ``-i``). See :doc:`/tutorials/checkpoints` for details.
-Run the continuation while appending to ``water.out``:
+To continue the calculation with more relaxation steps directly from `water.h5`,
+use ``-O`` / ``--override`` while appending to ``water.out``:
 
 .. code-block:: bash
 
-    (qimpy) $ python -m qimpy.dft -i water_continue.yaml -o water.out
-To overwrite the output file use
+    (qimpy) $ python -m qimpy.dft -i water.h5 -O geometry.relax.n-iterations=20 -o water.out
+
+(Alternatively, for larger edits, create a continuation YAML file with
+``checkpoint-in: water.h5``, ``checkpoint: water.h5``, and the modified settings.)
+Note that QimPy does **not** automatically reload ``water.h5`` when re-running
+``water.yaml`` unless ``checkpoint-in`` is specified or ``water.h5`` itself is passed
+to ``-i``. See :doc:`/tutorials/checkpoints` for details.
+To overwrite the output file when running a calculation use
 
 .. code-block:: bash
 
