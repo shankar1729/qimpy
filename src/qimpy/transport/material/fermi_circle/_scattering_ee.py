@@ -148,14 +148,14 @@ class FermiLiquid(TreeNode):
         self,
         k_hat: torch.Tensor,
         T: torch.Tensor | float,
-        u_ov_vF: torch.Tensor,
+        u_by_vF: torch.Tensor,
         eps: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute k-resolved relaxation rate 1 / tau_ee(k; T, u)."""
         T_tensor = torch.as_tensor(T, dtype=k_hat.dtype, device=k_hat.device)
         T_safe = T_tensor.clamp(min=1e-12, max=0.99 * self.mu)
         D_T = (self.c0 + self.c1 * torch.log(self.mu / T_safe)).clamp(min=0.0)
-        angular = (1.0 + self.alpha1 * (u_ov_vF @ k_hat.T)).clamp(min=self.min_factor)
+        angular = (1.0 + self.alpha1 * (u_by_vF @ k_hat.T)).clamp(min=self.min_factor)
         if eps is None:
             energy = (4.0 / 3.0) * (np.pi * T_safe).square()
         else:

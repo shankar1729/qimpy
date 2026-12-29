@@ -43,9 +43,9 @@ geometry:
   compile: yes
   contacts:
     source:
-      dmu: +0.1
+      dmu: +0.05
     drain:
-      dmu: -0.1
+      dmu: -0.05
 
 time_evolution:
   t_max: 400.0
