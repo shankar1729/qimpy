@@ -1,7 +1,7 @@
 """Nonlinear Poisson-Boltzmann / saturating dielectric + steric ion solvation model."""
 
 from __future__ import annotations
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import math
 from typing import Any
 
@@ -12,7 +12,7 @@ from qimpy import Energy, TreeNode, log, rc
 from qimpy.algorithms import Minimize, MinimizeState
 from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.grid.coulomb import Coulomb
-from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from qimpy.math import quintic_spline
 from qimpy.profiler import stopwatch
 from ._solvent_properties import (
@@ -29,7 +29,6 @@ from ._cavity import (
     Variant,
     init_variant,
     load_fluid_state,
-    save_fluid_state,
     update_variant_energy,
 )
 from ._mask import apply_cavity_mask
@@ -237,13 +236,6 @@ class Nonlinear(Minimize[FieldH]):
         self._n_iter_last = 0
         self._phi_loaded = False
         self.set_grid(grid)
-        if (
-            checkpoint_in
-            and hasattr(coulomb, "kernel")
-            and all(grid.lattice.periodic)
-            and (not coulomb.embed)
-        ):
-            self.load_state(checkpoint_in)
 
     def load_state(self, cp_path: CheckpointPath) -> None:
         """Load saved fluid electrostatic potential `phi` from `cp_path`."""
@@ -251,9 +243,87 @@ class Nonlinear(Minimize[FieldH]):
             self.phi_tilde = phi_tilde
             self._phi_loaded = True
 
+    def save_variable_groups(self) -> dict[str, str | None]:
+        """Return saveable fluid variables and default group names."""
+        variables: dict[str, str | None] = {
+            "phi": "state",
+            "shape": None,
+            "shape_ion": None,
+            "eps": None,
+            "rho_bound": None,
+            "rho": None,
+        }
+        if self._screening is not None:
+            variables["rho_ion"] = None
+        return variables
+
+    def get_save_fields(self, variables: Sequence[str]) -> dict[str, FieldR]:
+        """Return requested real-space fluid fields on `self.grid`."""
+        fields: dict[str, FieldR] = {}
+        if "phi" in variables:
+            fields["phi"] = ~self.phi_tilde
+        if self._shape is None:
+            return fields
+        if "shape" in variables:
+            fields["shape"] = self._shape
+        if ("shape_ion" in variables) and (self._shape_ion is not None):
+            fields["shape_ion"] = self._shape_ion
+
+        need_eps = "eps" in variables
+        need_bound = ("rho_bound" in variables) or ("rho" in variables)
+        rho_bound: FieldR | None = None
+        rho_ion: FieldR | None = None
+        if need_eps or need_bound:
+            s = self._shape.data
+            Dphi = (~self.phi_tilde.gradient(zero_nyquist=self.zero_nyquist)).data
+            _, A_Dphi, _ = self._dielectric.apply(
+                s, Dphi, need_dphi=True, need_shape=False
+            )
+            assert A_Dphi is not None
+            if need_eps:
+                if self._dielectric.poly_coeff is None:
+                    chi_eff = self._dielectric.chi_bulk * s
+                else:
+                    E_sq = Dphi.square().sum(dim=0)
+                    chi_eff = torch.where(
+                        E_sq > 1e-30,
+                        (A_Dphi * Dphi).sum(dim=0) / E_sq.clamp(min=1e-30),
+                        self._dielectric.chi_bulk * s,
+                    )
+                fields["eps"] = FieldR(self.grid, data=1.0 + 4.0 * math.pi * chi_eff)
+            if need_bound:
+                rho_bound = ~(
+                    (~FieldR(self.grid, data=A_Dphi)).divergence(
+                        zero_nyquist=self.zero_nyquist
+                    )
+                )
+                if "rho_bound" in variables:
+                    fields["rho_bound"] = rho_bound
+
+        if (
+            self._screening is not None
+            and (self._shape_ion is not None)
+            and (("rho_ion" in variables) or ("rho" in variables))
+        ):
+            _, A_phi, _ = self._screening.apply(
+                self._shape_ion.data,
+                (~self.phi_tilde).data,
+                need_phi=True,
+                need_shape=False,
+            )
+            assert A_phi is not None
+            rho_ion = FieldR(self.grid, data=-A_phi)
+            if "rho_ion" in variables:
+                fields["rho_ion"] = rho_ion
+
+        if "rho" in variables:
+            assert rho_bound is not None
+            fields["rho"] = rho_bound if (rho_ion is None) else (rho_bound + rho_ion)
+        return fields
+
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["n_iterations"] = self.n_iterations
         attrs["energy_threshold"] = self.energy_threshold
@@ -270,7 +340,6 @@ class Nonlinear(Minimize[FieldH]):
         attrs["linear_screening"] = self._linear_screening
         attrs["zero_nyquist"] = self.zero_nyquist
         attrs["verbose"] = bool(self.name)
-        return list(attrs.keys()) + save_fluid_state(self.phi_tilde, cp_path)
 
     @property
     def need_sigma(self) -> bool:

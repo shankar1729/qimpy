@@ -24,11 +24,9 @@ electrons:
     functional: gga-pbe
     #plus_U:
     #  Cu d: 0.080 eV
-  save-wavefunction: no  #keeps checkpoint small
+  save:
+    end: [-C]  # keeps checkpoint small
 
 geometry:
   relax:
     n-iterations: 10
-
-checkpoint: null  # disable reading checkpoint
-checkpoint-out: totalE.h5  # but still create it

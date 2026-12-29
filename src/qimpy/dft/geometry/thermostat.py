@@ -1,13 +1,14 @@
 """Geometry actions: relaxation and dynamics."""
 
 from __future__ import annotations
+from collections.abc import Mapping, Sequence
 from typing import Protocol, Callable
 
 import torch
 import torch.distributed as dist
 
 from qimpy import rc, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext, Unit, UnitOrFloat
+from qimpy.io import CheckpointPath, Unit, UnitOrFloat
 from qimpy.dft import geometry
 from ._gradient import Gradient
 
@@ -123,6 +124,7 @@ class NoseHoover(TreeNode):
         dynamics: geometry.Dynamics,
         chain_length_T: int = 3,
         chain_length_P: int = 3,
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
         """
@@ -135,8 +137,12 @@ class NoseHoover(TreeNode):
             :yaml:`Nose-Hoover chain length for thermostat.`
         chain_length_P
             :yaml:`Nose-Hoover chain length for barostat.`
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variables: ``thermostat_velocity`` and ``barostat_velocity``
+            (in group ``minimal`` when active).
         """
-        super().__init__()
+        super().__init__(save=save)
         self.dynamics = dynamics
         assert chain_length_T >= 3
         assert chain_length_P >= 3
@@ -144,7 +150,12 @@ class NoseHoover(TreeNode):
             attrs = checkpoint_in.attrs
             self.chain_length_T = attrs["chain_length_T"]
             self.chain_length_P = attrs["chain_length_P"]
-            self.thermostat_velocity = checkpoint_in.read("thermostat_velocity")
+            thermostat_velocity = checkpoint_in.read_optional("thermostat_velocity")
+            self.thermostat_velocity = (
+                torch.zeros(self.chain_length_T, device=rc.device)
+                if (thermostat_velocity is None)
+                else thermostat_velocity
+            )
             self.barostat_velocity = checkpoint_in.read_optional("barostat_velocity")
         else:
             self.chain_length_T = chain_length_T
@@ -152,18 +163,25 @@ class NoseHoover(TreeNode):
             self.thermostat_velocity = torch.zeros(chain_length_T, device=rc.device)
             self.barostat_velocity = None
 
+    def save_variable_groups(self) -> dict[str, str | None]:
+        variables: dict[str, str | None] = {"thermostat_velocity": "minimal"}
+        lattice = getattr(self.dynamics, "lattice", None)
+        if ((lattice is not None) and lattice.movable) or (
+            self.barostat_velocity is not None
+        ):
+            variables["barostat_velocity"] = "minimal"
+        return variables
+
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["chain_length_T"] = self.chain_length_T
         attrs["chain_length_P"] = self.chain_length_P
-        saved_list = ["chain_length_T", "chain_length_P", "thermostat_velocty"]
-        cp_path.write("thermostat_velocity", self.thermostat_velocity)
-        if self.barostat_velocity is not None:
+        if "thermostat_velocity" in variables:
+            cp_path.write("thermostat_velocity", self.thermostat_velocity)
+        if ("barostat_velocity" in variables) and (self.barostat_velocity is not None):
             cp_path.write("barostat_velocity", self.barostat_velocity)
-            saved_list.append("barostat_velocity")
-        return saved_list
 
     def extra_acceleration(self, velocity: Gradient) -> Gradient:
         """Extra velocity-dependent acceleration due to thermostat/barostat."""
@@ -274,10 +292,9 @@ class Berendsen(TreeNode):
         self.B0 = checkpoint_in.attrs["B0"] if checkpoint_in else float(B0)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["B0"] = self.B0
-        return ["B0"]
 
     def extra_acceleration(self, velocity: Gradient) -> Gradient:
         """Extra velocity-dependent acceleration due to thermostat/barostat."""

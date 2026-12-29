@@ -11,7 +11,7 @@ import torch
 
 from qimpy import Energy, TreeNode
 from qimpy.grid import FieldH, FieldR, Grid
-from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from .._cavity import CavityFields
 from .._nonlocal import (
     ball_expansion_kernel,
@@ -175,8 +175,8 @@ class SGA13(TreeNode):
         }
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["nc"] = self.nc
         attrs["sigma"] = self.sigma
@@ -188,7 +188,6 @@ class SGA13(TreeNode):
         attrs["sigma_bulk"] = self.sigma_bulk
         attrs["zero_nyquist"] = self.zero_nyquist
         attrs["sites"] = json.dumps(self.sites)
-        return list(attrs.keys())
 
     def _get_kernels(self, grid: Grid) -> _SGA13Kernels:
         """Return cached G-space kernels and derivatives on `grid`."""

@@ -1,11 +1,12 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
 
 from qimpy import TreeNode, dft, rc
 from qimpy.grid.coulomb import Regularization
-from qimpy.io import CheckpointContext, CheckpointPath
+from qimpy.io import CheckpointPath
 from qimpy.lattice import Kmesh
 from qimpy.math import abs_squared, dagger
 from qimpy.mpi import globalreduce
@@ -71,15 +72,13 @@ class ExactExchange(TreeNode):
         return bool(self.scale_factor)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         if self.scale_factor:
             cp_path.attrs["f_cut"] = self.f_cut
             cp_path.attrs["fft_block_size"] = self.fft_block_size
             cp_path.attrs["regularization"] = self.regularization
             cp_path.attrs["use_ace"] = self.use_ace
-            return ["f_cut", "fft_block_size", "regularization", "use_ace"]
-        return []
 
     def update_ace(self, system: dft.System) -> None:
         """Build ACE projector representation for current `(C, fillings)`."""
@@ -120,7 +119,7 @@ class ExactExchange(TreeNode):
         if not el_H._n_bands_done:
             raise ValueError(
                 "ExactExchange fixed_H calculation requires converged wavefunctions "
-                "'C' (save_wavefunction=True in checkpoint or a converged System)."
+                "'C' (include group 'state' or variable 'C' in checkpoint, or a converged System)."
             )
         if not isinstance(el_H.kpoints, Kmesh):
             raise ValueError(

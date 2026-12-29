@@ -1,11 +1,12 @@
 from __future__ import annotations
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
 from qimpy import log, rc, TreeNode, dft
-from qimpy.io import CheckpointPath, CheckpointContext, Checkpoint
+from qimpy.io import CheckpointPath, Checkpoint
 from qimpy.mpi import ProcessGrid
 from qimpy.lattice import Lattice, Kpoints, Kmesh, Kpath
 from qimpy.symmetries import Symmetries
@@ -52,7 +53,6 @@ class Electrons(TreeNode):
     fixed_H: (
         str | dft.System
     )  #: Fix Hamiltonian to checkpoint filename or converged System
-    save_wavefunction: bool  #: Whether to save wavefunction in checkpoint
     lcao: LCAO | None  #: If present, use LCAO initialization
     eig: torch.Tensor  #: Electronic orbital eigenvalues
     deig_max: float  #: Estimate of accuracy of current `eig`
@@ -74,12 +74,12 @@ class Electrons(TreeNode):
         basis: dict | Basis | None = None,
         xc: dict | XC | None = None,
         fixed_H: str | dft.System = "",
-        save_wavefunction: bool = True,
         read_wavefunction: bool = True,
         lcao: dict | bool | LCAO | None = None,
         davidson: dict | Davidson | None = None,
         chefsi: dict | CheFSI | None = None,
         scf: dict | SCF | None = None,
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
     ) -> None:
         """Initialize from components and/or dictionary of options.
 
@@ -121,14 +121,6 @@ class Electrons(TreeNode):
             This is useful for band structure calculations along high-symmetry
             k-point paths, or for converging large numners of empty states.
             Default: don't fix Hamiltonian i.e. self-consistent calculation.
-        save_wavefunction
-            :yaml:`Whether to save wavefunction in checkpoint.`
-            Saving the wavefunction is useful for full post-processing
-            capability directly from the checkpoint, at the expense of much
-            larger checkpoint file. If False, calculations can still use
-            the converged density / potential to resume calculations,
-            but require an initial non-self-consistent calculation.
-            Default: True.
         lcao
             :yaml:`Linear combination of atomic orbitals parameters.`
             Set to False to disable and to start with bandwidth-limited
@@ -145,8 +137,13 @@ class Electrons(TreeNode):
             Specify only one of davidson or chefsi.
         scf
             :yaml:`Self-consistent field (SCF) iteration parameters.`
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variables: ``C``, ``eig`` (group ``state``), ``n``, ``tau``,
+            ``n_aug`` (group ``density``), and ``V_ks``, ``V_tau``, ``V_aug_offset``
+            (group ``potential``), depending on active functionals and pseudopotentials.
         """
-        super().__init__()
+        super().__init__(save=save)
         log.info("\n--- Initializing Electrons ---")
 
         # Initialize k-points:
@@ -253,7 +250,6 @@ class Electrons(TreeNode):
                 self.deig_max = np.inf  # not fully wrong, but accuracy unknown
         self.fixed_H = fixed_H if isinstance(fixed_H, dft.System) else str(fixed_H)
         assert self.fixed_H or (not isinstance(self.kpoints, Kpath))
-        self.save_wavefunction = bool(save_wavefunction)
 
         # Initialize LCAO subspace initializer:
         if isinstance(lcao, bool):
@@ -304,6 +300,7 @@ class Electrons(TreeNode):
         self.density = Density(system, density_terms, cp_el)
         self.register(self.density)
         if self.xc.plus_U:
+            self.xc.plus_U.configure_save_variables(has_rho=not bool(self.fixed_H))
             self.register(self.xc.plus_U)
         if self.xc.exact_exchange:
             self.register(self.xc.exact_exchange)
@@ -393,7 +390,7 @@ class Electrons(TreeNode):
             )
             with Checkpoint(self.fixed_H) as cp:
                 system_H = dft.System(
-                    checkpoint=CheckpointPath(cp),
+                    checkpoint_in=CheckpointPath(cp),
                     process_grid_shape=(int(system.process_grid.shape[0]), -1, -1),
                     read_wavefunction=need_C,
                 )
@@ -493,25 +490,30 @@ class Electrons(TreeNode):
             self.scf.update(system)
             self.scf.optimize()
 
+    def save_variable_groups(self) -> dict[str, str | None]:
+        variables: dict[str, str | None] = {"eig": "state", "C": "state"}
+        if hasattr(self, "density"):
+            variables.update(
+                self.density.save_variable_groups(fixed_H=bool(self.fixed_H))
+            )
+        return variables
+
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["spin_polarized"] = self.spin_polarized
         attrs["spinorial"] = self.spinorial
         attrs["fixed_H"] = (
             self.fixed_H
             if isinstance(self.fixed_H, str)
-            else (self.fixed_H.checkpoint_out or "")
+            else (self.fixed_H.get_checkpoint_filename("end") or "")
         )
-        attrs["save_wavefunction"] = self.save_wavefunction
-        saved_list = list(attrs.keys()) + self.density.save_checkpoint(cp_path)
-        self.fillings.write_band_scalars(cp_path.relative("eig"), self.eig)
-        saved_list.append("eig")
-        if self.save_wavefunction and (context.stage == "end"):
+        self.density.save_checkpoint(cp_path, variables)
+        if "eig" in variables:
+            self.fillings.write_band_scalars(cp_path.relative("eig"), self.eig)
+        if "C" in variables:
             n_bands = self.fillings.n_bands
             self.C[:, :, :n_bands].write(cp_path.relative("C"))
-            saved_list.append("C")
         if self.lcao is None:
             attrs["lcao"] = False
-        return saved_list

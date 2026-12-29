@@ -53,5 +53,4 @@ time_evolution:
   dt_probe: 1.0
   n_collate: 10
 
-checkpoint: null
-checkpoint_out: results/frame{:06d}.h5
+checkpoint: results/frame{:06d}.h5

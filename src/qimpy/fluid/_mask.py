@@ -1,13 +1,14 @@
 """Spatial cavity masking utilities for fluid models."""
 
 from __future__ import annotations
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import NamedTuple, Protocol
 
 import torch
 
 from qimpy import TreeNode
-from qimpy.io import CheckpointContext, CheckpointPath
+from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, FieldR, Grid
 
 
@@ -167,15 +168,14 @@ class SlabMask(TreeNode):
         return mask_diel, mask_ion
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["axis"] = self.axis
         attrs["sigma"] = self.sigma
         for name in ("start", "stop", "start_ion", "stop_ion"):
             if (val := getattr(self, name)) is not None:
                 attrs[name] = val
-        return list(attrs.keys())
 
 
 class NullMask(TreeNode):

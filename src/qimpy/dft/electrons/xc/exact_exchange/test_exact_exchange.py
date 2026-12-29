@@ -1058,7 +1058,7 @@ def test_exact_exchange_band_structure(
             k_size=(2, 1, 1),
             ke_cutoff=4.0,
             functional="hyb-pbe0",
-            save_wavefunction=False,
+            electrons_save=dict(end=["-C"]),
             scf=dict(n_iterations=2),
         )
         sys_noc.run()
@@ -1074,5 +1074,5 @@ def test_exact_exchange_band_structure(
             fixed_H=cp_no_c,
             k_path=dict(dk=0.5, points=[[0.0, 0.0, 0.0, "G"], [0.5, 0.0, 0.0, "X"]]),
         )
-        with pytest.raises(ValueError, match="save_wavefunction"):
+        with pytest.raises(ValueError, match="group 'state' or variable 'C'"):
             sys_bad.run()

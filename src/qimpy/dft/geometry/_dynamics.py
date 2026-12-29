@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 from typing import Callable
 
 import numpy as np
@@ -6,8 +7,9 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc, log, TreeNode, dft
-from qimpy.io import Unit, UnitOrFloat, Checkpoint, CheckpointPath, CheckpointContext
+from qimpy.io import Unit, UnitOrFloat, CheckpointPath
 from qimpy.dft.ions import Ions
+from qimpy.lattice import Lattice
 from qimpy.dft.ions.symbols import ATOMIC_WEIGHTS, ATOMIC_NUMBERS
 from ._stepper import Stepper
 from ._history import History
@@ -48,8 +50,10 @@ class Dynamics(TreeNode):
         self,
         *,
         group: dist.ProcessGroup,
+        lattice: Lattice | None = None,
         dt: float,
         n_steps: int,
+        i_iter: int = 0,
         thermostat: Thermostat | dict | str | None = None,
         seed: int = 1234,
         T0: UnitOrFloat = Unit(298.0, "K"),
@@ -58,7 +62,7 @@ class Dynamics(TreeNode):
         t_damp_T: UnitOrFloat = Unit(50.0, "fs"),
         t_damp_P: UnitOrFloat = Unit(100.0, "fs"),
         drag_wavefunctions: bool = True,
-        save_history: bool = True,
+        history: History | dict | bool | None = None,
         report_callback: Callable[[Dynamics, int], None] | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
@@ -94,11 +98,9 @@ class Dynamics(TreeNode):
             :yaml:`Barostat damping time.`
         drag_wavefunctions
             :yaml:`Whether to drag atomic components of wavefunctions.`
-        save_history
-            :yaml:`Whether to save history along the trajectory.`
-            Saved quantities include positions, forces, velocities, temperature,
-            pressure, potential and total stress (if available),
-            and lattice (if movable).
+        history
+            :yaml:`Trajectory history options along molecular dynamics.`
+            Set to False to disable collecting trajectory history.
         report_callback
             Optional function to call at each step during `report`.
             Use this to perform additional reporting / data collection.
@@ -106,9 +108,10 @@ class Dynamics(TreeNode):
         """
         super().__init__()
         self.group = group
-        self.dt = dt
-        self.n_steps = n_steps
-        self.seed = seed
+        self.lattice = lattice
+        self.dt = float(dt)
+        self.n_steps = int(n_steps)
+        self.seed = int(seed)
         self.T0 = float(T0)
         if stress0 is None:
             self.isotropic = True
@@ -123,15 +126,23 @@ class Dynamics(TreeNode):
             assert self.stress0.shape == (3, 3)
         self.t_damp_T = float(t_damp_T)
         self.t_damp_P = float(t_damp_P)
-        self.drag_wavefunctions = drag_wavefunctions
-        if save_history:
-            self.add_child(
-                "history", History, {}, checkpoint_in, group=group, n_max=(n_steps + 1)
-            )
-        else:
+        self.drag_wavefunctions = bool(drag_wavefunctions)
+        if history is False:
             self.history = None
+        else:
+            if history is True:
+                history = None
+            self.add_child(
+                "history",
+                History,
+                history,
+                checkpoint_in,
+                group=group,
+                n_max=(self.n_steps + 1),
+            )
         self.report_callback = report_callback
-        self.i_iter_start = checkpoint_in.attrs["i_iter"] if checkpoint_in else 0
+        self.i_iter_start = int(i_iter)
+        self._i_iter = self.i_iter_start
         self.add_child(
             "thermostat", Thermostat, thermostat, checkpoint_in, dynamics=self
         )
@@ -175,9 +186,8 @@ class Dynamics(TreeNode):
             velocity = stepper.constrain(velocity)
 
         # Check point at end:
-        if system.checkpoint_out:
-            with Checkpoint(system.checkpoint_out, writable=True) as cp:
-                system.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+        self._i_iter = self.n_steps
+        system.save_stage("end")
 
     def thermal_velocities(self, T: float, seed: int) -> torch.Tensor:
         """Thermal velocity distribution at `T`, randomized with `seed`."""
@@ -191,7 +201,7 @@ class Dynamics(TreeNode):
             )
             / self.masses.sqrt()
         )
-        dist.broadcast(velocities, group=self.group)
+        dist.broadcast(velocities, group=self.group, group_src=0)
         velocities = self.stepper.constrain(self.create_gradient(velocities)).ions
         # Normalize to set temperature:
         T_current = self.get_T(self.get_KE(velocities))
@@ -217,12 +227,26 @@ class Dynamics(TreeNode):
         self.stress = self.get_stress(velocity.ions)
         self.P = Dynamics.get_pressure(self.stress)
 
-        # Checkpoint:
-        if system.checkpoint_out:
-            with Checkpoint(system.checkpoint_out, writable=True) as cp:
-                system.save_checkpoint(
-                    CheckpointPath(cp), CheckpointContext("geometry", i_iter)
-                )
+        # Record history and write geometry checkpoint:
+        self._i_iter = i_iter
+        if (history := self.history) is not None and history.enabled:
+            lattice = system.lattice
+            ions = system.ions
+            history.i_iter = i_iter
+            history.add("energy", float(system.energy))
+            history.add("positions", ions.positions.detach())
+            history.add("forces", ions.forces)
+            assert ions.velocities is not None
+            history.add("velocities", ions.velocities)
+            history.add("T", self.T)
+            if lattice.movable:
+                history.add("Rbasis", lattice.Rbasis)
+            if self.stress is not None:
+                assert self.P is not None
+                history.add("P", self.P)
+                history.add("stress", lattice.stress.detach())  # potential only
+                history.add("stress_total", self.stress)  # including kinetic
+        system.save_stage("geometry", i_iter)
 
         # Report positions, forces, stresses etc.:
         self.stepper.report(total_stress=self.stress)
@@ -284,30 +308,20 @@ class Dynamics(TreeNode):
         return gradient
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        stage, i_iter = context
-        saved_list = ["i_iter"]
-        cp_path.attrs["i_iter"] = i_iter if (stage == "geometry") else self.n_steps
-        if stage == "geometry":
-            # Prepare for trajectory output if needed:
-            history = self.history
-            if history is not None:
-                system = self.stepper.system
-                lattice = system.lattice
-                ions = system.ions
-                history.i_iter = i_iter
-                history.add("energy", float(system.energy))
-                history.add("positions", ions.positions.detach())
-                history.add("forces", ions.forces)
-                assert ions.velocities is not None
-                history.add("velocities", ions.velocities)
-                history.add("T", self.T)
-                if lattice.movable:
-                    history.add("Rbasis", lattice.Rbasis)
-                if self.stress is not None:
-                    assert self.P is not None
-                    history.add("P", self.P)
-                    history.add("stress", lattice.stress.detach())  # potential only
-                    history.add("stress_total", self.stress)  # including kinetic
-        return saved_list
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        attrs = cp_path.attrs
+        attrs["i_iter"] = self._i_iter
+        attrs["dt"] = self.dt
+        attrs["n_steps"] = self.n_steps
+        attrs["seed"] = self.seed
+        attrs["T0"] = self.T0
+        if self.isotropic:
+            attrs["P0"] = -self.stress0[0, 0].item()
+        else:
+            attrs["stress0"] = self.stress0.to(rc.cpu)
+        attrs["t_damp_T"] = self.t_damp_T
+        attrs["t_damp_P"] = self.t_damp_P
+        attrs["drag_wavefunctions"] = self.drag_wavefunctions
+        if self.history is None:
+            attrs["history"] = False

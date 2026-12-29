@@ -1,6 +1,7 @@
 """CANON (Charge-Asymmetric Nonlinear Optimally-Nonlocal) fluid variant."""
 
 from __future__ import annotations
+from collections.abc import Sequence
 from functools import cache
 import math
 from typing import NamedTuple
@@ -9,7 +10,7 @@ import torch
 
 from qimpy import Energy, TreeNode, rc
 from qimpy.grid import FieldH, FieldR, Grid
-from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from .._cavity import CavityFields
 from .._nonlocal import (
     convolve_stress,
@@ -137,8 +138,8 @@ class CANON(TreeNode):
         }
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["eta_w_diel"] = self.eta_w_diel
         attrs["cavity_tension"] = self.cavity_tension
@@ -147,7 +148,6 @@ class CANON(TreeNode):
         attrs["cavity_pressure"] = self.cavity_pressure
         attrs["ion_spacing"] = self.ion_spacing
         attrs["zero_nyquist"] = self.zero_nyquist
-        return list(attrs.keys())
 
     @property
     def shape_ion(self) -> FieldR:

@@ -1,6 +1,8 @@
 from __future__ import annotations
-from typing import Any, NamedTuple, TypeVar, Sequence
+from collections.abc import Sequence
+import json
 import os
+from typing import Any, NamedTuple, TypeVar
 
 import h5py
 import numpy as np
@@ -136,6 +138,36 @@ class Checkpoint(h5py.File):
             name, shape=shape, dtype=dtype, data=data, **kwargs
         )
 
+    @staticmethod
+    def normalize_config(
+        checkpoint: Any, save_stages: Sequence[str]
+    ) -> str | dict[str, str] | None:
+        """Validate and normalize a `checkpoint` output path or stage-path mapping."""
+        if checkpoint is None:
+            return None
+        if isinstance(checkpoint, str):
+            return checkpoint
+        if isinstance(checkpoint, dict):
+            normalized: dict[str, str] = {}
+            for stage, filename in checkpoint.items():
+                if stage not in save_stages:
+                    raise ValueError(
+                        f"Unknown checkpoint stage '{stage}'; "
+                        f"expected one of {tuple(save_stages)}."
+                    )
+                if filename is None:
+                    continue
+                if not isinstance(filename, str):
+                    raise ValueError(
+                        f"checkpoint path for stage '{stage}' must be a string or None, "
+                        f"got {filename!r}."
+                    )
+                normalized[stage] = filename
+            return normalized or None
+        raise ValueError(
+            f"checkpoint must be a filename, stage mapping, or None, got {checkpoint!r}."
+        )
+
 
 class CheckpointPath(NamedTuple):
     """Combination of optional checkpoint and path within it.
@@ -169,6 +201,18 @@ class CheckpointPath(NamedTuple):
 
     def __bool__(self):
         return self.checkpoint is not None
+
+    @staticmethod
+    def decode_attr(value: Any) -> Any:
+        """Decode JSON-encoded mapping attributes stored in HDF5 back into dicts."""
+        if isinstance(value, str) and value.startswith("{") and value.endswith("}"):
+            try:
+                decoded = json.loads(value)
+            except json.JSONDecodeError:
+                return value
+            if isinstance(decoded, dict):
+                return decoded
+        return value
 
     @property
     def attrs(self):
@@ -376,7 +420,9 @@ class CheckpointPath(NamedTuple):
 class CheckpointContext(NamedTuple):
     """Identify from where/when a checkpoint is being written."""
 
-    stage: str  #: Stage of calculation being checkpointed e.g. "geometry", "end"
+    stage: (
+        str  #: Stage of calculation being checkpointed e.g. "geometry", "step", "end"
+    )
     i_iter: int = 0  #: Iteration number of that stage
 
 

@@ -41,8 +41,6 @@ and more converged box sizes and plane-wave cutoffs:
         energy-threshold: 5.e-5
         fmax-threshold: 5.e-4    # Threshold on the maximum force
 
-    checkpoint: water.h5
-
 and run
 
 .. code-block:: bash
@@ -65,13 +63,29 @@ We can examine the progress of the geometry optimizer by pulling out the lines c
 
 Note that the geometry optimizer updates the ionic positions three times (limited by the **n-iterations** we specified),
 but does not yet reach the maximum force or energy-difference convergence criteria we specified.
-Fortunately, the output of the calculation is saved in the HDF5 checkpoint file `water.h5`,
-where it saves the converged wavefunctions, the updated geometry and more (check :code:`h5dump --header water.h5`).
+Fortunately, the output of the calculation is automatically saved to the default HDF5 checkpoint file `water.h5` (named from `water.yaml`),
+where it stores the converged wavefunctions, the updated geometry and more (check :code:`h5dump --header water.h5`).
 
-To continue the calculation, just update **n-iterations** to 20 (I chose 3, which is too small, specifically to
-demonstrate continuation) and rerun QimPy with the same YAML input and the same command as above. The **checkpoint**
-key specifies the name of the HDF5 file that QimPy looks for, if it exists it restarts the calculation using
-the data saved as the initial state. By default, QimPy appends the new output to the same output file `water.out`.
+To continue the calculation with more relaxation steps, create a short continuation YAML
+input ``water_continue.yaml`` that reads the saved state via ``checkpoint-in`` and
+overrides ``n-iterations`` (setting ``checkpoint: water.h5`` explicitly so the continuation updates ``water.h5`` rather than writing to the default ``water_continue.h5``):
+
+.. code-block:: yaml
+
+    checkpoint-in: water.h5
+    checkpoint: water.h5
+    geometry:
+      relax:
+        n-iterations: 20
+
+Note that QimPy does **not** automatically reload ``water.h5`` when re-running
+``water.yaml`` unless ``checkpoint-in`` is specified (or ``water.h5`` itself is passed
+to ``-i``). See :doc:`/tutorials/checkpoints` for details.
+Run the continuation while appending to ``water.out``:
+
+.. code-block:: bash
+
+    (qimpy) $ python -m qimpy.dft -i water_continue.yaml -o water.out
 To overwrite the output file use
 
 .. code-block:: bash

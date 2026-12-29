@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -7,7 +8,6 @@ from qimpy import rc, TreeNode
 from qimpy.io import (
     CheckpointPath,
     Unit,
-    CheckpointContext,
     TensorCompatible,
     cast_tensor,
 )
@@ -66,15 +66,14 @@ class PulseB(TreeNode):
         )
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["B0"] = self.constant_params["B0"].to(rc.cpu)
         attrs["g"] = self.constant_params["g"].item()
         attrs["g_flip"] = self.constant_params["g_flip"].item()
         attrs["t_starts"] = self.constant_params["t_starts"].to(rc.cpu)
         attrs["angles"] = self.constant_params["angles"].to(rc.cpu)
-        return list(attrs.keys())
 
     def initialize_fields(self, params: dict[str, torch.Tensor]) -> None:
         self._initialize_fields(**params)

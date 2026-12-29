@@ -23,7 +23,7 @@ def main() -> None:
     cu_dir = os.path.dirname(os.path.abspath(__file__))
     params = qp.io.yaml.load(os.path.join(cu_dir, "totalE.yaml"))
     params = qp.io.dict.remove_units(qp.io.dict.key_cleanup(params))
-    params["checkpoint_out"] = None  # keep state strictly in memory
+    params["checkpoint"] = None  # keep state strictly in memory
 
     system_scf = qp.dft.System(**params)
     system_scf.run()
@@ -75,7 +75,6 @@ def main() -> None:
             ),
             geometry="fixed",
             checkpoint=None,
-            checkpoint_out=None,
         )
         sys_block.run()
 

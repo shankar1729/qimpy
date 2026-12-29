@@ -1,10 +1,11 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import numpy as np
 import torch
 
 from qimpy import rc, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext, TensorCompatible, cast_tensor
+from qimpy.io import CheckpointPath, TensorCompatible, cast_tensor
 from qimpy.profiler import stopwatch
 from qimpy.transport import material
 from qimpy.transport.advect import Advect
@@ -42,11 +43,10 @@ class EMField(TreeNode):
         assert self.ab_initio.k_adj is not None
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["grad_phi"] = self.constant_params["grad_phi"].to(rc.cpu)
-        return list(attrs.keys())
 
     def initialize_fields(self, params: dict[str, torch.Tensor]) -> None:
         self._initialize_fields(**params)

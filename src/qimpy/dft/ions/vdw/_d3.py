@@ -1,6 +1,7 @@
 """DFT-D3 (Grimme) dispersion corrections with BJ and zero damping."""
 
 from __future__ import annotations
+from collections.abc import Sequence
 from functools import cache
 from importlib import resources
 from typing import Literal, NamedTuple
@@ -10,7 +11,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import TreeNode, dft, log, rc
-from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException, Unit
+from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from ._pair_mesh import PeriodicPairMesh, accumulate_pair_grad, finish_pair_grad
 
 
@@ -184,8 +185,8 @@ class D3(TreeNode):
         self.c6_ref_types = torch.tensor(c6_ref, dtype=torch.double, device=rc.device)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["damping"] = self.damping
         attrs["r_cut"] = self.r_cut
@@ -193,7 +194,6 @@ class D3(TreeNode):
         for name in ("s6", "s8", "a1", "a2", "sr6", "sr8"):
             if (val := getattr(self, name)) is not None:
                 attrs[name] = val
-        return list(attrs.keys())
 
     def __call__(self, system: dft.System) -> torch.Tensor:
         """Compute DFT-D3 dispersion energy, accumulating forces and stresses."""

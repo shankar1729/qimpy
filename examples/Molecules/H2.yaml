@@ -19,6 +19,3 @@ electrons:
     functional: gga-xc-pbe
   scf:
     mix-density: no  # mix potential instead
-
-#checkpoint: null  # disable reading checkpoint
-#checkpoint-out: H2.h5  # but still create it

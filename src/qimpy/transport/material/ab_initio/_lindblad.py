@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -9,7 +10,6 @@ from qimpy.io import (
     Checkpoint,
     CheckpointPath,
     InvalidInputException,
-    CheckpointContext,
 )
 from qimpy.mpi import all_gather_padded
 from qimpy.math import ceildiv
@@ -203,13 +203,12 @@ class Lindblad(TreeNode):
         )
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["scale_factor"] = self.constant_params["scale_factor"].item()
         attrs["detailed_balance"] = self.detailed_balance
         attrs["low_rank_file"] = self.low_rank_file
-        return list(attrs.keys())
 
     def initialize_fields(self, params: dict[str, torch.Tensor]) -> None:
         self._initialize_fields(**params)

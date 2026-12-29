@@ -1,6 +1,7 @@
 from __future__ import annotations
-from typing import NamedTuple, Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from numbers import Integral
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -9,7 +10,7 @@ import torch.distributed as dist
 from qimpy import rc, log, TreeNode, Energy, dft
 from qimpy.profiler import stopwatch
 from qimpy.dft.ions import Ions
-from qimpy.io import CheckpointPath, CheckpointContext, fmt, Default, cast_default
+from qimpy.io import CheckpointPath, fmt, Default, cast_default
 from qimpy.mpi import globalreduce
 
 
@@ -59,6 +60,7 @@ class Fillings(TreeNode):
         M_constrain: bool = False,
         n_bands: int | str | Default[str] = Default("atomic"),
         n_bands_extra: int | str | Default[str] = Default("x0.1"),
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
     ) -> None:
         r"""Initialize occupation factor (smearing) scheme.
 
@@ -120,8 +122,11 @@ class Fillings(TreeNode):
 
             * x<scale>: scale relative to n_bands
             * An integer explicitly sets the number of extra bands
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variable: ``f`` (in group ``state``).
         """
-        super().__init__()
+        super().__init__(save=save)
         self.electrons = electrons
 
         # Magnetic field and magnetization mode:
@@ -445,9 +450,12 @@ class Fillings(TreeNode):
             f"  n_electrons: {n_electrons:.6f}{M_str}"
         )
 
+    def save_variable_groups(self) -> dict[str, str | None]:
+        return {"f": "state"}
+
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["charge"] = self.n_electrons_neutral - self.n_electrons
         if self.smearing is not None:
@@ -460,8 +468,8 @@ class Fillings(TreeNode):
         attrs["B"] = self.B.to(rc.cpu)
         attrs["n_bands"] = self.n_bands
         attrs["n_bands_extra"] = self.n_bands_extra
-        self.write_band_scalars(cp_path.relative("f"), self.f)
-        return list(attrs.keys()) + ["f"]
+        if "f" in variables:
+            self.write_band_scalars(cp_path.relative("f"), self.f)
 
     def write_band_scalars(self, cp_path: CheckpointPath, v: torch.Tensor) -> None:
         """Write `v` containing one scalar per band to `cp_path`.

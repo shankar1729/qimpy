@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 import os
 
 import torch
@@ -6,7 +7,7 @@ import torch.distributed as dist
 
 from qimpy import rc, log, dft
 from qimpy.lattice import Lattice
-from qimpy.io import Checkpoint, CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.algorithms import Minimize, MinimizeState
 from ._gradient import Gradient
 from ._stepper import Stepper
@@ -40,7 +41,7 @@ class Relax(Minimize[Gradient]):
         n_history: int = 15,
         converge_on: str | int = "all",
         drag_wavefunctions: bool = True,
-        save_history: bool = True,
+        history: History | dict | bool | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
         """
@@ -87,10 +88,9 @@ class Relax(Minimize[Gradient]):
             be satisfied simultaneously to achieve convergence.
         drag_wavefunctions
             :yaml:`Whether to drag atomic components of wavefunctions.`
-        save_history
-            :yaml:`Whether to save history along the trajectory.`
-            Saved quantities include positions, forces, energies,
-            stress (if available) and lattice (if movable).
+        history
+            :yaml:`Trajectory history options along geometry relaxation.`
+            Set to False to disable collecting trajectory history.
         """
         extra_thresholds = {"fmax": fmax_threshold}
         if lattice.movable:
@@ -111,17 +111,20 @@ class Relax(Minimize[Gradient]):
             converge_on=converge_on,
         )
         self.drag_wavefunctions = drag_wavefunctions
-        if save_history:
+        self._i_iter = int(i_iter)
+        if history is False:
+            self.history = None
+        else:
+            if history is True:
+                history = None
             self.add_child(
                 "history",
                 History,
-                {},
+                history,
                 checkpoint_in,
                 group=group,
                 n_max=(n_iterations + 1),
             )
-        else:
-            self.history = None
 
     def run(self, system: dft.System) -> None:
         assert not system.electrons.fixed_H
@@ -140,9 +143,8 @@ class Relax(Minimize[Gradient]):
         del self.stepper
 
         # Check point at end:
-        if system.checkpoint_out:
-            with Checkpoint(system.checkpoint_out, writable=True) as cp:
-                system.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+        self._i_iter = self.n_iterations
+        system.save_stage("end")
 
     def step(self, direction: Gradient, step_size: float) -> None:
         """Update the geometry along `direction` by amount `step_size`"""
@@ -165,12 +167,20 @@ class Relax(Minimize[Gradient]):
                 state.extra[1] = system.lattice.stress.norm()  # |stress|
 
     def report(self, i_iter: int) -> bool:
+        self._i_iter = i_iter
         system = self.stepper.system
-        if system.checkpoint_out:
-            with Checkpoint(system.checkpoint_out, writable=True) as cp:
-                system.save_checkpoint(
-                    CheckpointPath(cp), CheckpointContext("geometry", i_iter)
-                )
+        if (history := self.history) is not None and history.enabled:
+            lattice = system.lattice
+            ions = system.ions
+            history.i_iter = i_iter
+            history.add("energy", float(system.energy))
+            history.add("positions", ions.positions.detach())
+            history.add("forces", ions.forces)
+            if lattice.movable:
+                history.add("Rbasis", lattice.Rbasis)
+            if lattice.compute_stress:
+                history.add("stress", lattice.stress.detach())
+        system.save_stage("geometry", i_iter)
         self.stepper.report()
         return False  # State not changed by report
 
@@ -202,11 +212,10 @@ class Relax(Minimize[Gradient]):
         self.finite_difference_test(direction)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        stage, i_iter = context
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
-        attrs["i_iter"] = i_iter if (stage == "geometry") else self.n_iterations
+        attrs["i_iter"] = self._i_iter
         attrs["n_iterations"] = self.n_iterations
         attrs["energy_threshold"] = self.energy_threshold
         attrs["fmax_threshold"] = self.extra_thresholds["fmax"]
@@ -219,21 +228,5 @@ class Relax(Minimize[Gradient]):
         attrs["n_history"] = self.n_history
         attrs["converge_on"] = self.converge_on
         attrs["drag_wavefunctions"] = self.drag_wavefunctions
-        attrs["save_history"] = self.history is not None
-        saved_list = list(attrs.keys())
-        if stage == "geometry":
-            # Prepare for trajectory output if needed:
-            history = self.history
-            if history is not None:
-                system = self.stepper.system
-                lattice = system.lattice
-                ions = system.ions
-                history.i_iter = i_iter
-                history.add("energy", float(system.energy))
-                history.add("positions", ions.positions.detach())
-                history.add("forces", ions.forces)
-                if lattice.movable:
-                    history.add("Rbasis", lattice.Rbasis)
-                if lattice.compute_stress:
-                    history.add("stress", lattice.stress.detach())
-        return saved_list
+        if self.history is None:
+            attrs["history"] = False

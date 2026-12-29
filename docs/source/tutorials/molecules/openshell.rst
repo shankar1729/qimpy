@@ -25,9 +25,6 @@ Save the following to `Hatom.yaml`:
       basis:
         ke-cutoff: 30.0
 
-    checkpoint: null  # disable reading checkpoint
-    checkpoint-out: Hatom.h5  # but still create it
-
 and run
 
 .. code-block:: bash

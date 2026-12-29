@@ -1,12 +1,12 @@
 from __future__ import annotations
-from typing import Sequence
+from collections.abc import Sequence
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
 from qimpy import TreeNode, log, rc
-from qimpy.io import CheckpointPath, CheckpointContext, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from qimpy.math import ortho_matrix
 from qimpy.profiler import stopwatch
 from qimpy.transport import material
@@ -136,8 +136,8 @@ class RelaxationTime(TreeNode):
         self.is_initial = True
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["tau_e"] = self.constant_params["tau_e"].item()
         attrs["tau_h"] = self.constant_params["tau_h"].item()
@@ -150,7 +150,6 @@ class RelaxationTime(TreeNode):
         attrs["eps"] = self.eps
         attrs["dmu_eps"] = self.dmu_eps
         attrs["only_diagonal"] = self.only_diagonal
-        return list(attrs.keys())
 
     def initialize_fields(self, params: dict[str, torch.Tensor]) -> None:
         self._initialize_fields(**params)

@@ -476,56 +476,64 @@ class Density:
             system.lattice.grad += lattice_grad_mine
 
     def _load_checkpoint(self, system: dft.System, cp_el: CheckpointPath) -> None:
-        """Load saved density and potential fields from checkpoint if present."""
-        if not (cp_el.member("n") and cp_el.member("V_ks")):
-            return
+        """Load saved density and potential fields independently when present."""
         n_densities = self.electrons.n_densities
-        n = FieldR(system.grid, shape_batch=(n_densities,))
-        V_ks = FieldR(system.grid, shape_batch=(n_densities,))
-        n.read(cp_el.relative("n"))
-        V_ks.read(cp_el.relative("V_ks"))
-        self.n_tilde = ~n
-        if self.need_tau and cp_el.member("tau") and cp_el.member("V_tau"):
+        has_n = cp_el.member("n")
+        has_V_ks = cp_el.member("V_ks")
+        if not (has_n or has_V_ks):
+            return
+        if has_n:
+            n = FieldR(system.grid, shape_batch=(n_densities,))
+            n.read(cp_el.relative("n"))
+            self.n_tilde = ~n
+        else:
+            self.n_tilde = FieldH(system.grid, shape_batch=(n_densities,))
+
+        has_tau = self.need_tau and cp_el.member("tau")
+        has_V_tau = self.need_tau and cp_el.member("V_tau")
+        if has_tau:
             tau = FieldR(system.grid, shape_batch=(n_densities,))
-            V_tau = FieldR(system.grid, shape_batch=(n_densities,))
             tau.read(cp_el.relative("tau"))
-            V_tau.read(cp_el.relative("V_tau"))
             self.tau_tilde = ~tau
-            V_tau_tilde: FieldH | None = ~V_tau
-            if cp_el.member("n_aug"):
-                n_aug = FieldR(system.grid, shape_batch=(n_densities,))
-                n_aug.read(cp_el.relative("n_aug"))
-                self.n_aug_tilde = ~n_aug
-            if cp_el.member("V_aug_offset"):
-                V_aug_offset = FieldR(system.grid, shape_batch=(n_densities,))
-                V_aug_offset.read(cp_el.relative("V_aug_offset"))
-                self._V_aug_offset = ~V_aug_offset
+        elif has_V_tau:
+            self.tau_tilde = FieldH(system.grid, shape_batch=(n_densities,))
         else:
             self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
-            V_tau_tilde = None
-        self.set_potential(system, ~V_ks, V_tau_tilde)
+
+        if self.need_tau and cp_el.member("n_aug"):
+            n_aug = FieldR(system.grid, shape_batch=(n_densities,))
+            n_aug.read(cp_el.relative("n_aug"))
+            self.n_aug_tilde = ~n_aug
+        if self.need_tau and cp_el.member("V_aug_offset"):
+            V_aug_offset = FieldR(system.grid, shape_batch=(n_densities,))
+            V_aug_offset.read(cp_el.relative("V_aug_offset"))
+            self._V_aug_offset = ~V_aug_offset
+
+        if has_V_ks:
+            V_ks = FieldR(system.grid, shape_batch=(n_densities,))
+            V_ks.read(cp_el.relative("V_ks"))
+            V_tau_tilde: FieldH | None = None
+            if has_V_tau:
+                V_tau = FieldR(system.grid, shape_batch=(n_densities,))
+                V_tau.read(cp_el.relative("V_tau"))
+                V_tau_tilde = ~V_tau
+            self.set_potential(system, ~V_ks, V_tau_tilde)
 
     def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
-        """Load density and potentials from `system_H` for fixed-H calculations."""
+        """Load converged potentials from `system_H`."""
         el_H = system_H.electrons
         if (not hasattr(el_H.density, "n_tilde")) or (
             el_H.density.n_tilde.grad is None
         ):
             raise ValueError(
-                "Density fixed_H calculation requires converged 'n' and 'V_ks' "
-                "(from a checkpoint or converged System)."
+                "Density fixed_H calculation requires converged 'V_ks' "
+                "(from a checkpoint with group 'potential' or a converged System)."
             )
-        n_tilde = el_H.density.n_tilde.to(system.grid)
+        n_densities = self.electrons.n_densities
         V_ks = el_H.density.n_tilde.grad.to(system.grid)
-        self.n_tilde = FieldH(system.grid, data=n_tilde.data.detach())
+        self.n_tilde = FieldH(system.grid, shape_batch=(n_densities,))
         V_n = FieldH(system.grid, data=V_ks.data.detach())
-        self.n_aug_tilde = (
-            None
-            if (el_H.density.n_aug_tilde is None)
-            else FieldH(
-                system.grid, data=el_H.density.n_aug_tilde.to(system.grid).data.detach()
-            )
-        )
+        self.n_aug_tilde = None
         self._V_aug_offset = (
             None
             if (el_H.density._V_aug_offset is None)
@@ -535,33 +543,60 @@ class Density:
             )
         )
         if self.need_tau:
-            if (not el_H.density.need_tau) or (el_H.density.tau_tilde.grad is None):
+            if (
+                (not el_H.density.need_tau)
+                or (not hasattr(el_H.density, "tau_tilde"))
+                or (el_H.density.tau_tilde.grad is None)
+            ):
                 raise ValueError(
-                    "Meta-GGA fixed_H calculation requires 'tau' and 'V_tau' "
-                    "in reference system."
+                    "Meta-GGA fixed_H calculation requires 'V_tau' in reference system."
                 )
-            tau_tilde = el_H.density.tau_tilde.to(system.grid)
             V_tau = el_H.density.tau_tilde.grad.to(system.grid)
-            self.tau_tilde = FieldH(system.grid, data=tau_tilde.data.detach())
+            self.tau_tilde = FieldH(system.grid, shape_batch=(n_densities,))
             V_tau_tilde: FieldH | None = FieldH(system.grid, data=V_tau.data.detach())
         else:
             self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
             V_tau_tilde = None
         self.set_potential(system, V_n, V_tau_tilde)
 
-    def save_checkpoint(self, cp_path: CheckpointPath) -> list[str]:
-        """Write density and potentials to checkpoint, returning written field names."""
-        (~self.n_tilde).write(cp_path.relative("n"))
-        (~self.n_tilde.grad).write(cp_path.relative("V_ks"))
-        saved_list = ["n", "V_ks"]
+    def save_variable_groups(self, *, fixed_H: bool) -> dict[str, str | None]:
+        """Return `{variable: group}` mapping for active density/potential fields."""
+        groups: dict[str, str | None] = {}
+        has_ultrasoft = self.electrons.basis.ions.has_ultrasoft
+        if not fixed_H:
+            if self.need_n:
+                groups["n"] = "density"
+            if self.need_tau:
+                groups["tau"] = "density"
+                if has_ultrasoft:
+                    groups["n_aug"] = "density"
+        groups["V_ks"] = "potential"
         if self.need_tau:
+            groups["V_tau"] = "potential"
+            if has_ultrasoft and ((not fixed_H) or (self._V_aug_offset is not None)):
+                groups["V_aug_offset"] = "potential"
+        return groups
+
+    def save_checkpoint(
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        """Write requested density and potential variables to checkpoint."""
+        if ("n" in variables) and hasattr(self, "n_tilde"):
+            (~self.n_tilde).write(cp_path.relative("n"))
+        if ("V_ks" in variables) and (
+            hasattr(self, "n_tilde") and (self.n_tilde.grad is not None)
+        ):
+            (~self.n_tilde.grad).write(cp_path.relative("V_ks"))
+        if ("tau" in variables) and self.need_tau and hasattr(self, "tau_tilde"):
             (~self.tau_tilde).write(cp_path.relative("tau"))
+        if (
+            ("V_tau" in variables)
+            and self.need_tau
+            and hasattr(self, "tau_tilde")
+            and (self.tau_tilde.grad is not None)
+        ):
             (~self.tau_tilde.grad).write(cp_path.relative("V_tau"))
-            saved_list.extend(["tau", "V_tau"])
-            if self.n_aug_tilde is not None:
-                (~self.n_aug_tilde).write(cp_path.relative("n_aug"))
-                saved_list.append("n_aug")
-            if self._V_aug_offset is not None:
-                (~self._V_aug_offset).write(cp_path.relative("V_aug_offset"))
-                saved_list.append("V_aug_offset")
-        return saved_list
+        if ("n_aug" in variables) and (self.n_aug_tilde is not None):
+            (~self.n_aug_tilde).write(cp_path.relative("n_aug"))
+        if ("V_aug_offset" in variables) and (self._V_aug_offset is not None):
+            (~self._V_aug_offset).write(cp_path.relative("V_aug_offset"))

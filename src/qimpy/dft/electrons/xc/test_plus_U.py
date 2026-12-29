@@ -241,7 +241,7 @@ def test_plus_U_band_structure(
         smearing="Gauss",
         sigma=0.02,
         plus_U=plus_U,
-        save_wavefunction=False,
+        electrons_save=dict(end=["-C"]),
         scf=dict(
             n_iterations=35,
             energy_threshold=1e-10,

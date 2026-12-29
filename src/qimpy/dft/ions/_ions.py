@@ -1,11 +1,12 @@
 from __future__ import annotations
+from collections.abc import Mapping, Sequence
 from functools import cached_property
 
 import numpy as np
 import torch
 
 from qimpy import TreeNode, log, rc, dft
-from qimpy.io import fmt, CheckpointPath, CheckpointContext
+from qimpy.io import fmt, CheckpointPath
 from qimpy.math import cis
 from qimpy.lattice import Lattice
 from qimpy.symmetries import LabeledPositions
@@ -64,6 +65,7 @@ class Ions(TreeNode):
         coordinates: list | None = None,
         pseudopotentials: str | list[str | None] = None,
         vdw: Vdw | dict | str | None = None,
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
     ) -> None:
         """Initialize geometry and pseudopotentials.
 
@@ -101,8 +103,12 @@ class Ions(TreeNode):
             each element takes precedence.
         vdw
             :yaml:`Empirical dispersion correction model (e.g., 'd2').`
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variables: ``forces`` and ``velocities`` (in group ``minimal``
+            when active; core ionic coordinates and species metadata are always saved).
         """
-        super().__init__()
+        super().__init__(save=save)
         log.info("\n--- Initializing Ions ---")
         self.lattice = lattice
         self.fractional = fractional
@@ -131,6 +137,8 @@ class Ions(TreeNode):
         self.Z_tot = self.Z[self.types].sum().item()
         log.info(f"\nTotal ion charge, Z_tot: {self.Z_tot:g}")
         self.add_child("vdw", Vdw, vdw, checkpoint_in, ions=self)
+        self._save_velocities = self.velocities is not None
+        self._save_forces = False
 
     @property
     def n_replicas(self) -> int:
@@ -319,24 +327,37 @@ class Ions(TreeNode):
         assert self.positions.grad is not None
         return -self.positions.grad.detach() @ self.lattice.invRbasis
 
+    def configure_save_variables(
+        self, *, has_velocities: bool, has_forces: bool
+    ) -> None:
+        """Configure optional dynamic ionic tensors available to save."""
+        self._save_velocities = has_velocities or (self.velocities is not None)
+        self._save_forces = has_forces
+
+    def save_variable_groups(self) -> dict[str, str | None]:
+        variables: dict[str, str | None] = {}
+        if self._save_velocities:
+            variables["velocities"] = "minimal"
+        if self._save_forces:
+            variables["forces"] = "minimal"
+        return variables
+
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["pseudopotentials"] = self.pseudopotential_filenames
-        saved_list = [
-            cp_path.write_str("symbols", ",".join(self.symbols)),
-            cp_path.write("types", self.types),
-            cp_path.write("positions", self.positions.detach()),
-        ]
-        if self.velocities is not None:
-            saved_list.append(cp_path.write("velocities", self.velocities))
-        if self.positions.grad is not None:
-            saved_list.append(cp_path.write("forces", self.forces))
+        # Always write core ionic structure/charge metadata so checkpoints remain loadable:
+        cp_path.write_str("symbols", ",".join(self.symbols))
+        cp_path.write("types", self.types)
+        cp_path.write("positions", self.positions.detach())
         if self.Q is not None:
-            saved_list.append(cp_path.write("Q", self.Q))
+            cp_path.write("Q", self.Q)
         if self.M is not None:
-            saved_list.append(cp_path.write("M", self.M))
-        return saved_list
+            cp_path.write("M", self.M)
+        if ("velocities" in variables) and (self.velocities is not None):
+            cp_path.write("velocities", self.velocities)
+        if ("forces" in variables) and (self.positions.grad is not None):
+            cp_path.write("forces", self.forces)
 
     def _read_checkpoint(self, cp_path: CheckpointPath) -> None:
         self.symbols = cp_path.read_str_list("symbols")

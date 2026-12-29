@@ -193,7 +193,7 @@ def test_vdw_d3_fluid_isolated_and_checkpoint(
     )
     assert sys_fluid.coulomb.fluid_mode
 
-    sys = System(**common_kwargs, ions=ions_kwargs, checkpoint_out=cp_path)
+    sys = System(**common_kwargs, ions=ions_kwargs, checkpoint=cp_path)
     assert np.isclose(
         float(sys_fluid.energy["EvdW"]), float(sys.energy["EvdW"]), rtol=1e-12
     )
@@ -203,7 +203,7 @@ def test_vdw_d3_fluid_isolated_and_checkpoint(
     if rc.n_procs > 1:
         rc.comm.Barrier()
 
-    sys_reloaded = System(checkpoint=cp_path)
+    sys_reloaded = System(checkpoint_in=cp_path)
     assert sys_reloaded.ions.vdw.enabled
     assert isinstance(sys_reloaded.ions.vdw.model, D3)
     assert sys_reloaded.ions.vdw.model.damping == "bj"

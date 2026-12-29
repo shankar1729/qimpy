@@ -1,7 +1,7 @@
 """SaLSA (Spherically-averaged Liquid Susceptibility Ansatz) nonlocal fluid model."""
 
 from __future__ import annotations
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import cache
 import math
 from typing import Any, NamedTuple
@@ -12,11 +12,11 @@ from qimpy import Energy, log, rc
 from qimpy.algorithms import LinearSolve
 from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.grid.coulomb import Coulomb
-from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from qimpy.math import RadialFunction, quintic_spline, special, spherical_harmonics
 from qimpy.math.quintic_spline import Interpolator
 from qimpy.profiler import stopwatch
-from ._cavity import CavityFields, load_fluid_state, save_fluid_state
+from ._cavity import CavityFields, load_fluid_state
 from ._mask import apply_cavity_mask
 from ._nonlocal import (
     IonSFCache,
@@ -228,13 +228,6 @@ class SaLSA(LinearSolve[FieldH]):
         self.energy = Energy(name="Afluid")
         self._phi_loaded = False
         self.set_grid(grid)
-        if (
-            checkpoint_in
-            and hasattr(coulomb, "kernel")
-            and all(grid.lattice.periodic)
-            and (not coulomb.embed)
-        ):
-            self.load_state(checkpoint_in)
 
     def load_state(self, cp_path: CheckpointPath) -> None:
         """Load saved fluid electrostatic potential `phi` from `cp_path`."""
@@ -242,9 +235,41 @@ class SaLSA(LinearSolve[FieldH]):
             self.phi_tilde = phi_tilde
             self._phi_loaded = True
 
+    def save_variable_groups(self) -> dict[str, str | None]:
+        """Return saveable fluid variables and default group names."""
+        return {
+            "phi": "state",
+            "shape": None,
+            "eps": None,
+            "rho_bound": None,
+            "rho": None,
+        }
+
+    def get_save_fields(self, variables: Sequence[str]) -> dict[str, FieldR]:
+        """Return requested real-space fluid fields on `self.grid`."""
+        fields: dict[str, FieldR] = {}
+        if "phi" in variables:
+            fields["phi"] = ~self.phi_tilde
+        if not hasattr(self, "shape"):
+            return fields
+        if "shape" in variables:
+            fields["shape"] = self.shape
+        if "eps" in variables:
+            fields["eps"] = FieldR(self.grid, data=self._eps_inv.data.reciprocal())
+        if ("rho_bound" in variables) or ("rho" in variables):
+            Kinv_phi = FieldH(
+                self.grid, data=(self._Gsq / (4.0 * math.pi)) * self.phi_tilde.data
+            )
+            rho_bound = ~(Kinv_phi - self.hessian(self.phi_tilde))
+            if "rho_bound" in variables:
+                fields["rho_bound"] = rho_bound
+            if "rho" in variables:
+                fields["rho"] = rho_bound
+        return fields
+
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["n_iterations"] = self.n_iterations
         attrs["threshold"] = self.threshold
@@ -260,7 +285,6 @@ class SaLSA(LinearSolve[FieldH]):
         attrs["sigma_bulk"] = self.sigma_bulk
         attrs["zero_nyquist"] = self.zero_nyquist
         attrs["verbose"] = bool(self.name)
-        return list(attrs.keys()) + save_fluid_state(self.phi_tilde, cp_path)
 
     def _init_radial_kernels(self, Gmax: float) -> None:
         """Tabulate 1D site kernels, SVD multipole response modes, and preconditioner."""

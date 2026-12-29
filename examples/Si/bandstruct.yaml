@@ -21,5 +21,4 @@ electrons:
     - [0.375, 0.750, 0.375, K]
 
 geometry: fixed
-checkpoint-out: bandstruct.h5
 

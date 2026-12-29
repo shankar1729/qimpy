@@ -45,9 +45,6 @@ diamond-cubic silicon lattice with a Nose-Hoover thermostat. Save this text to
            chain-length-T: 3
        t-damp-T: 50 fs
 
-   checkpoint: null  # disable reading checkpoint
-   checkpoint-out: Silicon_md.h5  # but still create it
-
 Now you are ready to perform the calculation:
 
 .. code-block:: bash
@@ -56,10 +53,11 @@ Now you are ready to perform the calculation:
 
 The standard output of this run will be saved to ``Silicon_md.out``, and
 raw data (including forces, trajectories, and all run parameters) will be saved
-to ``Silicon_md.h5`` (as instructed by ``checkpoint-out``). If this calculation
-ends and you would like to restart or continue it from a checkpoint, simply
-change ``checkpoint: null`` to ``checkpoint: Silicon_md.h5``. The trajectories
-from this new run will be seamlessly appended to the existing checkpoint file.
+by default to ``Silicon_md.h5``. If this calculation
+ends and you would like to restart or continue it from the checkpoint, run
+``python -m qimpy.dft -i Silicon_md.h5`` (see :doc:`/tutorials/checkpoints`).
+The trajectories from this new run will be seamlessly appended to the existing
+checkpoint file.
 
 .. code-block:: python
 

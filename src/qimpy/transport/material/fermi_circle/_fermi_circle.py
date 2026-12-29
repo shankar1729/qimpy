@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Callable
+from collections.abc import Callable, Sequence
 from functools import cache
 
 import numpy as np
@@ -8,7 +8,7 @@ import torch
 from qimpy import rc
 from qimpy.mpi import ProcessGrid
 from qimpy.profiler import stopwatch
-from qimpy.io import CheckpointPath, CheckpointContext, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from ...advect import limiter
 from .. import BaseContactor, Material, TimeDependent, eval_at, fermi
 from ._scattering_ee import ScatteringEE
@@ -162,8 +162,8 @@ class FermiCircle(Material):
             self.F_theta = 0.0
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["kF"] = self.kF
         attrs["vF"] = self.vF
@@ -176,7 +176,6 @@ class FermiCircle(Material):
         attrs["r_c"] = self.r_c
         attrs["theta0"] = self.theta0
         attrs["specularity"] = self.specularity
-        return list(attrs.keys())
 
     def initialize_fields(
         self, rho: torch.Tensor, params: dict[str, torch.Tensor]

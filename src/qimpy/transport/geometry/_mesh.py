@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 from scipy.sparse import csr_array
 import numpy as np
@@ -7,7 +8,7 @@ import torch.distributed as dist
 import pymetis
 
 from qimpy import rc, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.mpi import TaskDivisionCustom
 from . import mesh_source
 
@@ -100,25 +101,22 @@ class Mesh(TreeNode):
             for field_name in checkpoint[path].keys():
                 self.fields[field_name] = cp_fields.read(field_name)
 
-    def save(self, cp: CheckpointPath) -> list[str]:
-        """Save within h5 file and return names of saved variables."""
-        saved_list = [
-            cp.write("vertices", self.vertices),
-            cp.write("cells", self.cells),
-            cp.write_str("region_names", ",".join(self.region_names)),
-            cp.write("boundary_faces", self.boundary_faces),
-            cp.write_str("boundary_names", ",".join(self.boundary_names)),
-        ]
+    def save(self, cp: CheckpointPath) -> None:
+        """Save mesh geometry and metadata to checkpoint `cp`."""
+        cp.write("vertices", self.vertices)
+        cp.write("cells", self.cells)
+        cp.write_str("region_names", ",".join(self.region_names))
+        cp.write("boundary_faces", self.boundary_faces)
+        cp.write_str("boundary_names", ",".join(self.boundary_names))
         if self.cell_permutation is not None:
-            saved_list.append(cp.write("cell_permutation", self.cell_permutation))
+            cp.write("cell_permutation", self.cell_permutation)
         for field_name, field_value in self.fields.items():
-            saved_list.append(cp.write(f"fields/{field_name}", field_value))
-        return saved_list
+            cp.write(f"fields/{field_name}", field_value)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        return self.save(cp_path)
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        self.save(cp_path)
 
     @property
     def dimension(self) -> int:

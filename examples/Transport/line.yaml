@@ -23,4 +23,4 @@ time_evolution:
   dt_save: 0.2 ps
   n_collate: 32
 
-checkpoint_out: results/frame{:04d}.h5
+checkpoint: results/frame{:04d}.h5

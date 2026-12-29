@@ -1,10 +1,11 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import torch
 import numpy as np
 
 from qimpy import rc, log, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.math import ortho_matrix
 from qimpy.mpi import get_block_slices
 from qimpy.transport import material
@@ -131,14 +132,14 @@ class Scatter(TreeNode):
             self.vE = vE
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["dE"] = self.dE
         attrs["epsilon_bg"] = self.epsilon_bg
         attrs["lambda_D"] = self.lambda_D
+        attrs["block_size"] = self.block_size
         attrs["conserve_energy"] = self.conserve_energy
-        return list(attrs.keys())
 
     def rho_dot(self, rho: torch.Tensor) -> torch.Tensor:
         rho_shape = rho.shape

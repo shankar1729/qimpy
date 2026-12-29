@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 from qimpy import log, TreeNode, dft
 from qimpy.io import CheckpointPath
@@ -27,6 +28,11 @@ class BGW(TreeNode):
         """
         super().__init__()
         self.filename = filename
+
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        cp_path.attrs["filename"] = self.filename
 
     def export(self, system: dft.System) -> None:
         """Export BGW HDF5 file."""

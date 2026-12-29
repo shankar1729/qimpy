@@ -229,7 +229,7 @@ def test_uspp_mgga_scf_and_fixed_h(
             k_size=(2, 1, 1),
             ke_cutoff=6.0,
             functional="mgga-tpss",
-            save_wavefunction=False,
+            electrons_save=dict(end=["-C"]),
             scf=dict(
                 energy_threshold=1e-9,
                 residual_threshold=1e-8,

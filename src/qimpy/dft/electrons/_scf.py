@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 from dataclasses import dataclass
 import os
 
@@ -7,7 +8,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import dft, log, rc, Energy
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.mpi import globalreduce
 from qimpy.algorithms import Pulay
 from qimpy.grid import FieldH
@@ -140,8 +141,8 @@ class SCF(Pulay["Variable"]):
         self._profile_scf_cycle = int(os.environ.get("QIMPY_PROFILE_SCF_CYCLE", "0"))
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["n_iterations"] = self.n_iterations
         attrs["energy_threshold"] = self.energy_threshold
@@ -160,7 +161,6 @@ class SCF(Pulay["Variable"]):
         attrs["mix_density"] = self.mix_density
         attrs["scale_kinetic"] = self.scale_kinetic
         attrs["scale_atomic"] = self.scale_atomic
-        return list(attrs.keys())
 
     def update(self, system: dft.System) -> None:
         self.system = system

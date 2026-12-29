@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Mapping, Sequence
 
 import torch
 import torch.distributed as dist
@@ -6,7 +7,7 @@ import numpy as np
 
 
 from qimpy import rc, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.mpi import TaskDivision
 
 
@@ -24,9 +25,18 @@ class History(TreeNode):
         group: dist.ProcessGroup,
         n_max: int,
         i_iter: int = 0,
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ) -> None:
-        super().__init__()
+        """Initialize trajectory history storage.
+
+        Parameters
+        ----------
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variable: ``history`` (in group ``minimal``).
+        """
+        super().__init__(save=save)
         self.group = group
         self.iter_division = TaskDivision(
             n_tot=n_max, n_procs=group.size(), i_proc=group.rank()
@@ -55,6 +65,16 @@ class History(TreeNode):
                     data[: data_in.shape[0]] = data_in
                 self.save_map[name] = data
 
+    @property
+    def enabled(self) -> bool:
+        """Whether trajectory history saving is enabled for any checkpoint stage."""
+        if self._resolved_save_variables is None:
+            return True
+        return any("history" in v for v in self._resolved_save_variables.values())
+
+    def save_variable_groups(self) -> dict[str, str | None]:
+        return {"history": "minimal"}
+
     def add(self, name: str, value: float | torch.Tensor) -> None:
         """Add current `value` for variable `name` to history."""
         data = np.array(value) if isinstance(value, float) else rc.to_np(value)
@@ -68,14 +88,12 @@ class History(TreeNode):
             self.save_map[name][i_out] = data
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["i_iter"] = self.i_iter
-        saved_list = []
-        for name, data in self.save_map.items():
-            self._save(cp_path.relative(name), data)
-            saved_list.append(name)
-        return saved_list
+        if "history" in variables:
+            for name, data in self.save_map.items():
+                self._save(cp_path.relative(name), data)
 
     def _save(self, cp_path: CheckpointPath, data: np.ndarray) -> None:
         """Save history `data` up to `i_iter`'th iteration to `cp_path`."""

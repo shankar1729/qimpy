@@ -39,9 +39,8 @@ See :doc:`/inputfile` for details on all the settings that can be specified in Y
 
 This YAML input-file illustrates the bare minimum commands needed to set up a calculation.
 The **lattice** and **ions** keys set up the unit cell and geometry, and the default parameters
-for the electronic calculation are used. The **checkpoint** key specifies the name of the HDF5 file in
-which data from the calculation is saved, where it can also be read at start-up to restart a
-calculation.
+for the electronic calculation are used. The **checkpoint** key specifies the HDF5 file where
+outputs are saved (defaulting to ``water.h5`` for ``water.yaml``; see :doc:`/tutorials/checkpoints`).
 
 In a plane-wave basis, bare nuclei are replaced by an effective potential
 due to the nucleus and core electrons, termed the pseudopotential,

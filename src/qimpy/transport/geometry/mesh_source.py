@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 from typing import TypeAlias, Any
 
 import numpy as np
@@ -10,7 +11,6 @@ from qimpy import io, rc, TreeNode
 from qimpy.io import (
     Checkpoint,
     CheckpointPath,
-    CheckpointContext,
     InvalidInputException,
     cast_tensor,
 )
@@ -42,10 +42,9 @@ class File(TreeNode):
             mesh.load(CheckpointPath(mesh_file, ""))
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["name"] = self.name
-        return list(cp_path.attrs.keys())
 
 
 class Line(TreeNode):
@@ -80,11 +79,10 @@ class Line(TreeNode):
         mesh.boundary_names = ["source", "drain"]
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["L"] = self.L
         cp_path.attrs["N"] = self.N
-        return list(cp_path.attrs.keys())
 
 
 class Rect(TreeNode):
@@ -186,13 +184,12 @@ class Rect(TreeNode):
             mesh.boundary_faces[within_ellipse(face_centers, ellipse), -1] = i_contact
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["Lx"] = self.Lx
         cp_path.attrs["Ly"] = self.Ly
         cp_path.attrs["Nx"] = self.Nx
         cp_path.attrs["Ny"] = self.Ny
-        return list(cp_path.attrs.keys())
 
 
 class Triangulate(TreeNode):
@@ -294,13 +291,12 @@ class Triangulate(TreeNode):
             mesh.boundary_faces[within_ellipse(face_centers, ellipse), -1] = i_contact
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["vertices"] = self.vertices
         cp_path.attrs["segments"] = self.segments
         cp_path.attrs["max_area"] = self.max_area
         cp_path.attrs["min_angle"] = self.min_angle
-        return list(cp_path.attrs.keys())
 
 
 def within_ellipse(points: np.ndarray, ellipse: tuple[float, ...]) -> np.ndarray:
@@ -378,10 +374,9 @@ class ParameterGrid(TreeNode):
         return limits[0] + torch.einsum("t,...->t...", t, limits[1] - limits[0])
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["N"] = self.N
-        return list(cp_path.attrs.keys())
 
 
 Options: TypeAlias = File | Line | Rect | Triangulate | ParameterGrid

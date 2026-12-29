@@ -1,10 +1,11 @@
 from functools import cached_property
+from collections.abc import Sequence
 
 import numpy as np
 import torch
 
 from qimpy import rc, log, TreeNode
-from qimpy.io import CheckpointPath, fmt, CheckpointContext
+from qimpy.io import CheckpointPath, fmt
 from qimpy.lattice import Lattice
 from . import LabeledPositions
 from ._lattice import get_lattice_point_group, symmetrize_lattice, symmetrize_matrix
@@ -137,15 +138,12 @@ class Symmetries(TreeNode):
         self.i_inv = Symmetries.find_inversion(rot, tolerance)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         cp_path.attrs["tolerance"] = self.tolerance
-        return [
-            "tolerance",
-            cp_path.write("rot", self.rot),
-            cp_path.write("trans", self.trans),
-            cp_path.write("position_map", self.position_map),
-        ]
+        cp_path.write("rot", self.rot)
+        cp_path.write("trans", self.trans)
+        cp_path.write("position_map", self.position_map)
 
     @staticmethod
     def detect(

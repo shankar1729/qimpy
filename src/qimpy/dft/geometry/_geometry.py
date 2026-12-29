@@ -51,7 +51,7 @@ class Geometry(TreeNode):
             checkpoint_in,
             ChildOptions("fixed", Fixed, fixed, group=group, lattice=lattice),
             ChildOptions("relax", Relax, relax, group=group, lattice=lattice),
-            ChildOptions("dynamics", Dynamics, dynamics, group=group),
+            ChildOptions("dynamics", Dynamics, dynamics, group=group, lattice=lattice),
             have_default=True,
         )
 

@@ -11,7 +11,7 @@ import torch.distributed as dist
 
 from qimpy import TreeNode, dft, log, rc
 from qimpy.dft.ions import symbols
-from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException, Unit
+from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from ._pair_mesh import PeriodicPairMesh, accumulate_pair_grad, finish_pair_grad
 
 
@@ -81,8 +81,8 @@ class D2(TreeNode):
         self.R0_types = torch.tensor(r0_list, dtype=torch.double, device=rc.device)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["r_cut"] = self.r_cut
         if self.s6 is not None:
@@ -91,7 +91,6 @@ class D2(TreeNode):
             attrs["overrides"] = json.dumps(
                 {sym: [p.C6, p.R0] for sym, p in self.overrides.items()}
             )
-        return list(attrs.keys())
 
     def __call__(self, system: dft.System) -> torch.Tensor:
         """Compute DFT-D2 dispersion energy, accumulating forces and stresses."""

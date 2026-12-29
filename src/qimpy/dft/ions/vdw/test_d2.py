@@ -202,14 +202,14 @@ def test_vdw_d2_fluid_isolated_and_checkpoint(
     )
 
     # Checkpoint save & full System reload without explicit ions/vdw kwargs:
-    sys = System(**common_kwargs, ions=ions_kwargs, checkpoint_out=cp_path)
+    sys = System(**common_kwargs, ions=ions_kwargs, checkpoint=cp_path)
     sys.electrons.update(sys)
     with Checkpoint(cp_path, writable=True, rotate=False) as cp:
         sys.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
     if rc.n_procs > 1:
         rc.comm.Barrier()
 
-    sys_reloaded = System(checkpoint=cp_path)
+    sys_reloaded = System(checkpoint_in=cp_path)
     assert sys_reloaded.ions.vdw.enabled
     assert isinstance(sys_reloaded.ions.vdw.model, D2)
     assert sys_reloaded.ions.vdw.model.s6 == 0.9

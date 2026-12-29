@@ -1,6 +1,7 @@
 """CANDLE (charge-asymmetric nonlocally-determined local-electric) solvation variant."""
 
 from __future__ import annotations
+from collections.abc import Sequence
 from functools import cache
 import math
 from typing import NamedTuple
@@ -9,7 +10,7 @@ import torch
 
 from qimpy import Energy, TreeNode, rc
 from qimpy.grid import FieldH, FieldR, Grid
-from qimpy.io import CheckpointContext, CheckpointPath
+from qimpy.io import CheckpointPath
 from .._cavity import CavityFields
 from .._solvent_properties import (
     DEFAULT_TEMPERATURE,
@@ -159,8 +160,8 @@ class CANDLE(TreeNode):
         }
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["nc"] = self.nc
         attrs["sigma"] = self.sigma
@@ -172,7 +173,6 @@ class CANDLE(TreeNode):
         attrs["R_vdw"] = self.R_vdw
         attrs["P_vap"] = self.P_vap
         attrs["sigma_bulk"] = self.sigma_bulk
-        return list(attrs.keys())
 
     def _get_kernels(self, grid: Grid) -> _CandleKernels:
         """Return cached G-space kernels and derivatives on `grid`."""

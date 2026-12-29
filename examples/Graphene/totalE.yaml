@@ -20,7 +20,5 @@ electrons:
     size: [12, 12, 1]
   xc: 
     functional: gga-pbe
-  save-wavefunction: no  #keeps checkpoint small
-
-checkpoint: null  # disable reading checkpoint
-checkpoint-out: totalE.h5  # but still create it
+  save:
+    end: [-C]  # keeps checkpoint small

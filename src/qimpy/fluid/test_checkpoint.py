@@ -315,3 +315,120 @@ def test_fluid_checkpoint_overrides_and_shape_mismatch(tmp_path: Path) -> None:
         f2: Fluid = h2.fluid  # type: ignore[attr-defined]
     assert isinstance(f2.model, Nonlinear)
     assert f2.model.ions == f0.model.ions
+
+
+@pytest.mark.parametrize(
+    ("periodic", "fluid_kwargs", "expected_fields"),
+    [
+        (
+            (True, True, True),
+            dict(solvent="H2O", ions=IONS_1M_NACL, linear=dict(GLSSA13={})),
+            ("shape", "shape_ion", "eps", "rho_bound", "rho_ion", "rho"),
+        ),
+        (
+            (True, True, True),
+            dict(
+                solvent="H2O",
+                ions=IONS_1M_NACL,
+                nonlinear=dict(
+                    GLSSA13={}, energy_threshold=1e-15, grad_threshold=1e-11
+                ),
+            ),
+            ("shape", "shape_ion", "eps", "rho_bound", "rho_ion", "rho"),
+        ),
+        (
+            (False, False, False),
+            dict(solvent="H2O", linear=dict(GLSSA13={})),
+            ("shape", "shape_ion", "eps", "rho_bound", "rho"),
+        ),
+        (
+            (True, True, True),
+            dict(solvent="H2O", salsa=dict(n_iterations=60, threshold=1e-11)),
+            ("shape", "eps", "rho_bound", "rho"),
+        ),
+    ],
+    ids=["linear-ionic", "nonlinear-ionic", "linear-embedded", "salsa"],
+)
+def test_fluid_diagnostic_outputs(
+    periodic: tuple[bool, bool, bool],
+    fluid_kwargs: dict[str, Any],
+    expected_fields: tuple[str, ...],
+    tmp_path: Path,
+) -> None:
+    """Verify opt-in fluid diagnostic outputs, enlarged embedded grid, and `-phi`."""
+    grid = make_test_grid(shape=(12, 12, 12), periodic=periodic)
+    embed = not all(periodic)
+    coulomb = Coulomb(grid=grid, embed=embed, initialize=False)
+    save_cfg = dict(end=["-phi", *expected_fields])
+    f0 = Fluid(grid=grid, coulomb=coulomb, save=save_cfg, **fluid_kwargs)
+    coulomb.initialize_kernels(f0.enabled)
+    f0.initialize_grid()
+
+    n, rho_tilde, _, _ = make_solute_fields(grid)
+    f0.update(n, rho_tilde, phi_o_offset=0.0)
+
+    cp_file = str(tmp_path / "fluid_diag.h5")
+    if rc.n_procs > 1:
+        cp_file = rc.comm.bcast(cp_file, root=0)
+        rc.comm.Barrier()
+    with Checkpoint(cp_file, writable=True, rotate=False) as cp:
+        f0.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+    expected_shape = tuple(f0.model.grid.shape)
+    if embed:
+        assert expected_shape != tuple(grid.shape)
+    with Checkpoint(cp_file) as cp:
+        assert "phi" not in cp
+        for field_name in expected_fields:
+            assert field_name in cp
+            assert tuple(cp[field_name].shape) == expected_shape
+        shape = FieldR(f0.model.grid)
+        shape.read(CheckpointPath(cp, "shape"))
+        assert 0.0 <= shape.data.min().item()
+        assert shape.data.max().item() <= 1.0 + 1e-12
+        rho_tot = FieldR(f0.model.grid)
+        rho_tot.read(CheckpointPath(cp, "rho"))
+        rho_bound = FieldR(f0.model.grid)
+        rho_bound.read(CheckpointPath(cp, "rho_bound"))
+        if "rho_ion" in expected_fields:
+            rho_ion = FieldR(f0.model.grid)
+            rho_ion.read(CheckpointPath(cp, "rho_ion"))
+            assert torch.allclose(
+                rho_tot.data, rho_bound.data + rho_ion.data, atol=1e-12
+            )
+        else:
+            assert torch.allclose(rho_tot.data, rho_bound.data, atol=1e-12)
+        if not embed:
+            # Verify Poisson residual: -lap(phi)/(4pi) - (rho_solute + rho_fluid) ~ 0
+            # (modulo G=0 for unscreened periodic systems and Nyquist modes when zeroed):
+            Gsq = (
+                f0.model.grid.get_gradient_operator("H", f0.model.zero_nyquist)
+                .imag.square()
+                .sum(dim=0)
+            )
+            rho_sol = rho_tilde.clone()
+            if "rho_ion" not in expected_fields:
+                assert abs(rho_bound.integral().item()) < 1e-6
+                rho_sol.o = 0.0
+            else:
+                assert abs((rho_tilde.integral() + rho_tot.integral()).item()) < 1e-4
+            res = FieldH(
+                f0.model.grid,
+                data=(Gsq / (4.0 * torch.pi)) * f0.model.phi_tilde.data,
+            ) - (rho_sol + (~rho_tot))
+            if f0.model.zero_nyquist:
+                res.zero_nyquist()
+            assert (~res).data.abs().max().item() < 1e-4
+
+    # SaLSA does not expose `shape_ion` or `rho_ion`:
+    if "salsa" in fluid_kwargs:
+        f_bad = Fluid(
+            grid=grid,
+            coulomb=Coulomb(grid=grid),
+            save=dict(end=["shape_ion"]),
+            **fluid_kwargs,
+        )
+        with pytest.raises(ValueError, match="Unknown or inactive save variable"):
+            f_bad.resolve_save(("end",), {"state": ("state",)}, {"end": ["state"]})

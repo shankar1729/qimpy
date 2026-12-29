@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 import math
 
 import numpy as np
@@ -6,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc, log, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.mpi import TaskDivision, ProcessGrid, globalreduce
 from qimpy.math import ceildiv
 from qimpy.lattice import Lattice, Kpoints
@@ -311,8 +312,8 @@ class Basis(TreeNode):
     _mpi_block_size_reported = False  #: Make sure MPI block size reported once
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["ke_cutoff"] = self.ke_cutoff
         attrs["real_wavefunctions"] = self.real_wavefunctions
@@ -329,7 +330,6 @@ class Basis(TreeNode):
             dim=0,
             shape=(kdiv.n_tot, self.n_max),
         )
-        return [*attrs.keys(), "n", "fft_index"]
 
     def _set_n(self, n: torch.Tensor) -> None:
         """Set n and its stats (min, max, avg and tot)."""

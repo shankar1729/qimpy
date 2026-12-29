@@ -1,5 +1,7 @@
 from __future__ import annotations
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import json
 from typing import Callable
 
 import numpy as np
@@ -7,7 +9,7 @@ import torch
 import torch.distributed as dist
 
 from qimpy import rc, log, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.mpi import ProcessGrid, get_block_slices, globalreduce
 from qimpy.profiler import StopWatch, stopwatch
 from ..material import Material
@@ -28,7 +30,7 @@ class Geometry(TreeNode):
         epsilon_sq: float = 0.0,
         faces_block_size: int = 0,
         compile: bool = False,
-        save_rho: bool = False,
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
         process_grid: ProcessGrid,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
@@ -56,14 +58,20 @@ class Geometry(TreeNode):
         compile
             :yaml:`Whether to compile the face flux limiter kernel.`
             Speeds up sequential elemntise operations by kernel fusion when possible.
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variables: ``observables``, ``probes`` (in group ``minimal``),
+            and ``rho`` (in group ``state``).
         """
-        TreeNode.__init__(self)
+        TreeNode.__init__(self, save=save)
         self.group = process_grid.get_group("r")
         self.material = material
         self.add_child("mesh", Mesh, mesh, checkpoint_in, group=self.group)
-        self.save_rho = save_rho
+        self.courant_number = float(courant_number)
         self.epsilon_sq = float(epsilon_sq)
         self.faces_block_size = faces_block_size
+        self.compile = bool(compile)
+        self._contacts_input = contacts
 
         # Initialize cell to face reconstruction operator:
         neighbors, reconstruct = self.mesh.get_face_reconstruction_op()
@@ -316,65 +324,71 @@ class Geometry(TreeNode):
             self.stash.flux.append(self.get_flux(t)[0].detach().cpu())
         self.material.update_stash(rho_mine, self.mesh.cell_division)
 
-    def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        checkpoint, path = cp_path
-        assert checkpoint is not None
-        names = self.material.get_observable_names()
-        saved = [
-            cp_path.write("flux_indices", np.array(self.flux_indices)),
-            cp_path.write_str("observable_names", ",".join(names)),
-            cp_path.write("t", np.array(self.stash.t)),
-            cp_path.write("i_step", np.array(self.stash.i_step)),
-            "observables",
-            cp_path.write("t_probe", np.array(self.stash_probe.t)),
-            cp_path.write("i_step_probe", np.array(self.stash_probe.i_step)),
-            "probes",
-        ]
+    def save_variable_groups(self) -> dict[str, str | None]:
+        return {
+            "observables": "minimal",
+            "probes": "minimal",
+            "rho": "state",
+        }
 
-        # Observables:
+    def _save_checkpoint(
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        attrs = cp_path.attrs
+        attrs["courant_number"] = self.courant_number
+        attrs["epsilon_sq"] = self.epsilon_sq
+        attrs["faces_block_size"] = self.faces_block_size
+        attrs["compile"] = self.compile
+        if self._contacts_input is not None:
+            try:
+                attrs["contacts"] = json.dumps(self._contacts_input)
+            except TypeError:
+                pass  # callable contacts defined in Python cannot be serialized
+
         div = self.mesh.cell_division
         k_div = self.material.k_division
         k_root = k_div.i_proc == 0
-        obs = torch.stack(self.stash.observables)
-        cp_path.write(
-            "observables",
-            obs if k_root else obs[:, :0],
-            division=div,
-            dim=1,
-            shape=(obs.shape[0], div.n_tot, obs.shape[2]),
-        )
-        if self.flux_indices:
-            # Flux observables live on edges: geometry + face-normal flux per frame.
-            saved += ["face_flux"]
-            face_div = self.mesh.face_division
-            flux = torch.stack(self.stash.flux)
+
+        if ("observables" in variables) and self.stash.observables:
+            names = self.material.get_observable_names()
+            cp_path.write("flux_indices", np.array(self.flux_indices))
+            cp_path.write_str("observable_names", ",".join(names))
+            cp_path.write("t", np.array(self.stash.t))
+            cp_path.write("i_step", np.array(self.stash.i_step))
+            obs = torch.stack(self.stash.observables)
             cp_path.write(
-                "face_flux",
-                flux if k_root else flux[:, :0],
-                division=face_div,
+                "observables",
+                obs if k_root else obs[:, :0],
+                division=div,
                 dim=1,
-                shape=(flux.shape[0], face_div.n_tot, flux.shape[2]),
+                shape=(obs.shape[0], div.n_tot, obs.shape[2]),
             )
+            if self.flux_indices:
+                face_div = self.mesh.face_division
+                flux = torch.stack(self.stash.flux)
+                cp_path.write(
+                    "face_flux",
+                    flux if k_root else flux[:, :0],
+                    division=face_div,
+                    dim=1,
+                    shape=(flux.shape[0], face_div.n_tot, flux.shape[2]),
+                )
         self.stash = Stash()  # reset now-written cached observables
 
-        # Probes:
-        cp_path.write("probes", torch.stack(self.stash_probe.observables))
-        if self.flux_indices:
-            cp_path.write("probe_flux", torch.stack(self.stash_probe.flux))
+        if ("probes" in variables) and self.stash_probe.observables:
+            cp_path.write("t_probe", np.array(self.stash_probe.t))
+            cp_path.write("i_step_probe", np.array(self.stash_probe.i_step))
+            cp_path.write("probes", torch.stack(self.stash_probe.observables))
+            if self.flux_indices:
+                cp_path.write("probe_flux", torch.stack(self.stash_probe.flux))
         self.stash_probe = Stash()  # reset now-written cached probes
 
-        if self.save_rho:
-            # Optional full state output (large) for continuing calculations:
+        if "rho" in variables:
             n_bands_sq = self.material.n_bands**2
             rho_mine = (
                 self.rho[: div.n_mine].detach().unflatten(1, (k_div.n_mine, n_bands_sq))
             )
             cp_path.write("rho", rho_mine, division=(div, k_div), dim=(0, 1))
-            saved.append("rho")
-
-        return saved
 
 
 def _face_limiter(

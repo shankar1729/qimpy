@@ -8,7 +8,7 @@ import torch.distributed as dist
 
 from qimpy import rc, log, TreeNode, grid
 from qimpy.mpi import TaskDivision
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.lattice import Lattice
 from qimpy.symmetries import Symmetries
 from ._fft import init_grid_fft, FFT, IFFT
@@ -151,13 +151,12 @@ class Grid(TreeNode):
         init_grid_fft(self)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["allow_parallel"] = self.allow_parallel
         attrs["shape"] = self.shape
         attrs["ke_cutoff"] = self.ke_cutoff
-        return list(attrs.keys())
 
     def is_equivalent_to(self, grid: Grid) -> bool:
         """Whether this grid is equivalent to `grid`."""

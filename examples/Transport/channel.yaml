@@ -41,5 +41,4 @@ time_evolution:
   n_collate: 4
   integrator: RK2
 
-checkpoint: null
-checkpoint_out: results/frame{:04d}.h5
+checkpoint: results/frame{:04d}.h5

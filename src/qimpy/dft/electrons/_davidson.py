@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -7,7 +8,7 @@ import torch.distributed as dist
 
 from qimpy import rc, log, TreeNode, dft
 from qimpy.profiler import stopwatch
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.mpi import Waitable, globalreduce
 from qimpy.math import eighg, dagger
 from . import Wavefunction
@@ -61,12 +62,11 @@ class Davidson(TreeNode):
         self._i_iter = 0
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["n_iterations"] = self.n_iterations
         attrs["eig_threshold"] = self.eig_threshold
-        return list(attrs.keys())
 
     def __repr__(self) -> str:
         return (

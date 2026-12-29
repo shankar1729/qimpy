@@ -184,7 +184,7 @@ def main():
 
     if args.input_file.endswith(".h5"):
         # Continue from checkpoint:
-        input_dict = dict(checkpoint=args.input_file)
+        input_dict = dict(checkpoint_in=args.input_file)
     else:
         # Load input parameters from YAML file:
         input_dict = io.dict.key_cleanup(io.yaml.load(args.input_file))

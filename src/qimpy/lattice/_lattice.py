@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+from collections.abc import Mapping, Sequence
 from functools import cached_property
 
 import numpy as np
@@ -8,7 +8,6 @@ import torch
 from qimpy import log, rc, TreeNode
 from qimpy.io import (
     CheckpointPath,
-    CheckpointContext,
     fmt,
     cast_tensor,
     TensorCompatible,
@@ -51,6 +50,7 @@ class Lattice(TreeNode):
         move_scale: TensorCompatible = (1.0, 1.0, 1.0),
         periodic: tuple[bool, bool, bool] = (True, True, True),
         center: TensorCompatible = (0.0, 0.0, 0.0),
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
     ) -> None:
         """Initialize from lattice vectors or lengths and angles.
         Either specify a lattice `system` with any required lengths, angles and
@@ -151,8 +151,12 @@ class Lattice(TreeNode):
             :yaml:`Center of cell for periodicity break along non-periodic directions.`
             In fractional coordinates, and values along periodic directions are
             irrelevant.
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variables: ``stress`` and ``strain_rate`` (in group ``minimal``
+            when active).
         """
-        super().__init__()
+        super().__init__(save=save)
         log.info("\n--- Initializing Lattice ---")
 
         # Get unscaled lattice vectors:
@@ -190,10 +194,27 @@ class Lattice(TreeNode):
         self.requires_grad_(False, clear=True)  # initialize gradient
         if stress is not None:
             self.grad = self.volume * stress
+        self._save_strain_rate = self.strain_rate is not None
+        self._save_stress = self.compute_stress
+
+    def configure_save_variables(
+        self, *, has_strain_rate: bool, has_stress: bool
+    ) -> None:
+        """Configure which optional dynamic lattice tensors are available to save."""
+        self._save_strain_rate = has_strain_rate or (self.strain_rate is not None)
+        self._save_stress = has_stress
+
+    def save_variable_groups(self) -> dict[str, str | None]:
+        variables: dict[str, str | None] = {}
+        if self._save_strain_rate:
+            variables["strain_rate"] = "minimal"
+        if self._save_stress:
+            variables["stress"] = "minimal"
+        return variables
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["Rbasis"] = self.Rbasis.to(rc.cpu)
         attrs["compute_stress"] = self.compute_stress
@@ -201,12 +222,14 @@ class Lattice(TreeNode):
         attrs["periodic"] = self.periodic
         attrs["center"] = self.center.to(rc.cpu)
         attrs["move_scale"] = self.move_scale.to(rc.cpu)
-        saved_list = list(attrs.keys())
-        if self.strain_rate is not None:
-            saved_list.append(cp_path.write("strain_rate", self.strain_rate))
-        if self.compute_stress:
-            saved_list.append(cp_path.write("stress", self.stress.detach()))
-        return saved_list
+        if ("strain_rate" in variables) and (self.strain_rate is not None):
+            cp_path.write("strain_rate", self.strain_rate)
+        if (
+            ("stress" in variables)
+            and self.compute_stress
+            and (not torch.isnan(self.grad).any())
+        ):
+            cp_path.write("stress", self.stress.detach())
 
     def update(
         self,

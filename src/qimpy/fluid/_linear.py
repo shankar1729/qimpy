@@ -1,5 +1,5 @@
 from __future__ import annotations
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import math
 from typing import Any
 
@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from qimpy import log, Energy, TreeNode, rc
-from qimpy.io import CheckpointContext, CheckpointPath
+from qimpy.io import CheckpointPath
 from qimpy.algorithms import LinearSolve
 from qimpy.grid import Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
@@ -17,7 +17,6 @@ from ._cavity import (
     Variant,
     init_variant,
     load_fluid_state,
-    save_fluid_state,
     update_variant_energy,
 )
 from ._mask import apply_cavity_mask
@@ -164,13 +163,6 @@ class Linear(LinearSolve[FieldH]):
         self.energy = Energy(name="Afluid")
         self._phi_loaded = False
         self.set_grid(grid)
-        if (
-            checkpoint_in
-            and hasattr(coulomb, "kernel")
-            and all(grid.lattice.periodic)
-            and (not coulomb.embed)
-        ):
-            self.load_state(checkpoint_in)
 
     def load_state(self, cp_path: CheckpointPath) -> None:
         """Load saved fluid electrostatic potential `phi` from `cp_path`."""
@@ -178,16 +170,68 @@ class Linear(LinearSolve[FieldH]):
             self.phi_tilde = phi_tilde
             self._phi_loaded = True
 
+    def save_variable_groups(self) -> dict[str, str | None]:
+        """Return saveable fluid variables and default group names."""
+        variables: dict[str, str | None] = {
+            "phi": "state",
+            "shape": None,
+            "shape_ion": None,
+            "eps": None,
+            "rho_bound": None,
+            "rho": None,
+        }
+        if self.kappa_sq:
+            variables["rho_ion"] = None
+        return variables
+
+    def get_save_fields(self, variables: Sequence[str]) -> dict[str, FieldR]:
+        """Return requested real-space fluid fields on `self.grid`."""
+        fields: dict[str, FieldR] = {}
+        if "phi" in variables:
+            fields["phi"] = ~self.phi_tilde
+        if self._shape is None:
+            return fields
+        if "shape" in variables:
+            fields["shape"] = self._shape
+        if ("shape_ion" in variables) and (self._shape_ion is not None):
+            fields["shape_ion"] = self._shape_ion
+        if "eps" in variables:
+            fields["eps"] = self.epsilon
+        need_bound = ("rho_bound" in variables) or ("rho" in variables)
+        need_ion = self.kappa_sq and (("rho_ion" in variables) or ("rho" in variables))
+        rho_bound: FieldR | None = None
+        rho_ion: FieldR | None = None
+        if need_bound:
+            chi = (self.epsilon - 1.0) * (1.0 / (4.0 * math.pi))
+            Dphi = ~self.phi_tilde.gradient(zero_nyquist=self.zero_nyquist)
+            rho_bound = ~(
+                (~(Dphi * chi[None])).divergence(zero_nyquist=self.zero_nyquist)
+            )
+            if "rho_bound" in variables:
+                fields["rho_bound"] = rho_bound
+        if need_ion and (self._shape_ion is not None):
+            rho_ion = FieldR(
+                self.grid,
+                data=(-self.kappa_sq / (4.0 * math.pi))
+                * self._shape_ion.data
+                * (~self.phi_tilde).data,
+            )
+            if "rho_ion" in variables:
+                fields["rho_ion"] = rho_ion
+        if "rho" in variables:
+            assert rho_bound is not None
+            fields["rho"] = rho_bound if (rho_ion is None) else (rho_bound + rho_ion)
+        return fields
+
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["n_iterations"] = self.n_iterations
         attrs["threshold"] = self.threshold
         attrs["epsilon_0"] = self.epsilon_0
         attrs["zero_nyquist"] = self.zero_nyquist
         attrs["verbose"] = self.verbose
-        return list(attrs.keys()) + save_fluid_state(self.phi_tilde, cp_path)
 
     @property
     def need_sigma(self) -> bool:

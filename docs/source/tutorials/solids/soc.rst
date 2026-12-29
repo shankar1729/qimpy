@@ -35,7 +35,7 @@ Your pseudopotential paths should now be:
       $FR/Pt.upf   #the relativistic one
       $SR/Pt.upf   #the non-relativistic one
 
-We first run the non-relativistic calculation (but with the new Pseudo Dojo pseudopotential)
+We recommend organizing the non-relativistic and spin-orbit variants in separate directories (for example ``nonrel/`` and ``soc/``) while keeping the standard ``totalE.yaml`` / ``bandstruct.yaml`` names (whose default checkpoints are ``totalE.h5`` and ``bandstruct.h5``). First we run the non-relativistic calculation in ``nonrel/totalE.yaml`` (with the new Pseudo Dojo pseudopotential):
 
 .. code-block:: yaml
 
@@ -47,7 +47,7 @@ We first run the non-relativistic calculation (but with the new Pseudo Dojo pseu
 
     ions:
       pseudopotentials:
-        - $SR/ID.upf
+        - $SR/$ID.upf
       coordinates:
         - [Pt, 0, 0, 0]
 
@@ -63,83 +63,71 @@ We first run the non-relativistic calculation (but with the new Pseudo Dojo pseu
       basis: 
         ke-cutoff: 45 # Higher wavefunction cutoff as determined from Pseudo Dojo website
 
-      checkpoint_out: Pt_out.h5
-
-Save the above input commands in ``Pt.yaml``. To change the calculation for a spinorial calculation, change the line ``spinorial: no`` to ``spinorial: true`` and change the pseudopotential line to:
+For the spinorial calculation in a separate directory ``soc/totalE.yaml``, copy ``totalE.yaml``, change ``spinorial: no`` to ``spinorial: true``, and switch the pseudopotential path to the full-relativistic directory:
 
 .. code-block:: yaml
     
     pseudopotentials:
       - $FR/$ID.upf
 
-Remember to also change the value given for ``checkpoint_out`` for the new relativistic calculation. We choose our new checkpoint filename: 
+Both runs write ``totalE.h5`` automatically in their respective directories.
 
-.. code-block:: yaml
-      
-      checkpoint_out: Pt_soc_out.h5
-
-Save the new input file, with the necessary alterations for a relativistic calculation, in ``Pt.soc.yaml`` and run as before. 
-
-Now we run both the nonrelativistic and relativistic band structure calculations. For the nonrelativistic calculation, we use an input file, ``kpoints.yaml``: 
+Now we run both band structure calculations. In ``nonrel/bandstruct.yaml``:
 
 .. code-block:: yaml
 
-      include: Pt.yaml
+      include: totalE.yaml
 
       electrons:
         fillings:
           n-bands: 12
           n-bands-extra: 5
 
-      fixed-H: Pt_out.h5 #fixed Hamiltonian so there's no more SCF
+        fixed-H: totalE.h5 #fixed Hamiltonian so there's no more SCF
 
-      k-mesh: null #de-specify the k-mesh from Si.yaml
+        k-mesh: null #de-specify the k-mesh from totalE.yaml
 
-      k-path:
-        dk: 0.05
-        points:
-          - [0, 0, 0, $\Gamma$]
-          - [0, 0.5, 0.5, X]
-          - [ 0.25, 0.75, 0.5, W]
-          - [0.5, 0.5, 0.5, L]
-          - [0, 0, 0, $\Gamma$]
-          - [ 0.375, 0.75, 0.375, K]
+        k-path:
+          dk: 0.05
+          points:
+            - [0, 0, 0, $\Gamma$]
+            - [0, 0.5, 0.5, X]
+            - [ 0.25, 0.75, 0.5, W]
+            - [0.5, 0.5, 0.5, L]
+            - [0, 0, 0, $\Gamma$]
+            - [ 0.375, 0.75, 0.375, K]
 
-      checkpoint-out: kpoints_out.h5
-
-For the relativistic band structure calculation, we create a new input file, ``kpoints.soc.yaml``: 
+And in ``soc/bandstruct.yaml`` (accounting for the doubled number of spinor bands):
 
 .. code-block:: yaml
 
-      include: Pt.soc.yaml
+      include: totalE.yaml
 
       electrons:
         fillings:
           n-bands: 24
           n-bands-extra: 10
 
-      fixed-H: Pt_soc_out.h5 #fixed Hamiltonian so there's no more SCF
+        fixed-H: totalE.h5 #fixed Hamiltonian so there's no more SCF
 
-      k-mesh: null #de-specify the k-mesh from Si.yaml
+        k-mesh: null #de-specify the k-mesh from totalE.yaml
 
-      k-path:
-        dk: 0.05
-        points:
-          - [0, 0, 0, $\Gamma$]
-          - [0, 0.5, 0.5, X]
-          - [ 0.25, 0.75, 0.5, W]
-          - [0.5, 0.5, 0.5, L]
-          - [0, 0, 0, $\Gamma$]
-          - [ 0.375, 0.75, 0.375, K]
+        k-path:
+          dk: 0.05
+          points:
+            - [0, 0, 0, $\Gamma$]
+            - [0, 0.5, 0.5, X]
+            - [ 0.25, 0.75, 0.5, W]
+            - [0.5, 0.5, 0.5, L]
+            - [0, 0, 0, $\Gamma$]
+            - [ 0.375, 0.75, 0.375, K]
 
-      checkpoint-out: kpoints_soc_out.h5
-
-
+Each band structure run writes ``bandstruct.h5`` by default in its directory.
 We then plot the overlayed band structures as follows:
 
-.. code-block:: yaml
+.. code-block:: bash
 
-      python -m qimpy.interfaces.bandstructure -c "kpoints_out.h5 kpoints_soc_out.h5"  -o Pt_soc_bandstructure.png     
+      python -m qimpy.interfaces.bandstructure -c "nonrel/bandstruct.h5 soc/bandstruct.h5" -o Pt_soc_bandstructure.png
 
 Which should produce: 
 

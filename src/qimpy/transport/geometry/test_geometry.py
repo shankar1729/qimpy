@@ -303,7 +303,7 @@ def test_gaussian_pong(
     ids=["line", "rect"],
 )
 def test_geometry_rho_checkpoint(tmp_path: Path, mesh_kwargs: dict) -> None:
-    """Verify `save_rho` write, reload, and cell-permutation redistribution."""
+    """Verify `rho` write, reload, and cell-permutation redistribution."""
     shared = rc.comm.bcast(str(tmp_path), root=0) if rc.n_procs > 1 else str(tmp_path)
     if rc.n_procs > 1:
         rc.comm.Barrier()
@@ -320,7 +320,7 @@ def test_geometry_rho_checkpoint(tmp_path: Path, mesh_kwargs: dict) -> None:
         T=0.2,
     )
     material = SingleBand(**mat_kwargs, process_grid=pg_save)
-    geom_kwargs = dict(mesh=mesh_kwargs, contacts={}, save_rho=True)
+    geom_kwargs = dict(mesh=mesh_kwargs, contacts={}, save=dict(end=["rho"]))
     geometry = Geometry(**geom_kwargs, material=material, process_grid=pg_save)
 
     def make_rho_expected(geom: Geometry, k_div) -> torch.Tensor:
@@ -344,7 +344,7 @@ def test_geometry_rho_checkpoint(tmp_path: Path, mesh_kwargs: dict) -> None:
     geometry.update_observables(0, 0.0)
 
     with Checkpoint(cp_file, writable=True, rotate=False) as cp:
-        geometry.save_checkpoint(CheckpointPath(cp), CheckpointContext(""))
+        geometry.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
     if rc.n_procs > 1:
         rc.comm.Barrier()
 
@@ -376,7 +376,7 @@ def test_geometry_rho_checkpoint(tmp_path: Path, mesh_kwargs: dict) -> None:
             Geometry(
                 mesh=fresh_mesh,
                 contacts={},
-                save_rho=True,
+                save=dict(end=["rho"]),
                 material=mat_ext,
                 process_grid=pg_ext,
                 checkpoint_in=CheckpointPath(cp),
@@ -427,6 +427,51 @@ def test_time_dependent_wire() -> None:
         )
         n_mae = globalreduce.sum((n - n_ref).abs(), geometry.group).item() / n_cells
         assert n_mae < (slope * max(t, 1.0)) * 0.02
+
+
+def test_transport_checkpoint_stages_and_restart(tmp_path: Path) -> None:
+    """Verify Transport per-stage `checkpoint`/`save`, no auto-load, and `.h5` restart."""
+    shared = rc.comm.bcast(str(tmp_path), root=0) if rc.n_procs > 1 else str(tmp_path)
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+    step_pattern = str(Path(shared) / "step_{:04d}.h5")
+    end_file = str(Path(shared) / "final.h5")
+
+    common_params = dict(
+        fermi_circle=dict(kF=1.5, vF=1.2, n_theta=16),
+        geometry=dict(
+            contacts=dict(source=dict(dmu=0.01), drain=dict(dmu=-0.01)),
+            mesh=dict(line=dict(L=1.0, N=10)),
+        ),
+        time_evolution=dict(t_max=0.2, dt=0.05, dt_save=0.1, dt_probe=0.1, n_collate=1),
+        checkpoint={"step": step_pattern, "end": end_file},
+    )
+    t0 = Transport(**common_params)
+    t0.run()
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+    with Checkpoint(step_pattern.format(0)) as cp:
+        assert "observables" in cp["geometry"]
+        assert "probes" in cp["geometry"]
+        assert "rho" not in cp["geometry"]
+        assert "dt" in cp["time_evolution"].attrs
+
+    with Checkpoint(end_file) as cp:
+        assert "observables" in cp["geometry"]
+        assert "rho" in cp["geometry"]
+        rho_end = cp["geometry/rho"][...]
+        assert "checkpoint" in cp.attrs
+        assert "save" in cp.attrs
+
+    # Pure restart from `.h5` checkpoint without repeating input kwargs:
+    t1 = Transport(checkpoint_in=end_file)
+    assert t1.checkpoint == {"step": step_pattern, "end": end_file}
+    assert t1.time_evolution.i_step == t0.time_evolution.n_steps
+    assert np.isclose(t1.time_evolution.t, t0.time_evolution.t, rtol=1e-12)
+    with Checkpoint(end_file) as cp:
+        pass
+    assert rho_end.shape[0] == len(t1.geometry.mesh.cells)
 
 
 def main():

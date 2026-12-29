@@ -1,12 +1,12 @@
 from __future__ import annotations
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 import torch
 
 import qimpy
 from qimpy import TreeNode, Energy, rc
-from qimpy.io import CheckpointContext, CheckpointPath
+from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
 from ._cavity import CavityFields
@@ -35,6 +35,14 @@ class Model(Protocol):
         `fields.rho_tilde.grad`, and `fields.ions.positions.grad`."""
         ...
 
+    def save_variable_groups(self) -> dict[str, str | None]:
+        """Return mapping of saveable variable names to default group names."""
+        ...
+
+    def get_save_fields(self, variables: Sequence[str]) -> dict[str, FieldR]:
+        """Return requested real-space fluid fields on `self.grid`."""
+        ...
+
 
 class Fluid(TreeNode):
     """Select between possible fluid models."""
@@ -59,6 +67,7 @@ class Fluid(TreeNode):
         linear: dict | Linear | None = None,
         nonlinear: dict | Nonlinear | None = None,
         salsa: dict | SaLSA | None = None,
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
     ) -> None:
         """Specify one of the supported fluid models.
         Defaults to the Null model (no solvation) if none specified.
@@ -79,8 +88,13 @@ class Fluid(TreeNode):
             :yaml:`Nonlinear Poisson-Boltzmann / steric solvation model.`
         salsa
             :yaml:`Spherically-averaged liquid susceptibility ansatz (SaLSA) model.`
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variables: ``phi`` (in group ``state``), plus opt-in real-space
+            fields ``shape``, ``shape_ion``, ``eps``, ``rho_bound``, ``rho_ion``, and
+            ``rho`` (written on the fluid grid).
         """
-        super().__init__()
+        super().__init__(save=save)
         self.grid = grid
         self.coulomb = coulomb
         self.solvent = str(solvent)
@@ -108,10 +122,11 @@ class Fluid(TreeNode):
         )
         self.enabled = not isinstance(self.model, Null)
         cp_model = checkpoint_in.member("model")
-        self._cp_model = (
-            cp_model
+        self._cp_phi = (
+            checkpoint_in
             if (
-                cp_model
+                checkpoint_in
+                and cp_model
                 and (cp_model.attrs.get("variant_name") == self.model.variant_name)
             )
             else CheckpointPath()
@@ -122,20 +137,27 @@ class Fluid(TreeNode):
                 coulomb.initialize_kernels(fluid_mode=True)
             self.initialize_grid()
 
+    def save_variable_groups(self) -> dict[str, str | None]:
+        if not self.enabled:
+            return {}
+        return self.model.save_variable_groups()
+
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["solvent"] = self.solvent
         if self.enabled:
             attrs["T"] = getattr(self.model, "T", self.T)
             if ions := getattr(self.model, "ions", ()):
                 attrs["ions"] = serialize_ions(ions)
+            if variables:
+                for name, field in self.model.get_save_fields(variables).items():
+                    field.write(cp_path.relative(name))
         else:
             attrs["T"] = self.T
             if self._ions_input:
                 attrs["ions"] = serialize_ions(resolve_ions(self._ions_input))
-        return list(attrs.keys())
 
     def initialize_grid(self) -> None:
         """Bind fluid model to embedded grid once `Coulomb` kernels are ready."""
@@ -145,12 +167,12 @@ class Fluid(TreeNode):
         grid_fluid = self.grid if (self.embedder is None) else self.embedder.grid_large
         if grid_fluid is not self.model.grid:
             self.model.set_grid(grid_fluid)
-        if self._cp_model:
+        if self._cp_phi:
             if not getattr(self.model, "_phi_loaded", False):
                 load_state = getattr(self.model, "load_state", None)
                 if callable(load_state):
-                    load_state(self._cp_model)
-            self._cp_model = CheckpointPath()
+                    load_state(self._cp_phi)
+            self._cp_phi = CheckpointPath()
 
     def update(
         self,
@@ -240,6 +262,12 @@ class Null(TreeNode):
 
     def update(self, fields: CavityFields) -> None:
         pass
+
+    def save_variable_groups(self) -> dict[str, str | None]:
+        return {}
+
+    def get_save_fields(self, variables: Sequence[str]) -> dict[str, FieldR]:
+        return {}
 
 
 class FluidTerm:

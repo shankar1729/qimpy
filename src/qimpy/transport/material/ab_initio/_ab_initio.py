@@ -1,6 +1,7 @@
 from __future__ import annotations
-from typing import Sequence, Callable, Protocol
+from collections.abc import Callable, Sequence
 import re
+from typing import Protocol
 
 import torch
 
@@ -13,7 +14,6 @@ from qimpy.io import (
     InvalidInputException,
     TensorCompatible,
     cast_tensor,
-    CheckpointContext,
 )
 from qimpy.mpi import ProcessGrid
 from .. import BaseContactor, Material, TimeDependent, eval_at, fermi
@@ -268,8 +268,8 @@ class AbInitio(Material):
         self.include_coherent = False
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["file"] = self.file
         attrs["T"] = self.T
@@ -281,7 +281,6 @@ class AbInitio(Material):
         if self.B is not None:
             attrs["B"] = self.B.to(rc.cpu)
         attrs["observable_names"] = ",".join(self.observable_names)
-        return list(attrs.keys())
 
     def initialize_fields(
         self, rho: torch.Tensor, params: dict[str, torch.Tensor]

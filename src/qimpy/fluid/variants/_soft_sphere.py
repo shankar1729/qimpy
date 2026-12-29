@@ -1,7 +1,7 @@
 """Soft-sphere atomic-radii continuum solvation cavity variant."""
 
 from __future__ import annotations
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import cache
 import json
 import math
@@ -14,7 +14,7 @@ import torch.distributed as dist
 import qimpy
 from qimpy import Energy, TreeNode, rc
 from qimpy.grid import FieldR, Grid
-from qimpy.io import CheckpointContext, CheckpointPath, InvalidInputException, Unit
+from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from qimpy.io._unit import UnitOrFloat
 from qimpy.lattice import Lattice
 from .._cavity import CavityFields
@@ -147,8 +147,8 @@ class SoftSphere(TreeNode):
         }
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["sigma"] = self.sigma
         attrs["cavity_tension"] = self.cavity_tension
@@ -158,7 +158,6 @@ class SoftSphere(TreeNode):
         attrs["zero_nyquist"] = self.zero_nyquist
         if self.radii:
             attrs["radii"] = json.dumps(self.radii)
-        return list(attrs.keys())
 
     @property
     def shape_ion(self) -> FieldR:

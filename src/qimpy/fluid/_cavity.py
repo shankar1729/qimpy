@@ -100,12 +100,6 @@ def update_variant_energy(
             variant.shape = masked.raw_shape
 
 
-def save_fluid_state(phi_tilde: FieldH, cp_path: CheckpointPath) -> list[str]:
-    """Write real-space fluid electrostatic potential `phi` to `cp_path`."""
-    (~phi_tilde).write(cp_path.relative("phi"))
-    return ["phi"]
-
-
 def load_fluid_state(grid: Grid, cp_path: CheckpointPath) -> FieldH | None:
     """Read fluid potential `phi` from `cp_path` onto `grid` if shapes match."""
     cp_phi = cp_path.relative("phi")

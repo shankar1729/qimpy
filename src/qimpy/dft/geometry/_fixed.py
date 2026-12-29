@@ -1,9 +1,10 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import torch.distributed as dist
 
 from qimpy import dft
-from qimpy.io import CheckpointPath, CheckpointContext, Checkpoint
+from qimpy.io import CheckpointPath
 from qimpy.lattice import Lattice
 from . import Relax
 
@@ -20,7 +21,7 @@ class Fixed(Relax):
     ) -> None:
         super().__init__(
             n_iterations=0,
-            save_history=False,
+            history=False,
             group=group,
             lattice=lattice,
             checkpoint_in=checkpoint_in,
@@ -30,13 +31,11 @@ class Fixed(Relax):
         if system.electrons.fixed_H:
             # Bypass stepper and force calculations for non-SCF calculations:
             system.electrons.run(system)
-            if system.checkpoint_out:
-                with Checkpoint(system.checkpoint_out, writable=True) as cp:
-                    system.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+            system.save_stage("end")
         else:
             Relax.run(self, system)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        return []  # just need to bypass setting incompatible attributes from Relax
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        pass  # bypass incompatible attributes from Relax

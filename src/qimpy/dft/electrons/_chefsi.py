@@ -1,10 +1,11 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import numpy as np
 import torch
 
 from qimpy import dft
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.mpi import globalreduce
 from qimpy.math import eighg
 from ._davidson import Davidson, MAX_THRESHOLD
@@ -61,14 +62,13 @@ class CheFSI(Davidson):
         self._line_prefix = "CheFSI"
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["n_iterations"] = self.n_iterations
         attrs["eig_threshold"] = self.eig_threshold
         attrs["filter_order"] = self.filter_order
         attrs["init_threshold"] = self.init_threshold
-        return list(attrs.keys())
 
     def __repr__(self) -> str:
         return (

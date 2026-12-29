@@ -17,7 +17,8 @@ electrons:
   k-mesh:
     offset: [0.5, 0.5, 0.5] #Monkhorst-Pack
     size: [4, 4, 4]
-  save-wavefunction: no  #keeps checkpoint small
+  save:
+    end: [-C]  # keeps checkpoint small
 
 grid:
   ke-cutoff: 100
@@ -25,6 +26,3 @@ grid:
 geometry:
   relax:
     n-iterations: 1
-  
-checkpoint: null
-checkpoint_out: totalE.h5

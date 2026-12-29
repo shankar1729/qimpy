@@ -1,11 +1,12 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
 from qimpy import rc, dft
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.math import eighg, dagger
 from qimpy.algorithms import Minimize, MinimizeState, MatrixArray
 
@@ -50,13 +51,12 @@ class LCAO(Minimize[MatrixArray]):
         )
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["n_iterations"] = self.n_iterations
         attrs["energy_threshold"] = self.energy_threshold
         attrs["gradient_threshold"] = self.extra_thresholds["|grad|"]
-        return list(attrs.keys())
 
     def update(self, system: dft.System) -> None:
         """Set wavefunctions to optimum subspace of atomic orbitals."""

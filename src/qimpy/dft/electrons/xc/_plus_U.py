@@ -1,10 +1,11 @@
 from __future__ import annotations
+from collections.abc import Mapping, Sequence
 
 import torch
 import torch.distributed as dist
 
 from qimpy import TreeNode, dft, log, rc
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.lattice import Kmesh
 from qimpy.symmetries import Symmetries
 from qimpy.dft.ions import Ions
@@ -31,6 +32,7 @@ class PlusU(TreeNode):
         symmetries: Symmetries | None = None,
         n_spins: int = 1,
         n_spinor: int = 1,
+        save: Mapping[str, str | Sequence[str]] | str | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
         **U_values: float,
     ) -> None:
@@ -50,8 +52,12 @@ class PlusU(TreeNode):
                   Cu d: 2.4 eV
                   O s: 0.1 eV
                   O p: 0.7 eV
+        save
+            :yaml:`Variables to save in checkpoints for each stage.`
+            Supported variables: ``rho`` (in group ``density``) and ``U_rho`` (in
+            group ``potential``).
         """
-        super().__init__()
+        super().__init__(save=save)
         self.symmetries = symmetries
         self._n_spins = n_spins
         self._w_spin = 2 // (n_spins * n_spinor)
@@ -81,6 +87,17 @@ class PlusU(TreeNode):
         self._beta_version = -1
         self._O_psi_U = {}
         self._U_rho = None
+        self._has_rho = bool(len(self._orb_sel))
+        if len(self._orb_sel) and (cp_rho := checkpoint_in.member("rho")):
+            rho = checkpoint_in.read("rho")
+            expected_shape = (self._n_spins, len(self._orb_sel), len(self._orb_sel))
+            if tuple(rho.shape) != expected_shape:
+                raise ValueError(
+                    f"PlusU rho shape {tuple(rho.shape)} in {cp_rho.path} "
+                    f"does not match expected {expected_shape}."
+                )
+            for term in self.terms:
+                term.rho_atom = term.view_mine(rho).clone()
         if len(self._orb_sel) and (cp_U_rho := checkpoint_in.member("U_rho")):
             U_rho = checkpoint_in.read("U_rho")
             expected_shape = (self._n_spins, len(self._orb_sel), len(self._orb_sel))
@@ -90,6 +107,18 @@ class PlusU(TreeNode):
                     f"does not match expected {expected_shape}."
                 )
             self._U_rho = U_rho.unsqueeze(1)
+
+    def configure_save_variables(self, *, has_rho: bool) -> None:
+        """Configure whether atomic density matrix `rho` is active to save."""
+        self._has_rho = has_rho and bool(len(self._orb_sel))
+
+    def save_variable_groups(self) -> dict[str, str | None]:
+        variables: dict[str, str | None] = {}
+        if len(self._orb_sel):
+            if self._has_rho:
+                variables["rho"] = "density"
+            variables["U_rho"] = "potential"
+        return variables
 
     def _get_O_psi_U(self, basis: Basis, full_basis: bool = False) -> Wavefunction:
         """Return cached O|psi_U> atomic orbitals collected across all active terms."""
@@ -106,16 +135,6 @@ class PlusU(TreeNode):
             self._O_psi_U[full_basis] = orbitals[:, :, self._orb_sel]
 
         return self._O_psi_U[full_basis]
-
-    @staticmethod
-    def _U_rho_view(U_rho: torch.Tensor, term: UTerm) -> torch.Tensor:
-        """View into `U_rho` (n_spins x n_orb_tot x n_orb_tot) for `term`."""
-        return (
-            U_rho[:, term.orb_slice, term.orb_slice]
-            .unflatten(1, (term.n_atoms, term.dim))
-            .unflatten(3, (term.n_atoms, term.dim))
-            .diagonal(dim1=1, dim2=3)
-        )
 
     @property
     def rho_atom(self) -> list[torch.Tensor]:
@@ -136,16 +155,13 @@ class PlusU(TreeNode):
     def U_rho(self) -> list[torch.Tensor]:
         """Current +U potential matrices for each active term."""
         assert self._U_rho is not None
-        return [
-            self._U_rho_view(self._U_rho[:, 0], term).movedim(-1, 1).clone()
-            for term in self.terms
-        ]
+        return [term.view_mine(self._U_rho[:, 0]).clone() for term in self.terms]
 
     @U_rho.setter
     def U_rho(self, values: list[torch.Tensor]) -> None:
         assert (self._U_rho is not None) and (len(values) == len(self.terms))
         for term, U_rho_term in zip(self.terms, values):
-            self._U_rho_view(self._U_rho[:, 0], term).copy_(U_rho_term.movedim(1, -1))
+            term.view_mine(self._U_rho[:, 0]).copy_(U_rho_term)
 
     def update_density(self, system: dft.System) -> None:
         """Update atomic density matrices from `system.electrons` `(C, fillings)`."""
@@ -188,7 +204,7 @@ class PlusU(TreeNode):
             E_term, U_rho_term = term.compute_U()
             Utot = Utot + self._w_spin * E_term
             if U_rho is not None:
-                self._U_rho_view(U_rho, term).copy_(U_rho_term.movedim(1, -1))
+                term.view_mine(U_rho).copy_(U_rho_term)
 
         if U_rho is not None:
             self._U_rho = U_rho.unsqueeze(
@@ -259,15 +275,28 @@ class PlusU(TreeNode):
         self._U_rho = plus_U_H._U_rho.detach()
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         for term in self.terms:
             attrs[f"{term.specie} {term.orb_desc}"] = term.UminusJ
-        saved = list(attrs.keys())
-        if (self._U_rho is not None) and len(self._orb_sel):
-            saved.append(cp_path.write("U_rho", self._U_rho[:, 0]))
-        return saved
+        n_orb_tot = len(self._orb_sel)
+        if not n_orb_tot:
+            return
+        if ("rho" in variables) and all(
+            term.rho_atom is not None for term in self.terms
+        ):
+            rho = torch.zeros(
+                (self._n_spins, n_orb_tot, n_orb_tot),
+                dtype=torch.cdouble,
+                device=rc.device,
+            )
+            for term in self.terms:
+                assert term.rho_atom is not None
+                term.view_mine(rho).copy_(term.rho_atom)
+            cp_path.write("rho", rho)
+        if ("U_rho" in variables) and (self._U_rho is not None):
+            cp_path.write("U_rho", self._U_rho[:, 0])
 
     def __bool__(self) -> bool:
         return bool(self.terms)
@@ -356,6 +385,17 @@ class UTerm:
             sel = sel[orb_index[sel, 3].argsort(stable=True)]
         self.orb_sel = sel[orb_index[sel, 0].argsort(stable=True)]
         self.orb_slice = slice(i_orb_start, i_orb_start + len(self.orb_sel))
+
+    def view_mine(self, mat: torch.Tensor) -> torch.Tensor:
+        """View into combined `(n_spins, n_orb_tot, n_orb_tot)` matrix for this term.
+        Returns a view of shape `(n_spins, n_atoms, dim, dim)`."""
+        return (
+            mat[:, self.orb_slice, self.orb_slice]
+            .unflatten(1, (self.n_atoms, self.dim))
+            .unflatten(3, (self.n_atoms, self.dim))
+            .diagonal(dim1=1, dim2=3)
+            .movedim(-1, 1)
+        )
 
     def update_rho(
         self,

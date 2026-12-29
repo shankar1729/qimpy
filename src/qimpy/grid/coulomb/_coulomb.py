@@ -1,11 +1,12 @@
 from __future__ import annotations
-from typing import Protocol
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Protocol
 
 import torch
 
 from qimpy import log, rc, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from qimpy.grid import Grid, FieldH, Embedder
 from ._periodic import KernelPeriodic, EwaldPeriodic
 from ._slab import KernelSlab, EwaldSlab
@@ -142,14 +143,13 @@ class Coulomb(TreeNode):
         self.update_lattice_dependent()
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["embed"] = self.embed
         attrs["embed_scale"] = self.embed_scale
         attrs["analytic"] = self.analytic
         attrs["radius"] = self.radius
-        return list(attrs.keys())
 
     def update_lattice_dependent(self) -> None:
         """Update all members due to change of lattice vectors."""

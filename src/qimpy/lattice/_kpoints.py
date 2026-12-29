@@ -7,7 +7,7 @@ import torch.distributed as dist
 
 import qimpy
 from qimpy import log, rc, TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext, TensorCompatible
+from qimpy.io import CheckpointPath, TensorCompatible
 from qimpy.mpi import ProcessGrid, TaskDivision
 from . import Lattice
 
@@ -63,9 +63,10 @@ class Kpoints(TreeNode):
         )
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        return [cp_path.write("k", self.k), cp_path.write("wk", self.wk)]
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        cp_path.write("k", self.k)
+        cp_path.write("wk", self.wk)
 
 
 class Kmesh(Kpoints):
@@ -225,23 +226,15 @@ class Kmesh(Kpoints):
         super().__init__(process_grid=process_grid, k=k, wk=wk)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        saved_list = super()._save_checkpoint(cp_path, context)
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        super()._save_checkpoint(cp_path, variables)
         cp_path.attrs["size"] = self.size
         cp_path.attrs["offset"] = self.offset
         cp_path.attrs["use_inversion"] = self.use_inversion
-        saved_list.extend(
-            [
-                "size",
-                "offset",
-                "use_inversion",
-                cp_path.write("i_reduced", self.i_reduced),
-                cp_path.write("i_sym", self.i_sym),
-                cp_path.write("invert", self.invert),
-            ]
-        )
-        return saved_list
+        cp_path.write("i_reduced", self.i_reduced)
+        cp_path.write("i_sym", self.i_sym)
+        cp_path.write("invert", self.invert)
 
     @property
     def mesh(self) -> torch.Tensor:
@@ -334,14 +327,9 @@ class Kpath(Kpoints):
         super().__init__(process_grid=process_grid, k=k, wk=wk)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        saved_list = super()._save_checkpoint(cp_path, context)
-        saved_list.extend(
-            [
-                cp_path.write_str("labels", ",".join(self.labels.values())),
-                cp_path.write("label_indices", torch.tensor(list(self.labels.keys()))),
-                cp_path.write("k_length", self.k_length),
-            ]
-        )
-        return saved_list
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        super()._save_checkpoint(cp_path, variables)
+        cp_path.write_str("labels", ",".join(self.labels.values()))
+        cp_path.write("label_indices", torch.tensor(list(self.labels.keys())))
+        cp_path.write("k_length", self.k_length)

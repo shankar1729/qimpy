@@ -1,14 +1,14 @@
 from __future__ import annotations
-from typing import Sequence, Callable
-from functools import cache
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cache
 
 import numpy as np
 import torch
 
 from qimpy import rc, log
 from qimpy.mpi import ProcessGrid
-from qimpy.io import CheckpointPath, CheckpointContext
+from qimpy.io import CheckpointPath
 from qimpy.lattice import Lattice
 from .. import BaseContactor, Material, TimeDependent, eval_at, fermi
 from . import Scatter
@@ -134,8 +134,8 @@ class SingleBand(Material):
             self.add_child("scatter", Scatter, scatter, checkpoint_in, single_band=self)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["kmesh"] = self.kmesh
         if isinstance(self.dispersion, LinearDispersion):
@@ -151,7 +151,6 @@ class SingleBand(Material):
         cp_path.write("k", self.k, division=self.k_division, dim=0)
         cp_path.write("v", self.v[:, 0, :], division=self.k_division, dim=0)
         cp_path.write("E", self.E[:, 0], division=self.k_division, dim=0)
-        return list(attrs.keys()) + ["k", "v", "E"]
 
     def initialize_fields(
         self, rho: torch.Tensor, params: dict[str, torch.Tensor]

@@ -1,10 +1,11 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import numpy as np
 import torch
 
 from qimpy import TreeNode
-from qimpy.io import CheckpointPath, CheckpointContext, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from qimpy.transport import material
 
 
@@ -33,11 +34,10 @@ class Constant(TreeNode):
         self.tau_inv = 1.0 / tau_ee
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["tau_ee"] = (1.0 / self.tau_inv) if self.tau_inv else np.inf
-        return list(attrs.keys())
 
     @property
     def enabled(self) -> bool:
@@ -130,15 +130,14 @@ class FermiLiquid(TreeNode):
         self.min_factor = float(min_factor)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["c0"] = self.c0
         attrs["c1"] = self.c1
         attrs["alpha1"] = self.alpha1
         attrs["mu"] = self.mu
         attrs["min_factor"] = self.min_factor
-        return list(attrs.keys())
 
     @property
     def enabled(self) -> bool:

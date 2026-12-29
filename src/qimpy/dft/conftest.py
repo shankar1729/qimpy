@@ -127,7 +127,8 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         davidson: dict[str, Any] | None = None,
         k_path: dict[str, Any] | None = None,
         fixed_H: str | System = "",
-        save_wavefunction: bool = True,
+        electrons_save: dict[str, Any] | None = None,
+        save: dict[str, Any] | None = None,
         process_grid_shape: tuple[int, int, int] | None = None,
     ) -> System:
         geom = CrystalGeometry.build(name, a=a, c=c, delta=delta)
@@ -156,8 +157,9 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
             basis=dict(ke_cutoff=ke_cutoff, real_wavefunctions=real_wavefunctions),
             spinorial=spinorial,
             spin_polarized=spin_polarized,
-            save_wavefunction=save_wavefunction,
         )
+        if electrons_save is not None:
+            electrons_cfg["save"] = electrons_save
         if k_path is not None:
             electrons_cfg["k_path"] = k_path
         else:
@@ -189,6 +191,7 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
             ions=dict(pseudopotentials=upf_file, coordinates=coords, vdw=vdw),
             symmetries=({} if sym_override is None else dict(override=sym_override)),
             electrons=electrons_cfg,
+            save=save,
             process_grid_shape=process_grid_shape,
         )
 

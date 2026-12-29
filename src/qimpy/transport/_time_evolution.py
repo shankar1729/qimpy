@@ -1,5 +1,7 @@
 from __future__ import annotations
+from collections.abc import Sequence
 from dataclasses import dataclass
+import json
 
 import numpy as np
 import torch
@@ -8,7 +10,7 @@ from scipy import optimize
 
 import qimpy
 from qimpy import TreeNode, log, rc
-from qimpy.io import CheckpointPath, CheckpointContext, InvalidInputException
+from qimpy.io import CheckpointPath, InvalidInputException
 from .geometry import Geometry
 
 
@@ -205,7 +207,7 @@ class TimeEvolution(TreeNode):
             if self.nit % self.nit_save > 0:
                 transport.geometry.update_stash(self.nit, self.t)
                 log.info(f"Stashed results of iteration {self.nit}")
-            transport.save(self.nit)
+            transport.save(self.nit, stage="end")
         else:
             i_collate = 0
             while self.i_step <= self.n_steps:
@@ -218,8 +220,10 @@ class TimeEvolution(TreeNode):
                     transport.geometry.update_observables(self.i_step, self.t)
                     tasks.append("observables")
                     i_collate += 1
-                    if i_collate == self.n_collate or self.i_step == 0:
-                        transport.save(self.i_step)
+                    if (self.i_step < self.n_steps) and (
+                        i_collate == self.n_collate or self.i_step == 0
+                    ):
+                        transport.save(self.i_step, stage="step")
                         i_collate = 0
 
                 tasks_str = f' ({", ".join(tasks)})' if tasks else ""
@@ -230,8 +234,7 @@ class TimeEvolution(TreeNode):
                     )
 
                 if self.i_step == self.n_steps:
-                    if i_collate:
-                        transport.save(self.i_step)
+                    transport.save(self.i_step, stage="end")
                     break
 
                 self.time_step(transport.geometry)
@@ -239,15 +242,12 @@ class TimeEvolution(TreeNode):
                 self.t += self.dt
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
         attrs = cp_path.attrs
         attrs["t"] = self.t
         if self.steady_state:
-            attrs["rho0_path"] = self.rho0_path
-            attrs["method"] = self.method
-            attrs["nit"] = self.nit
-            attrs["nit_save"] = self.nit_save
+            attrs["steady_state"] = json.dumps(self.steady_state)
         else:
             attrs["i_step"] = self.i_step
             attrs["dt"] = self.dt
@@ -257,7 +257,6 @@ class TimeEvolution(TreeNode):
             attrs["n_collate"] = self.n_collate
             attrs["integrator"] = self.integrator
         attrs["verbose"] = self.verbose
-        return list(attrs.keys())
 
 
 @dataclass

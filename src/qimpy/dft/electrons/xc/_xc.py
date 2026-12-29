@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections.abc import Sequence
 
 import numpy as np
 import torch
@@ -6,7 +7,7 @@ import torch.distributed as dist
 
 from qimpy import log, rc, TreeNode, dft
 from qimpy.profiler import StopWatch
-from qimpy.io import CheckpointPath, CheckpointContext, Unit
+from qimpy.io import CheckpointPath, Unit
 from qimpy.dft.ions import Ions
 from qimpy.symmetries import Symmetries
 from .. import DensityFields, SpinBasis
@@ -144,11 +145,9 @@ class XC(TreeNode):
         self.need_tau = any(func.needs_tau for func in self._functionals)
 
     def _save_checkpoint(
-        self, cp_path: CheckpointPath, context: CheckpointContext
-    ) -> list[str]:
-        attrs = cp_path.attrs
-        attrs["functional"] = self._functional_name
-        return list(attrs.keys())
+        self, cp_path: CheckpointPath, variables: Sequence[str]
+    ) -> None:
+        cp_path.attrs["functional"] = self._functional_name
 
     def update(
         self,

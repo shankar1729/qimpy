@@ -13,5 +13,3 @@ electrons:
   fillings:
     n-bands: 8
     n-bands-extra: 4
-
-checkpoint-out: bandstruct.h5

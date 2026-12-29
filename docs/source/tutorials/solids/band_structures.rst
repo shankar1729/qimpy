@@ -5,7 +5,7 @@ Band structure calculations
 
 In the previous tutorial, we calculated the total energy of silicon and explored its Brillouin zone convergence. This tutorial illustrates calculations of the electronic band structure, specifically, the variation of the Kohn-Sham eigenvalues along a special kpoint path in the Brillouin zone.
 
-First lets specify the bulk silicon energy calculation in Si.yaml, or reuse the file from the :doc:`bz`:
+First lets specify the bulk silicon energy calculation in ``totalE.yaml`` (matching the calculation from :doc:`bz`):
 
 .. code-block:: yaml
 
@@ -30,19 +30,17 @@ First lets specify the bulk silicon energy calculation in Si.yaml, or reuse the 
   grid:
     ke-cutoff: 100 #Hartree
 
-  checkpoint_out: Si_out.h5
-
-which can be run with 
+which can be run (writing ``totalE.h5`` by default) with 
 
 .. code-block:: bash
 
-   (qimpy) $ python -m qimpy.dft -i Si.yaml -o Si.out
+   (qimpy) $ python -m qimpy.dft -i totalE.yaml -o totalE.out
 
-Next, we list high-symmetry points in the Brillouin zone laying out a path along which we want the band structure, which can be put in kpoints.yaml:
+Next, we list high-symmetry points in the Brillouin zone laying out a path along which we want the band structure, which can be put in ``bandstruct.yaml``:
 
 .. code-block:: yaml
 
-  include: Si.yaml
+  include: totalE.yaml
 
   electrons:
 
@@ -50,9 +48,9 @@ Next, we list high-symmetry points in the Brillouin zone laying out a path along
       n-bands: 10
       n-bands-extra: 5
 
-    fixed-H: Si_out.h5 #fixed Hamiltonian so there's no more SCF
+    fixed-H: totalE.h5 #fixed Hamiltonian so there's no more SCF
 
-    k-mesh: null #de-specify the k-mesh from Si.yaml
+    k-mesh: null #de-specify the k-mesh from totalE.yaml
   
     k-path:
       dk: 0.05
@@ -64,23 +62,21 @@ Next, we list high-symmetry points in the Brillouin zone laying out a path along
         - [0, 0, 0, $\Gamma$]
         - [0.375, 0.75, 0.375, K]
 
-  checkpoint-out: null #de-specify the checkpoint file creation from Si.yaml
-
 Note that you can overwrite previously specified values when using **include**. The high symmetry points for many structures can be found easily online, such as this `course website <http://lampx.tugraz.at/~hadley/ss1/bzones/>`_ . Or you can use the more complete `Bilbao database <https://www.cryst.ehu.es/>`_ but you'll need to know the point group of your crystal. 
 
-Then you can calculate the band structure along the k-point path with
+Then you can calculate the band structure along the k-point path (writing ``bandstruct.h5`` by default) with
 
 .. code-block:: bash
 
-   (qimpy) $ python -m qimpy.dft -i kpoints.yaml -o kpoints.out
+   (qimpy) $ python -m qimpy.dft -i bandstruct.yaml -o bandstruct.out
 
-and if you investigate the electron fillings using :code:`h5dump -g electrons/fillings kpoints.h5` then you can see that half of the bands are filled completely, while the other half are completely empty, in line with what is expected for a semiconductor. 
+and if you investigate the electron fillings using :code:`h5dump -g electrons/fillings bandstruct.h5` then you can see that half of the bands are filled completely, while the other half are completely empty, in line with what is expected for a semiconductor. 
 
 And to generate the band structure plot, run 
 
 .. code-block:: bash
 
-   (qimpy) $ python -m qimpy.interfaces.bandstructure -c kpoints.h5 -o Si_bandstructure.png
+   (qimpy) $ python -m qimpy.interfaces.bandstructure -c bandstruct.h5 -o Si_bandstructure.png
 
 which should produce 
 

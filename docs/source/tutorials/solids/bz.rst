@@ -40,10 +40,8 @@ Here's an example input file for silicon, which you may save as ``Si.yaml``.
     electrons:
       k-mesh:
         size: [8, 8, 8]
-     
-    checkpoint: Si.h5
 
-Run the above input file using 4 mpi processes as follows: 
+Run the above input file using 4 mpi processes (writing the checkpoint to ``Si.h5`` by default) as follows: 
 
 .. code-block:: yaml
 
@@ -81,7 +79,7 @@ to
 
     size: [${nk}, ${nk}, ${nk}]
     
-In addition, change the line ``checkpoint: Si.h5`` to ``checkpoint: Si-$nk.h5``. Then create the following bash script and save it as ``run.sh``: 
+In addition, add ``checkpoint: Si-$nk.h5`` so each calculation writes to a separate checkpoint file instead of overwriting ``Si.h5``. Then create the following bash script and save it as ``run.sh``: 
 
 .. code-block:: yaml
 
