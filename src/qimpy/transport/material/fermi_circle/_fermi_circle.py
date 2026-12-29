@@ -10,7 +10,7 @@ from qimpy.mpi import ProcessGrid
 from qimpy.profiler import stopwatch
 from qimpy.io import CheckpointPath, CheckpointContext, InvalidInputException
 from ...advect import limiter
-from .. import Material, fermi
+from .. import BaseContactor, Material, TimeDependent, eval_at, fermi
 from ._scattering_ee import ScatteringEE
 
 
@@ -343,19 +343,26 @@ class FermiCircle(Material):
         raise RuntimeError("Failed to converge T, mu, ex, ey to match E, n, jx, jy")
 
 
-class Contactor:
-    rho_contact: torch.Tensor  #: Cached constant contact distribution
+class Contactor(BaseContactor):
+    fc: FermiCircle  #: Corresponding FermiCircle instance
+    dmu: TimeDependent[float]  #: Constant or time-dependent chemical potential shift
 
-    def __init__(self, fc: FermiCircle, n: torch.Tensor, *, dmu: float = 0.0) -> None:
+    def __init__(
+        self, fc: FermiCircle, n: torch.Tensor, *, dmu: TimeDependent[float] = 0.0
+    ) -> None:
         """Return contact distribution function for chemical potential shift `dmu`."""
+        self.fc = fc
+        self.dmu = dmu
         self.rho_contact = torch.empty((len(n), fc.rho0.numel()), device=rc.device)
-        if fc.n_r == 1:
-            self.rho_contact[:] = dmu / fc.vF  # include DOS factor for k_r integral
-        else:
-            self.rho_contact[:] = fermi(fc.E[:, 0], dmu, fc.T) - fc.fermi0
+        self.init_cache(dmu)
 
-    def __call__(self, t):
-        return self.rho_contact
+    def _update(self, t: float) -> None:
+        dmu_t = eval_at(self.dmu, t)
+        fc = self.fc
+        if fc.n_r == 1:
+            self.rho_contact.fill_(dmu_t / fc.vF)  # include DOS factor for k_r integral
+        else:
+            self.rho_contact[:] = fermi(fc.E[:, 0], dmu_t, fc.T) - fc.fermi0
 
 
 class Reflector:

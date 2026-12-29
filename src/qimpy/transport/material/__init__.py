@@ -1,5 +1,15 @@
-__all__ = ["Material", "bose", "fermi", "FermiCircle", "fermi_circle", "ab_initio"]
+__all__ = [
+    "Material",
+    "BaseContactor",
+    "TimeDependent",
+    "eval_at",
+    "bose",
+    "fermi",
+    "FermiCircle",
+    "fermi_circle",
+    "ab_initio",
+]
 
-from ._material import Material, bose, fermi
+from ._material import Material, BaseContactor, TimeDependent, eval_at, bose, fermi
 from . import fermi_circle, ab_initio
 from .fermi_circle import FermiCircle

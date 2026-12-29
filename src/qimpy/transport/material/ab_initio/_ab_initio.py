@@ -16,7 +16,7 @@ from qimpy.io import (
     CheckpointContext,
 )
 from qimpy.mpi import ProcessGrid
-from .. import Material, fermi
+from .. import BaseContactor, Material, TimeDependent, eval_at, fermi
 from . import PackedHermitian, RelaxationTime, Lindblad, Light, PulseB, EMField
 
 
@@ -420,31 +420,51 @@ class AbInitio(Material):
         return [i for i, name in enumerate(self.observable_names) if name == "n"]
 
 
-class Contactor:
-    """Contact with fixed chemical potential and magnetic field."""
+class Contactor(BaseContactor):
+    """Contact with fixed or time-dependent chemical potential and magnetic field."""
 
     ab_initio: AbInitio  #: Corresponding AbInitio instance
-    rho0_S: torch.Tensor  #: Contact distribution fixed in Schrodinger picture
+    dmu: TimeDependent[float]
+    Bfield: TimeDependent[Sequence[float]]
 
     def __init__(
         self,
         ab_initio: AbInitio,
         n: torch.Tensor,
         *,
-        dmu: float = 0.0,
-        Bfield: Sequence[float] = (0.0, 0.0, 0.0),
+        dmu: TimeDependent[float] = 0.0,
+        Bfield: TimeDependent[Sequence[float]] = (0.0, 0.0, 0.0),
     ) -> None:
         self.ab_initio = ab_initio
-        # Zeroth order Hamiltonian including constant ext field:
-        H0 = torch.diag_embed(ab_initio.E) + ab_initio.zeemanH(
-            torch.tensor([Bfield]).to(rc.device)
-        )
-        self.rho0_S, _, _ = ab_initio.rho_fermi(H0, ab_initio.mu + dmu)
+        self.dmu = dmu
+        self.Bfield = Bfield
+        self._has_dynamic_B = callable(Bfield)
+        if not self._has_dynamic_B:
+            assert not callable(Bfield)
+            H0 = torch.diag_embed(ab_initio.E) + ab_initio.zeemanH(
+                torch.as_tensor(Bfield, device=rc.device).reshape(1, -1)
+            )
+            self._E0, self._V0 = torch.linalg.eigh(H0)
+        self.init_cache(dmu, Bfield)
+
+    def _update(self, t: float) -> None:
+        ab_initio = self.ab_initio
+        dmu_t = eval_at(self.dmu, t)
+        if self._has_dynamic_B:
+            B_t = eval_at(self.Bfield, t)
+            H0 = torch.diag_embed(ab_initio.E) + ab_initio.zeemanH(
+                torch.as_tensor(B_t, device=rc.device).reshape(1, -1)
+            )
+            E, V = torch.linalg.eigh(H0)
+        else:
+            E, V = self._E0, self._V0
+        f = fermi(E, ab_initio.mu + dmu_t, ab_initio.T)
+        self.rho_contact = torch.einsum("...ab, ...b, ...cb -> ...ac", V, f, V.conj())
 
     def __call__(self, t: float) -> torch.Tensor:
         """Return interaction-picture contact distribution at time `t`."""
+        rho0_S = self._get_cached(t)
         ab_initio = self.ab_initio
         ph = ab_initio.packed_hermitian
         phase = ab_initio.schrodingerV(t)
-        rho0_I = ph.pack(ph.unpack(self.rho0_S) * phase.conj())
-        return torch.flatten(rho0_I)
+        return torch.flatten(ph.pack(rho0_S * phase.conj()))

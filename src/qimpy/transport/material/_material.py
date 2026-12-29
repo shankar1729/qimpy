@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Callable
+from typing import Callable, TypeAlias, TypeVar
 from abc import abstractmethod
 
 import torch
@@ -136,3 +136,39 @@ def fermi(E, mu, T):
 
 def bose(omegaPh, T):
     return 1 / torch.expm1(omegaPh / T)
+
+
+ParamType = TypeVar("ParamType")
+TimeDependent: TypeAlias = ParamType | Callable[[float], ParamType]
+
+
+def eval_at(param: TimeDependent[ParamType], t: float) -> ParamType:
+    """Evaluate a parameter that may be constant or a function of time `t`."""
+    return param(t) if callable(param) else param
+
+
+class BaseContactor:
+    """Cache constant or memoized time-dependent contact distributions."""
+
+    rho_contact: torch.Tensor
+    _is_constant: bool
+    _t_cached: float
+
+    def init_cache(self, *params: object) -> None:
+        """Initialize cached contact state from constant or callable parameters."""
+        self._is_constant = not any(callable(p) for p in params)
+        self._update(0.0)
+        self._t_cached = 0.0
+
+    def _update(self, t: float) -> None:
+        raise NotImplementedError
+
+    def _get_cached(self, t: float) -> torch.Tensor:
+        if not self._is_constant and t != self._t_cached:
+            self._update(t)
+            self._t_cached = t
+        return self.rho_contact
+
+    def __call__(self, t: float) -> torch.Tensor:
+        """Return contact distribution at time `t`."""
+        return self._get_cached(t)

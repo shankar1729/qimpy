@@ -171,6 +171,97 @@ def test_fermi_liquid_model() -> None:
             assert np.isclose(r_nr1, r_fwd.item(), rtol=2e-3)
 
 
+def test_time_dependent_contactor() -> None:
+    """Verify callable dmu support and per-t memoization across Contactor implementations."""
+    n_hat = torch.tensor([[1.0, 0.0], [0.0, 1.0]], device=rc.device)
+    for n_r in [1, 4]:
+        fc = get_fermi_circle(n_r=n_r)
+        calls = 0
+
+        def dmu_fn(t: float) -> float:
+            nonlocal calls
+            calls += 1
+            return 0.02 + 0.01 * t
+
+        c_dyn = fc.get_contactor(n_hat, dmu=dmu_fn)
+        assert calls == 1  # evaluated once at t=0 during init
+        for t in [0.0, 0.5, 0.5, 1.7]:
+            c_ref = fc.get_contactor(n_hat, dmu=0.02 + 0.01 * t)(t)
+            assert torch.allclose(c_dyn(t), c_ref, atol=1e-14, rtol=0)
+        # Re-evaluating at t=0.0 and repeating t=0.5 should only invoke dmu_fn twice more (0.5 and 1.7):
+        assert calls == 3
+
+    # Also verify SingleBand callable contactors (dmu, dT, Eeff):
+    from qimpy.transport.material.single_band import SingleBand
+
+    sb = SingleBand(
+        lattice=dict(vectors=[[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 10.0]]),
+        kmesh=[8, 8, 1],
+        m=1.0,
+        mu=0.5,
+        T=0.2,
+        process_grid=ProcessGrid("rk", (1, 1)),
+    )
+
+    def dmu_sb(t: float) -> float:
+        return 0.05 * t
+
+    def dT_sb(t: float) -> float:
+        return 0.02 * np.sin(t)
+
+    def Eeff_sb(t: float) -> float:
+        return 0.1 * t
+
+    c_sb = sb.get_contactor(n_hat, dmu=dmu_sb, dT=dT_sb, Eeff=Eeff_sb)
+    for t in [0.3, 1.1]:
+        c_sb_ref = sb.get_contactor(n_hat, dmu=dmu_sb(t), dT=dT_sb(t), Eeff=Eeff_sb(t))(
+            t
+        )
+        assert torch.allclose(c_sb(t), c_sb_ref, atol=1e-14, rtol=0)
+
+    # Also verify AbInitio Contactor for constant-B / dynamic-B and dynamic dmu:
+    from types import SimpleNamespace
+    from qimpy.transport.material.ab_initio import PackedHermitian
+    from qimpy.transport.material.ab_initio._ab_initio import (
+        Contactor as AbInitioContactor,
+    )
+
+    nk, nb = 4, 2
+    E_ab = torch.linspace(-0.2, 0.2, nk * nb, device=rc.device).reshape(nk, nb)
+    S_ab = torch.zeros((nk, 3, nb, nb), dtype=torch.complex128, device=rc.device)
+    S_ab[:, 2, 0, 0] = 0.5
+    S_ab[:, 2, 1, 1] = -0.5
+
+    class MockAbInitio(SimpleNamespace):
+        def zeemanH(self, B: torch.Tensor) -> torch.Tensor:
+            return torch.einsum("...i, kiab -> ...kab", B.to(torch.complex128), self.S)
+
+        def schrodingerV(self, t: float) -> torch.Tensor:
+            phase = torch.exp((-1j * t) * self.E)
+            return torch.einsum("ka, kb -> kab", phase, phase.conj())
+
+    ab = MockAbInitio(
+        E=E_ab,
+        S=S_ab,
+        mu=0.05,
+        T=0.1,
+        packed_hermitian=PackedHermitian(nb),
+    )
+
+    def dmu_ab(t: float) -> float:
+        return 0.03 * t
+
+    def B_dyn(t: float) -> tuple[float, float, float]:
+        return (0.0, 0.0, 0.2 * np.cos(t))
+
+    for B_arg in [(0.0, 0.0, 0.15), B_dyn]:
+        c_ab = AbInitioContactor(ab, n_hat[:1], dmu=dmu_ab, Bfield=B_arg)
+        for t in [0.4, 1.2]:
+            B_val = B_arg(t) if callable(B_arg) else B_arg
+            c_ab_ref = AbInitioContactor(ab, n_hat[:1], dmu=dmu_ab(t), Bfield=B_val)(t)
+            assert torch.allclose(c_ab(t), c_ab_ref, atol=1e-14, rtol=0)
+
+
 def check_conservation(
     name: str, value_dot: torch.Tensor, tol: float, check_max: bool = True
 ) -> None:

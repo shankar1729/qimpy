@@ -48,10 +48,10 @@ geometry:
       dmu: -0.05
 
 time_evolution:
-  t_max: 400.0
-  dt_save: 100.0
+  t_max: 5000.1
+  dt_save: 50.0
   dt_probe: 1.0
-  n_collate: 4
+  n_collate: 10
 
 checkpoint: null
-checkpoint_out: results/frame{:04d}.h5
+checkpoint_out: results/frame{:06d}.h5

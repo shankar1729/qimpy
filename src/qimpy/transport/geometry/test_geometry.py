@@ -383,6 +383,52 @@ def test_geometry_rho_checkpoint(tmp_path: Path, mesh_kwargs: dict) -> None:
             )
 
 
+def test_time_dependent_wire() -> None:
+    """Verify 1D wire response with linearly ramped contacts against retarded analytics."""
+    Lx = 2.0
+    h = 0.025
+    Nx = int(np.round(Lx / h))
+    vF = 1.2
+    slope = 0.02
+    transport = Transport(
+        fermi_circle=dict(kF=1.5, vF=vF, n_theta=22),
+        geometry=dict(
+            contacts=dict(
+                source=dict(dmu=lambda t: slope * t),
+                drain=dict(dmu=lambda t: -slope * t),
+            ),
+            mesh=dict(line=dict(L=Lx, N=Nx)),
+        ),
+        time_evolution=dict(t_max=4.01, dt_probe=1.0, dt_save=1.0, n_collate=10),
+    )
+    transport.run()
+
+    geometry = transport.geometry
+    mesh = geometry.mesh
+    cell_div = mesh.cell_division
+    cells_mine = mesh.cells[cell_div.i_start : cell_div.i_stop, :-1]
+    x = rc.from_np(mesh.vertices[cells_mine, 0].mean(axis=1))
+    v_x = geometry.material.transport_velocity[:, 0]
+    v_x = v_x[v_x > 0]
+    prefactor = (slope / vF) * geometry.material.wk[0].item()
+
+    for t, probe_flux in zip(geometry.stash_probe.t, geometry.stash_probe.flux):
+        I_obs = probe_flux[..., 0].abs().mean().item()
+        I_ref = (prefactor * v_x * (t + (t - Lx / v_x).clamp(min=0.0))).sum().item()
+        assert abs(probe_flux[..., 0].sum().item()) < 1.0e-12
+        assert np.isclose(I_obs, I_ref, rtol=2.0e-2)
+
+    n_cells = len(mesh.cells)
+    for t, observables in zip(geometry.stash.t, geometry.stash.observables):
+        n = observables[..., 0].to(rc.device)
+        n_ref = prefactor * (
+            (t - x[None] / v_x[:, None]).clamp(min=0.0).sum(dim=0)
+            - (t - (Lx - x[None]) / v_x[:, None]).clamp(min=0.0).sum(dim=0)
+        )
+        n_mae = globalreduce.sum((n - n_ref).abs(), geometry.group).item() / n_cells
+        assert n_mae < (slope * max(t, 1.0)) * 0.02
+
+
 def main():
     log_config()
     pytest.main([__file__, "-vs"])

@@ -10,7 +10,7 @@ from qimpy import rc, log
 from qimpy.mpi import ProcessGrid
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.lattice import Lattice
-from .. import Material, fermi
+from .. import BaseContactor, Material, TimeDependent, eval_at, fermi
 from . import Scatter
 
 
@@ -193,29 +193,42 @@ class SingleBand(Material):
         return [0]
 
 
-class Contactor:
-    rho_contact: torch.Tensor  #: Cached constant contact distribution
+class Contactor(BaseContactor):
+    sb: SingleBand  #: Corresponding SingleBand instance
+    n_dot_v: torch.Tensor  #: Cached normal velocity projection (n_faces x nk_mine)
+    dmu: TimeDependent[float]
+    dT: TimeDependent[float]
+    Eeff: TimeDependent[float]
 
     def __init__(
         self,
         sb: SingleBand,
         n: torch.Tensor,
         *,
-        dmu: float = 0.0,
-        dT: float = 0.0,
-        Eeff: float = 0.0,
+        dmu: TimeDependent[float] = 0.0,
+        dT: TimeDependent[float] = 0.0,
+        Eeff: TimeDependent[float] = 0.0,
     ) -> None:
         """Return contact distribution function for specified chemical potential
         shift `dmu`, temperature shift `dT` and Fermi surface tilt parameterized
         by effective electric field `Eeff` along the normal direction `n`.
         (Eeff is the Lagrange multiplier corresponding to a drift velocity.)"""
-        self.rho_contact = fermi(
-            sb.E[:, 0] + Eeff * (n @ sb.transport_velocity.T), sb.mu + dmu, sb.T + dT
-        )
+        self.sb = sb
+        self.n_dot_v = n @ sb.transport_velocity.T
+        self.dmu = dmu
+        self.dT = dT
+        self.Eeff = Eeff
+        self.rho_contact = torch.empty_like(self.n_dot_v)
+        self.init_cache(dmu, dT, Eeff)
 
-    def __call__(self, t):
-        # TODO: add time dependence options
-        return self.rho_contact
+    def _update(self, t: float) -> None:
+        sb = self.sb
+        dmu_t = eval_at(self.dmu, t)
+        dT_t = eval_at(self.dT, t)
+        Eeff_t = eval_at(self.Eeff, t)
+        self.rho_contact[:] = fermi(
+            sb.E[:, 0] + Eeff_t * self.n_dot_v, sb.mu + dmu_t, sb.T + dT_t
+        )
 
 
 @dataclass
