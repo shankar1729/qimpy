@@ -24,15 +24,23 @@ class KernelIsolated(KernelCached):
     _real_cache: _RealData | None
     _m_fft_cache: OrderedDict[tuple[float, tuple[float, float, float]], _MFFTEntry]
 
-    def __init__(self, grid: Grid, *, k_size: Sequence[int] = (1, 1, 1)) -> None:
+    def __init__(
+        self,
+        grid: Grid,
+        *,
+        k_size: Sequence[int] = (1, 1, 1),
+        verbose: bool = True,
+    ) -> None:
         self.k_size = (int(k_size[0]), int(k_size[1]), int(k_size[2]))
         self._real_cache = None
         self._m_fft_cache = OrderedDict()
         super().__init__(grid)
         self._sync_cache()
-        log.info(
-            f"Constructing isolated kernel with range separation width {self._sigma_opt:.6}"
-        )
+        if verbose:
+            log.info(
+                "  Coulomb kernel: 0D Wigner-Seitz isolated"
+                f" (range-separation width {self._sigma_opt:.6})"
+            )
 
     def _on_lattice_update(self) -> None:
         lattice = self.grid.lattice
@@ -366,6 +374,7 @@ class KernelSpherical(KernelCached):
         *,
         k_size: Sequence[int] = (1, 1, 1),
         match_volume: bool = False,
+        verbose: bool = True,
     ) -> None:
         """Initialize truncated spherical Coulomb kernel."""
         super().__init__(grid)
@@ -385,7 +394,11 @@ class KernelSpherical(KernelCached):
             method = "from supercell volume"
         else:
             method = "from Wigner-Seitz cell"
-        log.info(f"Spherical truncated kernel with radius {self.radius:.5} ({method})")
+        if verbose:
+            log.info(
+                f"  Coulomb kernel: 0D spherical-truncated with radius {self.radius:.5}"
+                f" ({method})"
+            )
 
     @property
     def radius(self) -> float:
@@ -439,8 +452,10 @@ class EwaldIsolated:
 
     lattice: Lattice  #: Lattice associated with point charges
 
-    def __init__(self, lattice: Lattice) -> None:
+    def __init__(self, lattice: Lattice, *, verbose: bool = True) -> None:
         self.lattice = lattice
+        if verbose:
+            log.info("  Ewald: direct sum (0D isolated)")
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
         if (not len(positions)) or (not Z.any()):

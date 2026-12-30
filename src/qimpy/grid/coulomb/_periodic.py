@@ -14,8 +14,12 @@ from ._cached import KernelCached, screened_periodic_kernel
 class KernelPeriodic(KernelCached):
     """Coulomb interactions between fields in a periodic geometry."""
 
-    def __init__(self, grid: Grid, ion_width: float = 0.0) -> None:
+    def __init__(
+        self, grid: Grid, ion_width: float = 0.0, *, verbose: bool = True
+    ) -> None:
         super().__init__(grid, G0_correction=4 * np.pi * (-0.5 * (ion_width**2)))
+        if verbose:
+            log.info("  Coulomb kernel: 3D periodic")
 
     def _compute(
         self,
@@ -49,7 +53,7 @@ class EwaldPeriodic:
     iR: torch.Tensor  #: Ewald real-space mesh points
     iG: torch.Tensor  #: Ewald reciprocal-space mesh points
 
-    def __init__(self, lattice: Lattice, n_ions: int) -> None:
+    def __init__(self, lattice: Lattice, n_ions: int, *, verbose: bool = True) -> None:
         self.lattice = lattice
 
         # Determine optimum gaussian width for Ewald sums:
@@ -79,10 +83,11 @@ class EwaldPeriodic:
             include_margin=False,
             exclude_zero=True,
         )
-        log.info(
-            f"Ewald:  sigma: {self.sigma:f}"
-            f"  nR: {self.iR.shape[0]}  nG: {self.iG.shape[0]}"
-        )
+        if verbose:
+            log.info(
+                f"  Ewald:  sigma: {self.sigma:f}"
+                f"  nR: {self.iR.shape[0]}  nG: {self.iG.shape[0]}"
+            )
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
         if (not len(positions)) or (not Z.any()):

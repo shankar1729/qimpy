@@ -6,7 +6,7 @@ import math
 import numpy as np
 import torch
 
-from qimpy import rc
+from qimpy import log, rc
 from qimpy.grid import Embedder, FieldC, FieldG, FieldH, FieldR, FieldType, Grid
 from qimpy.lattice import Lattice
 from qimpy.math import special
@@ -70,9 +70,14 @@ class ExchangeKernel:
         self.radius = float(radius)
         self._v0_corr = 0.0
         self._v0_stress_corr = None
-        self.update_lattice_dependent()
+        omega_str = f", omega: {self.omega:g}" if self.omega else ""
+        log.info(
+            f"\nInitializing Exact-Exchange kernel"
+            f" (regularization: {self.regularization}{omega_str}, embed: {self.embed}):"
+        )
+        self.update_lattice_dependent(verbose=True)
 
-    def update_lattice_dependent(self) -> None:
+    def update_lattice_dependent(self, *, verbose: bool = False) -> None:
         """Rebuild embedding and kernel when lattice vectors change."""
         grid = self.grid
         lattice = grid.lattice
@@ -94,34 +99,40 @@ class ExchangeKernel:
                     )
 
         if self.embed and (n_periodic < 3):
-            self.embedder = Embedder(grid)
+            self.embedder = Embedder(grid, verbose=verbose, log_prefix="  ")
             grid_kernel = self.embedder.grid_large
         else:
             self.embedder = None
             grid_kernel = grid
 
+        # Truncated cases use spherical/isolated kernels regardless of n_periodic,
+        # whereas regularizations use periodic/truncated kernels matching n_periodic:
         if self.regularization == "spherical-truncated":
             self.kernel = KernelSpherical(
-                grid_kernel, k_size=self.k_size, match_volume=True
+                grid_kernel, k_size=self.k_size, match_volume=True, verbose=verbose
             )
         elif self.regularization == "wigner-seitz-truncated":
-            self.kernel = KernelIsolated(grid_kernel, k_size=self.k_size)
+            self.kernel = KernelIsolated(
+                grid_kernel, k_size=self.k_size, verbose=verbose
+            )
         elif n_periodic == 3:
-            self.kernel = KernelPeriodic(grid_kernel)
+            self.kernel = KernelPeriodic(grid_kernel, verbose=verbose)
         elif n_periodic == 2:
             i_dir = 3 - sum(i_periodic)
-            self.kernel = KernelSlab(grid_kernel, i_dir)
+            self.kernel = KernelSlab(grid_kernel, i_dir, verbose=verbose)
         elif n_periodic == 1:
             i_dir = i_periodic[0]
             if self.analytic and self.regularization == "none" and (not self.omega):
-                self.kernel = KernelCylindrical(grid_kernel, i_dir, self.radius)
+                self.kernel = KernelCylindrical(
+                    grid_kernel, i_dir, self.radius, verbose=verbose
+                )
             else:
-                self.kernel = KernelWire(grid_kernel, i_dir)
+                self.kernel = KernelWire(grid_kernel, i_dir, verbose=verbose)
         else:
             if self.analytic and (not self.omega):
-                self.kernel = KernelSpherical(grid_kernel, self.radius)
+                self.kernel = KernelSpherical(grid_kernel, self.radius, verbose=verbose)
             else:
-                self.kernel = KernelIsolated(grid_kernel)
+                self.kernel = KernelIsolated(grid_kernel, verbose=verbose)
 
         self._v0_corr = 0.0
         self._v0_stress_corr = None

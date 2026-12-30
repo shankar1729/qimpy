@@ -56,6 +56,7 @@ class Symmetries(TreeNode):
         axes: dict[str, tuple[np.ndarray, bool]] | None = None,
         tolerance: float = 1e-6,
         override: None | str | list | np.ndarray = None,
+        verbose: bool = True,
     ) -> None:
         """Determine space group from `lattice` and `ions`.
 
@@ -87,7 +88,8 @@ class Symmetries(TreeNode):
         self.lattice = lattice
         self.labeled_positions = labeled_positions
         self.tolerance = tolerance
-        log.info("\n--- Initializing Symmetries ---")
+        if verbose:
+            log.info("\n--- Initializing Symmetries ---")
         if isinstance(override, str):
             assert override == "identity"
             n_ions = (
@@ -98,7 +100,8 @@ class Symmetries(TreeNode):
             position_map = torch.arange(n_ions, dtype=torch.long, device=rc.device)[
                 None
             ]
-            log.info("Override: 1 space-group symmetry (identity)")
+            if verbose:
+                log.info("Override: 1 space-group symmetry (identity)")
         else:
             if checkpoint_in:
                 rot = checkpoint_in.read("rot")
@@ -106,7 +109,11 @@ class Symmetries(TreeNode):
                 position_map = checkpoint_in.read("position_map")
             else:
                 rot, trans, position_map = Symmetries.detect(
-                    lattice, labeled_positions, {} if axes is None else axes, tolerance
+                    lattice,
+                    labeled_positions,
+                    {} if axes is None else axes,
+                    tolerance,
+                    verbose=verbose,
                 )
 
             # Down-select to manual symmetries (if any):
@@ -117,7 +124,8 @@ class Symmetries(TreeNode):
                 rot_in = ops[:, :3, :]
                 trans_in = ops[:, 3, :]
                 sel = Symmetries.find(rot, trans, rot_in, trans_in, tolerance)
-                log.info(f"Override: {len(sel)} space-group symmetries")
+                if verbose:
+                    log.info(f"Override: {len(sel)} space-group symmetries")
                 rot = rot[sel]
                 trans = trans[sel]
                 position_map = position_map[sel]
@@ -128,11 +136,13 @@ class Symmetries(TreeNode):
         self.trans = trans
         self.position_map = position_map
         self.n_sym = self.rot.shape[0]
-        self.report()
+        if verbose:
+            self.report()
         if self.n_sym > 1:
             self.enforce(
                 lattice,
                 None if (labeled_positions is None) else labeled_positions.positions,
+                verbose=verbose,
             )
         self.i_id = Symmetries.find_identity(rot, trans, tolerance)
         self.i_inv = Symmetries.find_inversion(rot, tolerance)
@@ -151,6 +161,8 @@ class Symmetries(TreeNode):
         labeled_positions: LabeledPositions | None,
         axes: dict[str, tuple[np.ndarray, bool]],
         tolerance: float,
+        *,
+        verbose: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Detect space group: rotations, translations and mapping of ions."""
         # Point group:
@@ -158,8 +170,11 @@ class Symmetries(TreeNode):
             lattice.Rbasis, lattice.periodic, tolerance
         )
         n_point = lattice_sym.shape[0]
-        log.info(f"Found {n_point} point-group symmetries of the Bravais lattice")
-        lattice_sym = Symmetries.reduce_axes(lattice_sym, lattice, axes, tolerance)
+        if verbose:
+            log.info(f"Found {n_point} point-group symmetries of the Bravais lattice")
+        lattice_sym = Symmetries.reduce_axes(
+            lattice_sym, lattice, axes, tolerance, verbose=verbose
+        )
 
         # Space group:
         if labeled_positions is None:
@@ -173,7 +188,8 @@ class Symmetries(TreeNode):
             rot, trans, position_map = get_space_group(
                 lattice_sym, lattice, labeled_positions, tolerance
             )
-            log.info(f"Found {rot.shape[0]} space-group symmetries with basis")
+            if verbose:
+                log.info(f"Found {rot.shape[0]} space-group symmetries with basis")
 
         # Reduce by lattice center along non-periodic directions:
         i_truncated = [
@@ -185,9 +201,10 @@ class Symmetries(TreeNode):
             dcenter = _wrap(rot @ lattice.center + trans - lattice.center)
             sel = torch.where(dcenter[..., i_truncated].norm(dim=-1) < tolerance)[0]
             if len(sel) < rot.shape[0]:
-                log.info(
-                    f"Reduced to {len(sel)} space-group symmetries by lattice center"
-                )
+                if verbose:
+                    log.info(
+                        f"Reduced to {len(sel)} space-group symmetries by lattice center"
+                    )
                 rot = rot[sel]
                 trans = trans[sel]
                 position_map = position_map[sel]
@@ -199,6 +216,8 @@ class Symmetries(TreeNode):
         lattice: Lattice,
         axes: dict[str, tuple[np.ndarray, bool]],
         tolerance: float,
+        *,
+        verbose: bool = True,
     ) -> torch.Tensor:
         """Reduce lattice (point group) symmetries by any global `axes`."""
         sym_polar = (lattice.Rbasis @ lattice_sym) @ lattice.invRbasis
@@ -215,7 +234,10 @@ class Symmetries(TreeNode):
             lattice_sym = lattice_sym[sel]
             sym_polar = sym_polar[sel]
             det_sym = det_sym[sel]
-            log.info(f"Reduced to {len(sel)} point-group symmetries with {axis_name}")
+            if verbose:
+                log.info(
+                    f"Reduced to {len(sel)} point-group symmetries with {axis_name}"
+                )
         return lattice_sym
 
     def report(self) -> None:
@@ -227,9 +249,12 @@ class Symmetries(TreeNode):
             log.info(f"- [{rot_str}, {fmt(trans)}]")
         log.debug("Ion map:\n" + fmt(self.position_map))
 
-    def enforce(self, lattice: Lattice, positions: torch.Tensor | None) -> None:
+    def enforce(
+        self, lattice: Lattice, positions: torch.Tensor | None, *, verbose: bool = True
+    ) -> None:
         """Enforce symmetries exactly on lattice and ions."""
-        log.info("Enforcing symmetries:")
+        if verbose:
+            log.info("Enforcing symmetries:")
         i_truncated = [
             i_dim
             for i_dim, is_periodic in enumerate(lattice.periodic)
@@ -241,12 +266,17 @@ class Symmetries(TreeNode):
             center[i_truncated] += dcenter[:, i_truncated].mean(dim=0)
         else:
             center = None
-        lattice.update(self.symmetrize_lattice(lattice.Rbasis), center=center)
+        lattice.update(
+            self.symmetrize_lattice(lattice.Rbasis),
+            report_change=verbose,
+            center=center,
+        )
         if positions is not None:
             positions_sym = self.symmetrize_positions(positions)
             rms = (positions_sym - positions).square().mean().sqrt()
             positions[:] = positions_sym
-            log.info(f"RMS change in positions (fractional): {rms:e}")
+            if verbose:
+                log.info(f"RMS change in positions (fractional): {rms:e}")
 
     @staticmethod
     def find_identity(rot: torch.Tensor, trans: torch.Tensor, tolerance: float) -> int:

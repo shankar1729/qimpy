@@ -37,11 +37,14 @@ class IFFT(torch.autograd.Function):
         return None, fft(ctx.grid, grad_output, norm="backward")
 
 
-def init_grid_fft(self: grid.Grid) -> None:
+def init_grid_fft(
+    self: grid.Grid, *, verbose: bool = True, log_prefix: str = ""
+) -> None:
     """Initialize local or parallel FFTs for class Grid."""
     # Half-reciprocal space global dimensions (for rfft/irfft):
     self.shapeH = (self.shape[0], self.shape[1], 1 + self.shape[2] // 2)
-    log.info(f"real-fft shape: {self.shapeH}")
+    if verbose:
+        log.info(f"{log_prefix}real-fft shape: {self.shapeH}")
     # MPI division:
     self.split0 = TaskDivision(
         n_tot=self.shape[0], n_procs=self.n_procs, i_proc=self.i_proc
@@ -56,11 +59,11 @@ def init_grid_fft(self: grid.Grid) -> None:
     self.shapeR_mine = (self.split0.n_mine, self.shape[1], self.shape[2])
     self.shapeG_mine = (self.shape[0], self.shape[1], self.split2.n_mine)
     self.shapeH_mine = (self.shape[0], self.shape[1], self.split2H.n_mine)
-    if self.n_procs > 1:
-        log.info(f"split over {self.n_procs} processes:")
-        log.info(f"  local selected shape: {self.shapeR_mine}")
-        log.info(f"  local full-fft shape: {self.shapeG_mine}")
-        log.info(f"  local real-fft shape: {self.shapeH_mine}")
+    if verbose and (self.n_procs > 1):
+        log.info(f"{log_prefix}split over {self.n_procs} processes:")
+        log.info(f"{log_prefix}  local selected shape: {self.shapeR_mine}")
+        log.info(f"{log_prefix}  local full-fft shape: {self.shapeG_mine}")
+        log.info(f"{log_prefix}  local real-fft shape: {self.shapeH_mine}")
     # Create 1D grids for real and reciprocal spaces:
     # --- global versions first
     iv1D = tuple(torch.arange(s, device=rc.device) for s in self.shape)

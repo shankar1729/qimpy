@@ -119,14 +119,19 @@ class Coulomb(TreeNode):
 
     def initialize_kernels(self, fluid_mode: bool = False) -> None:
         """Resolve embedding mode and initialize Coulomb/Ewald kernels."""
-        if hasattr(self, "kernel") and (self.fluid_mode == bool(fluid_mode)):
-            return
+        first_init = not hasattr(self, "kernel")
         next_fluid_mode = bool(fluid_mode)
+        if (not first_init) and (self.fluid_mode == next_fluid_mode):
+            return
+        if first_init:
+            log.info("\n--- Initializing Coulomb ---")
+        else:
+            log.info("\nUpdating Coulomb for Fluid:")
         n_periodic = sum(1 for x in self.grid.lattice.periodic if x)
         if next_fluid_mode and (n_periodic < 3):
             if self._embed_arg is None:
                 log.info(
-                    "Auto-enabling Coulomb embedding for non-periodic fluid calculation"
+                    "  Auto-enabling Coulomb embedding for non-periodic fluid calculation"
                     f" (periodic kernel with embed_scale={self.embed_scale})."
                 )
                 self.embed = True
@@ -140,7 +145,7 @@ class Coulomb(TreeNode):
         else:
             self.embed = bool(self._embed_arg)
         self.fluid_mode = next_fluid_mode
-        self.update_lattice_dependent()
+        self.update_lattice_dependent(verbose=True)
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, variables: Sequence[str]
@@ -151,7 +156,7 @@ class Coulomb(TreeNode):
         attrs["analytic"] = self.analytic
         attrs["radius"] = self.radius
 
-    def update_lattice_dependent(self) -> None:
+    def update_lattice_dependent(self, *, verbose: bool = False) -> None:
         """Update all members due to change of lattice vectors."""
         # Determine ionic width from maximum grid spacing
         grid = self.grid
@@ -163,13 +168,16 @@ class Coulomb(TreeNode):
                 .item()
             )
             self.ion_width = 2.2 * h_max  # Best balance from test_nyquist()
-            log.info(f"Ionic width for embedding / fluids: {self.ion_width:f}")
+            if verbose and (self.embed or self.fluid_mode):
+                log.info(f"  Ionic width for embedding / fluids: {self.ion_width:f}")
 
         # Initialize embedder, if required:
         i_periodic = [i for (i, x) in enumerate(lattice.periodic) if x]
         n_periodic = len(i_periodic)
         if self.embed and (n_periodic < 3):  # embedding is identity for 3D-periodic
-            self.embedder = Embedder(self.grid, scale=self.embed_scale)
+            self.embedder = Embedder(
+                self.grid, scale=self.embed_scale, verbose=verbose, log_prefix="  "
+            )
             grid_kernel = self.embedder.grid_large  # grid used by actual kernel
         else:
             self.embedder = None
@@ -177,8 +185,12 @@ class Coulomb(TreeNode):
 
         # For simplicity, just recreate kernel and ewald with new lattice:
         if (n_periodic == 3) or (self.embedder is not None and self.fluid_mode):
-            kernel_periodic = KernelPeriodic(grid_kernel, self.ion_width)
-            ewald_periodic = EwaldPeriodic(grid_kernel.lattice, self.n_ions)
+            kernel_periodic = KernelPeriodic(
+                grid_kernel, self.ion_width, verbose=verbose
+            )
+            ewald_periodic = EwaldPeriodic(
+                grid_kernel.lattice, self.n_ions, verbose=verbose
+            )
             self.kernel = kernel_periodic
             self.ewald = (
                 ewald_periodic
@@ -187,24 +199,24 @@ class Coulomb(TreeNode):
             )
         elif n_periodic == 2:
             i_dir = 3 - sum(i_periodic)  # only truncated direction
-            self.kernel = KernelSlab(grid_kernel, i_dir)
-            self.ewald = EwaldSlab(lattice, i_dir)
+            self.kernel = KernelSlab(grid_kernel, i_dir, verbose=verbose)
+            self.ewald = EwaldSlab(lattice, i_dir, verbose=verbose)
         elif n_periodic == 1:
             i_dir = i_periodic[0]  # only periodic direction
             kernel: KernelCylindrical | KernelWire = (
-                KernelCylindrical(grid_kernel, i_dir, self.radius)
+                KernelCylindrical(grid_kernel, i_dir, self.radius, verbose=verbose)
                 if self.analytic
-                else KernelWire(grid_kernel, i_dir)
+                else KernelWire(grid_kernel, i_dir, verbose=verbose)
             )
             self.kernel = kernel
-            self.ewald = EwaldWire(lattice, i_dir, kernel.rho0)
+            self.ewald = EwaldWire(lattice, i_dir, kernel.rho0, verbose=verbose)
         else:
             self.kernel = (
-                KernelSpherical(grid_kernel, self.radius)
+                KernelSpherical(grid_kernel, self.radius, verbose=verbose)
                 if self.analytic
-                else KernelIsolated(grid_kernel)
+                else KernelIsolated(grid_kernel, verbose=verbose)
             )
-            self.ewald = EwaldIsolated(lattice)
+            self.ewald = EwaldIsolated(lattice, verbose=verbose)
 
         # Keep unwrapped kernel for embedded fluid solver and wrap DFT kernel:
         self.kernel_fluid = self.kernel

@@ -34,7 +34,7 @@ class LA12(TreeNode):
         nc: float | None = None,
         sigma: float | None = None,
         solvent: str = "",
-        log_init: bool = True,
+        verbose: bool = True,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
         """Initialize LA12 isodensity cavity variant.
@@ -50,7 +50,7 @@ class LA12(TreeNode):
         set_component_properties(
             solvent, self._get_params(), dict(nc=nc, sigma=sigma), self
         )
-        if log_init:
+        if verbose:
             log.info(
                 f"  Variant: LA12 (electrostatic only)  nc: {self.nc:g}"
                 f"  sigma: {self.sigma:g}"

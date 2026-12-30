@@ -20,9 +20,10 @@ class KernelWire(KernelCached):
     rho0: float  #: Reference radius used in the log-divergent part of the kernel
     _sigma: float  #: Range-separation width for numerical long-range table
 
-    def __init__(self, grid: Grid, i_dir: int) -> None:
+    def __init__(self, grid: Grid, i_dir: int, *, verbose: bool = True) -> None:
         self.i_dir = i_dir
         self.rho0 = 1.0
+        self._verbose = verbose
         super().__init__(grid)
         self._sync_cache()
 
@@ -36,9 +37,11 @@ class KernelWire(KernelCached):
         R_norm_perp = lattice.Rbasis[:, perp_dirs].norm(dim=0)
         Gnyq = np.pi * (grid_shape_perp / R_norm_perp).min().item()
         self._sigma = float(np.sqrt(ws.in_radius(i_dir) / Gnyq))
-        log.info(
-            f"Constructing wire kernel with range separation width {self._sigma:.6}"
-        )
+        if self._verbose:
+            log.info(
+                f"  Coulomb kernel: 1D wire along axis {i_dir}"
+                f" (range-separation width {self._sigma:.6})"
+            )
 
     def _compute(
         self,
@@ -220,7 +223,9 @@ class KernelCylindrical(KernelCached):
     i_dir: int  #: Periodic direction (cylinder axis)
     _radius_override: float  #: Explicit radius if non-zero
 
-    def __init__(self, grid: Grid, i_dir: int, radius: float = 0.0) -> None:
+    def __init__(
+        self, grid: Grid, i_dir: int, radius: float = 0.0, *, verbose: bool = True
+    ) -> None:
         self.i_dir = i_dir
         self._radius_override = float(radius)
         super().__init__(grid)
@@ -235,9 +240,11 @@ class KernelCylindrical(KernelCached):
         else:
             method = "from Wigner-Seitz cell"
         self._sync_cache()
-        log.info(
-            f"Cylindrical truncated kernel with radius {self.radius:.5} ({method})"
-        )
+        if verbose:
+            log.info(
+                f"  Coulomb kernel: 1D cylindrical-truncated along axis {i_dir}"
+                f" with radius {self.radius:.5} ({method})"
+            )
 
     @property
     def radius(self) -> float:
@@ -366,7 +373,14 @@ class EwaldWire:
     rho_max: float  #: Maximum transverse separation supported by lookup table
     _cbar: _Cbar
 
-    def __init__(self, lattice: Lattice, i_dir: int, rho0: float = 1.0) -> None:
+    def __init__(
+        self,
+        lattice: Lattice,
+        i_dir: int,
+        rho0: float = 1.0,
+        *,
+        verbose: bool = True,
+    ) -> None:
         self.lattice = lattice
         self.i_dir = i_dir
         self.rho0 = rho0
@@ -395,10 +409,11 @@ class EwaldWire:
             rho0=rho0,
             compute_deriv_k=lattice.compute_stress,
         )
-        log.info(
-            f"Ewald:  sigma: {self.sigma:f}"
-            f"  nR: {self.iR.shape[0]}  nG: {self.n_recip + 1}"
-        )
+        if verbose:
+            log.info(
+                f"  Ewald:  sigma: {self.sigma:f}"
+                f"  nR: {self.iR.shape[0]}  nG: {self.n_recip + 1}"
+            )
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
         if (not len(positions)) or (not Z.any()):

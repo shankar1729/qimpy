@@ -24,7 +24,14 @@ class Embedder:
     expand_mat: DistributedSparseMatrix  #: Small -> large grid transformation matrix
     shrink_mat: DistributedSparseMatrix  #: Large -> small grid transformation matrix
 
-    def __init__(self, grid_small: Grid, *, scale: int = 2) -> None:
+    def __init__(
+        self,
+        grid_small: Grid,
+        *,
+        scale: int = 2,
+        verbose: bool = True,
+        log_prefix: str = "",
+    ) -> None:
         """Initialize embedding operator.
 
         Parameters
@@ -43,12 +50,23 @@ class Embedder:
             Rbasis=lattice_small.Rbasis * rc.from_np(dim_scale),
             periodic=lattice_small.periodic,
             compute_stress=lattice_small.compute_stress,
+            verbose=False,
         )
+        scale_str = tuple(int(s) for s in dim_scale)
+        if verbose:
+            log.info(
+                f"{log_prefix}Initializing embedded grid"
+                f" (scale: {scale_str}, volume: {lattice_large.volume:g}):"
+            )
         grid_large = Grid(
             lattice=lattice_large,
-            symmetries=Symmetries(lattice=lattice_large, override="identity"),
-            shape=tuple(dim_scale * grid_small.shape),
+            symmetries=Symmetries(
+                lattice=lattice_large, override="identity", verbose=False
+            ),
+            shape=tuple(int(s) for s in dim_scale * grid_small.shape),
             group=grid_small.group,
+            verbose=verbose,
+            log_prefix=f"{log_prefix}  ",
         )
         self.grid_small = grid_small
         self.grid_large = grid_large
@@ -61,10 +79,15 @@ class Embedder:
         iv_center = torch.round(lattice_center * shape_small).to(torch.int)
         r_center = lattice_small.Rbasis @ (iv_center / shape_small)
         self.r_center = r_center.detach()
-        log.info("Integer grid location selected as the embedding center:")
-        log.info("\tGrid: {:6} {:6} {:6}".format(*iv_center.tolist()))
-        log.info("\tLattice: {:6.3f} {:6.3f} {:6.3f}".format(*lattice_center.tolist()))
-        log.info("\tCartesian: {:6.3f} {:6.3f} {:6.3f}".format(*r_center.tolist()))
+        if verbose:
+            iv_tup = tuple(iv_center.tolist())
+            lat_tup = tuple(lattice_center.tolist())
+            cart_tup = tuple(r_center.tolist())
+            log.info(
+                f"{log_prefix}  embedding center: grid {iv_tup}"
+                f"  lattice ({lat_tup[0]:.3f}, {lat_tup[1]:.3f}, {lat_tup[2]:.3f})"
+                f"  cartesian ({cart_tup[0]:.3f}, {cart_tup[1]:.3f}, {cart_tup[2]:.3f})"
+            )
 
         # Map each point in large grid (viewed in its WS cell) to small grid:
         iv_large = grid_large.get_mesh("R", mine=False).reshape(-1, 3)

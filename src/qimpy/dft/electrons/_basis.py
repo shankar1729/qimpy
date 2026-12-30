@@ -178,6 +178,7 @@ class Basis(TreeNode):
                 symmetries=symmetries,
                 group=None,  # Never parallel
                 ke_cutoff_wavefunction=self.ke_cutoff,
+                log_prefix="  ",
             )
 
         # Initialize or read indices, along with process-grid-dependent padding:

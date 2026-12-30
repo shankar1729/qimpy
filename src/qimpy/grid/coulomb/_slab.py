@@ -15,11 +15,16 @@ class KernelSlab(KernelCached):
 
     i_dir: int  #: Truncated direction (zero-based indexing)
 
-    def __init__(self, grid: Grid, i_dir: int) -> None:
+    def __init__(self, grid: Grid, i_dir: int, *, verbose: bool = True) -> None:
         """Initialize truncated coulomb calculation."""
         self.i_dir = i_dir
         super().__init__(grid)
         self._sync_cache()
+        if verbose:
+            log.info(
+                f"  Coulomb kernel: 2D slab-truncated along axis {i_dir}"
+                f" (half-thickness {self.radius:g} a0)"
+            )
 
     @property
     def radius(self) -> float:
@@ -170,7 +175,7 @@ class EwaldSlab:
     iR: torch.Tensor  #: Ewald real-space mesh points
     iG: torch.Tensor  #: Ewald reciprocal-space mesh points
 
-    def __init__(self, lattice: Lattice, i_dir: int) -> None:
+    def __init__(self, lattice: Lattice, i_dir: int, *, verbose: bool = True) -> None:
         self.lattice = lattice
         self.i_dir = i_dir
         self.area = lattice.volume / lattice.Rbasis[:, i_dir].norm().item()
@@ -198,10 +203,11 @@ class EwaldSlab:
             include_margin=False,
             exclude_zero=True,
         )
-        log.info(
-            f"Ewald:  sigma: {self.sigma:f}"
-            f"  nR: {self.iR.shape[0]}  nG: {self.iG.shape[0]}"
-        )
+        if verbose:
+            log.info(
+                f"  Ewald:  sigma: {self.sigma:f}"
+                f"  nR: {self.iR.shape[0]}  nG: {self.iG.shape[0]}"
+            )
 
     def __call__(self, positions: torch.Tensor, Z: torch.Tensor) -> torch.Tensor:
         if (not len(positions)) or (not Z.any()):

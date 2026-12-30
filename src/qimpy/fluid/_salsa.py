@@ -225,7 +225,7 @@ class SaLSA(LinearSolve[FieldH]):
             math.sqrt(self.epsilon_0 / self.kappa_sq) if self.kappa_sq else None
         )
         self._solvent_sites = solvent_sites[solvent]
-        self._cavity = variants.LA12(nc=self.nc, sigma=self.sigma, log_init=False)
+        self._cavity = variants.LA12(nc=self.nc, sigma=self.sigma, verbose=False)
         log.info(
             f"Model: SaLSA  solvent: {solvent!r} ({len(self._solvent_sites)} sites)"
             f"  T: {format_T(self.T)}"

@@ -50,6 +50,7 @@ class Lattice(TreeNode):
         move_scale: TensorCompatible = (1.0, 1.0, 1.0),
         periodic: tuple[bool, bool, bool] = (True, True, True),
         center: TensorCompatible = (0.0, 0.0, 0.0),
+        verbose: bool = True,
         save: Mapping[str, str | Sequence[str]] | str | None = None,
     ) -> None:
         """Initialize from lattice vectors or lengths and angles.
@@ -157,7 +158,8 @@ class Lattice(TreeNode):
             when active).
         """
         super().__init__(save=save)
-        log.info("\n--- Initializing Lattice ---")
+        if verbose:
+            log.info("\n--- Initializing Lattice ---")
 
         # Get unscaled lattice vectors:
         check_only_one_specified(system=system, vectors=vectors, Rbasis=Rbasis)
@@ -190,7 +192,8 @@ class Lattice(TreeNode):
 
         # Compute dependent quantities:
         self.update(self.Rbasis, report_change=False)
-        self.report(report_grad=False)
+        if verbose:
+            self.report(report_grad=False)
         self.requires_grad_(False, clear=True)  # initialize gradient
         if stress is not None:
             self.grad = self.volume * stress

@@ -51,6 +51,8 @@ class Grid(TreeNode):
         ke_cutoff_wavefunction: float | None = None,
         ke_cutoff: float | None = None,
         shape: Sequence[int | None] = None,
+        verbose: bool = True,
+        log_prefix: str = "",
     ) -> None:
         """Create local or distributed grid for `lattice`.
 
@@ -126,13 +128,17 @@ class Grid(TreeNode):
             # corresponding spacing between reciprocal lattice planes (2pi/R).
             # Therefore shape_min >= 2 * Gmax / (2pi/R)
             shape_min = (lattice.Rbasis.norm(dim=0) * (Gmax / np.pi)).tolist()
-            log.info(
-                f"minimum shape for ke-cutoff: ({shape_min[0]:.2f},"
-                f" {shape_min[1]:.2f}, {shape_min[2]:.2f})"
-            )
+            if verbose:
+                log.info(
+                    f"{log_prefix}minimum shape for ke-cutoff: ({shape_min[0]:.2f},"
+                    f" {shape_min[1]:.2f}, {shape_min[2]:.2f})"
+                )
             # Align to multiple of 4 for FFT efficiency:
             shape_min = 4 * np.ceil(np.array(shape_min) / 4).astype(int)
-            log.info(f"minimum multiple-of-4 shape: {tuple(shape_min.tolist())}")
+            if verbose:
+                log.info(
+                    f"{log_prefix}minimum multiple-of-4 shape: {tuple(shape_min.tolist())}"
+                )
 
         if shape is not None:
             self.shape = tuple(shape)
@@ -146,9 +152,10 @@ class Grid(TreeNode):
                     "At least one of ke-cutoff-wavefunction, "
                     "ke-cutoff or shape must be specified"
                 )
-            self.shape = tuple(symmetries.get_grid_shape(shape_min).tolist())
-        log.info(f"selected shape: {self.shape}")
-        init_grid_fft(self)
+            self.shape = tuple(int(s) for s in symmetries.get_grid_shape(shape_min))
+        if verbose:
+            log.info(f"{log_prefix}selected shape: {self.shape}")
+        init_grid_fft(self, verbose=verbose, log_prefix=log_prefix)
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, variables: Sequence[str]
