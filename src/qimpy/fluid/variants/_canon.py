@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import torch
 
-from qimpy import Energy, TreeNode, rc
+from qimpy import Energy, TreeNode, log, rc
 from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.io import CheckpointPath, InvalidInputException
 from .._cavity import CavityFields
@@ -125,6 +125,17 @@ class CANON(TreeNode):
         self._shape_ion = None
         self._rho_tilde = None
         self._kernels = None
+        sigma_c_str = f"{self._sigma_bar_c0:g}" + (
+            f" / {self._sigma_bar_c1:g} (ion)" if (self.ion_spacing > 0.0) else ""
+        )
+        log.info(
+            f"  Variant: CANON  eta_w_diel: {self.eta_w_diel:g} a0"
+            f"  R_vdw: {self.R_vdw:g} a0  phi_cavity: {self.phi_cavity:g} Eh"
+            f"  cavity_tension: {self.cavity_tension:g} Eh/a0^2"
+            f"  cavity_pressure: {self.cavity_pressure:g} Eh/a0^3"
+            f"  ion_spacing: {self.ion_spacing:g} a0  sigma_c: {sigma_c_str}"
+            f"  zero_nyquist: {self.zero_nyquist}"
+        )
 
     @staticmethod
     @cache

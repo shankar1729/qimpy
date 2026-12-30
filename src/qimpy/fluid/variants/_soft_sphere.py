@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 
 import qimpy
-from qimpy import Energy, TreeNode, rc
+from qimpy import Energy, TreeNode, log, rc
 from qimpy.grid import FieldR, Grid
 from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from qimpy.io._unit import UnitOrFloat
@@ -123,6 +123,16 @@ class SoftSphere(TreeNode):
         self._shape_ion = None
         self._cache = None
         self._grad_cache = None
+        radii_str = f"  radii_overrides: {self.radii}" if self.radii else ""
+        mode_str = "Linear" if linear else "NESS"
+        log.info(
+            f"  Variant: SoftSphere ({mode_str})  sigma: {self.sigma:g} a0"
+            f"  cavity_scale: {self.cavity_scale:g}"
+            f"  cavity_tension: {self.cavity_tension:g} Eh/a0^2"
+            f"  cavity_pressure: {self.cavity_pressure:g} Eh/a0^3"
+            f"  ion_spacing: {self.ion_spacing:g} a0"
+            f"  zero_nyquist: {self.zero_nyquist}{radii_str}"
+        )
 
     @staticmethod
     @cache

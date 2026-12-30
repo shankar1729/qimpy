@@ -5,7 +5,7 @@ from typing import Any, Protocol
 import torch
 
 import qimpy
-from qimpy import TreeNode, Energy, rc
+from qimpy import TreeNode, Energy, log, rc
 from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, Grid, FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
@@ -110,6 +110,18 @@ class Fluid(TreeNode):
                 kwargs["ions"] = ions
             return kwargs
 
+        cp_model = checkpoint_in.member("model")
+        if (
+            (linear is not None)
+            or (nonlinear is not None)
+            or (salsa is not None)
+            or (
+                cp_model
+                and cp_model.attrs.get("variant_name") not in (None, "", "null")
+            )
+        ):
+            log.info("\n--- Initializing Fluid ---")
+
         ChildOptions = TreeNode.ChildOptions
         self.add_child_one_of(
             "model",
@@ -121,7 +133,6 @@ class Fluid(TreeNode):
             have_default=True,
         )
         self.enabled = not isinstance(self.model, Null)
-        cp_model = checkpoint_in.member("model")
         self._cp_phi = (
             checkpoint_in
             if (
@@ -163,8 +174,12 @@ class Fluid(TreeNode):
         """Bind fluid model to embedded grid once `Coulomb` kernels are ready."""
         if not self.enabled:
             return
-        self.embedder = self.coulomb.embedder if self.coulomb.fluid_mode else None
-        grid_fluid = self.grid if (self.embedder is None) else self.embedder.grid_large
+        new_embedder = self.coulomb.embedder if self.coulomb.fluid_mode else None
+        grid_fluid = self.grid if (new_embedder is None) else new_embedder.grid_large
+        if (new_embedder is not self.embedder) and (new_embedder is not None):
+            shape_str = tuple(int(s) for s in grid_fluid.shape)
+            log.info(f"  Embedded fluid grid shape: {shape_str}")
+        self.embedder = new_embedder
         if grid_fluid is not self.model.grid:
             self.model.set_grid(grid_fluid)
         if self._cp_phi:

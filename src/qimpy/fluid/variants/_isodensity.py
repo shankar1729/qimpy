@@ -7,7 +7,7 @@ from typing import Literal, NamedTuple
 import torch
 import numpy as np
 
-from qimpy import TreeNode, Energy, rc
+from qimpy import TreeNode, Energy, log, rc
 from qimpy.io import CheckpointPath, InvalidInputException, Unit
 from qimpy.grid import FieldR
 from .._cavity import CavityFields
@@ -34,6 +34,7 @@ class LA12(TreeNode):
         nc: float | None = None,
         sigma: float | None = None,
         solvent: str = "",
+        log_init: bool = True,
         checkpoint_in: CheckpointPath = CheckpointPath(),
     ):
         """Initialize LA12 isodensity cavity variant.
@@ -49,6 +50,11 @@ class LA12(TreeNode):
         set_component_properties(
             solvent, self._get_params(), dict(nc=nc, sigma=sigma), self
         )
+        if log_init:
+            log.info(
+                f"  Variant: LA12 (electrostatic only)  nc: {self.nc:g}"
+                f"  sigma: {self.sigma:g}"
+            )
 
     @staticmethod
     @cache
@@ -147,6 +153,11 @@ class GLSSA13(TreeNode):
             self,
         )
         self.zero_nyquist = bool(zero_nyquist)
+        log.info(
+            f"  Variant: {type(self).__name__}  nc: {self.nc:g}  sigma: {self.sigma:g}"
+            f"  cavity_tension: {self.cavity_tension:g} Eh/a0^2"
+            f"  zero_nyquist: {self.zero_nyquist}"
+        )
 
     @staticmethod
     @cache
@@ -328,6 +339,13 @@ class SCCS(TreeNode):
         self.rho_delta = float(rho_delta)
         self.zero_nyquist = bool(zero_nyquist)
         self.epsilon_0 = float(epsilon_0)
+        log.info(
+            f"  Variant: SCCS ({self.parameterization})  rho_min: {self.rho_min:g}"
+            f"  rho_max: {self.rho_max:g}  rho_delta: {self.rho_delta:g}"
+            f"  cavity_tension: {self.cavity_tension:g} Eh/a0^2"
+            f"  cavity_pressure: {self.cavity_pressure:g} Eh/a0^3"
+            f"  zero_nyquist: {self.zero_nyquist}"
+        )
 
     @staticmethod
     @cache

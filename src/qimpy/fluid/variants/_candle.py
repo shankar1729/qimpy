@@ -8,12 +8,13 @@ from typing import NamedTuple
 
 import torch
 
-from qimpy import Energy, TreeNode, rc
+from qimpy import Energy, TreeNode, log, rc
 from qimpy.grid import FieldH, FieldR, Grid
 from qimpy.io import CheckpointPath
 from .._cavity import CavityFields
 from .._solvent_properties import (
     DEFAULT_TEMPERATURE,
+    format_T,
     get_cavitation_properties,
     set_component_properties,
 )
@@ -136,6 +137,18 @@ class CANDLE(TreeNode):
         self.zero_nyquist = zero_nyquist
         self.sigma_vdw = _compute_sigma_vdw(self.Z_tot, self.R_vdw, self.nc)
         self._kernels = None
+        log.info(
+            f"  Variant: CANDLE  nc: {self.nc:g}  sigma: {self.sigma:g}"
+            f"  eta_w_diel: {self.eta_w_diel:g} a0  p_cavity: {self.p_cavity:g}"
+            f"  Z_tot: {self.Z_tot:g}  sqrt_c6_eff: {self.sqrt_c6_eff:g}"
+            f"  sigma_vdw: {self.sigma_vdw:g} a0"
+        )
+        log.info(
+            f"    Cavitation (WDA): N_bulk: {self.N_bulk:g} a0^-3"
+            f"  R_vdw: {self.R_vdw:g} a0  P_vap: {self.P_vap:g} Eh/a0^3"
+            f"  sigma_bulk: {self.sigma_bulk:g} Eh/a0^2  T: {format_T(self.T)}"
+            f"  zero_nyquist: {self.zero_nyquist}"
+        )
 
     @staticmethod
     @cache

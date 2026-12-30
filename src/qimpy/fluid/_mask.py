@@ -7,7 +7,7 @@ from typing import NamedTuple, Protocol
 
 import torch
 
-from qimpy import TreeNode
+from qimpy import TreeNode, log
 from qimpy.io import CheckpointPath
 from qimpy.grid import Embedder, FieldR, Grid
 
@@ -86,6 +86,13 @@ class SlabMask(TreeNode):
         self.stop_ion = None if (stop_ion is None) else float(stop_ion)
         self.sigma = float(sigma)
         self._cache = None
+        if (self.start is not None) or (self.start_ion is not None):
+            parts = [f"axis: {self.axis}", f"sigma: {self.sigma:g} a0"]
+            if self.start is not None:
+                parts.append(f"range: [{self.start:g}, {self.stop:g}]")
+            if self.start_ion is not None:
+                parts.append(f"ion_range: [{self.start_ion:g}, {self.stop_ion:g}]")
+            log.info("  CavityMask: slab  " + "  ".join(parts))
 
     def _compute_slab_mask(
         self,
@@ -225,6 +232,7 @@ class CavityMask(TreeNode):
                 self.add_child("mask", type(custom), custom, checkpoint_in, "custom")
             else:
                 self.mask = custom
+                log.info(f"  CavityMask: custom ({type(custom).__name__})")
             self.enabled = True
             return
 

@@ -80,6 +80,7 @@ def init_variant(
             parent.add_child("variant", type(custom), custom, checkpoint_in, "custom")
         else:
             setattr(parent, "variant", custom)
+            log.info(f"  Variant: custom ({type(custom).__name__})")
         return
     parent.add_child_one_of("variant", checkpoint_in, *options, have_default=True)
 

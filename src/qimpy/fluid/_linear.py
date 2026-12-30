@@ -25,7 +25,9 @@ from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
     FluidIon,
     calc_kappa_sq,
+    format_T,
     get_dielectric_properties,
+    log_electrolyte,
     resolve_ions,
     set_component_properties,
 )
@@ -130,6 +132,15 @@ class Linear(LinearSolve[FieldH]):
         self.kappa_sq = calc_kappa_sq(self.ions, self.T)
         self.screening_length = (
             math.sqrt(self.epsilon_0 / self.kappa_sq) if self.kappa_sq else None
+        )
+        log.info(
+            f"Model: Linear  solvent: {solvent!r}  T: {format_T(self.T)}"
+            f"  epsilon_0: {self.epsilon_0:g}"
+        )
+        log_electrolyte(self.ions, self.screening_length, mode="linear Debye")
+        log.info(
+            f"  Solver: linear  threshold: {self.threshold:g}"
+            f"  n_iterations: {self.n_iterations}  zero_nyquist: {zero_nyquist}"
         )
         init_variant(
             self,

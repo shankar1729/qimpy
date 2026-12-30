@@ -5,6 +5,7 @@ import json
 import math
 from typing import Any, NamedTuple
 
+from qimpy import log
 from qimpy.io import Unit, InvalidInputException
 from qimpy.io._unit import UnitOrFloat
 
@@ -288,6 +289,34 @@ def resolve_ions(
 def calc_kappa_sq(ions: Sequence[FluidIon], T: float) -> float:
     """Return bulk Debye screening factor ``4*pi * sum(N_i * Z_i**2) / T`` [a0^-2]."""
     return (4.0 * math.pi / T) * sum(ion.concentration * (ion.Z**2) for ion in ions)
+
+
+def format_T(T: float) -> str:
+    """Format fluid temperature in Hartree and Kelvin."""
+    return f"{T:g} Eh ({T / Unit.MAP['K']:.1f} K)"
+
+
+def log_electrolyte(
+    ions: Sequence[FluidIon],
+    screening_length: float | None,
+    *,
+    mode: str = "linear Debye",
+) -> None:
+    """Log electrolyte screening parameters and resolved ion species."""
+    if not ions:
+        log.info("  Electrolyte: none")
+        return
+    molar = Unit.MAP["M"]
+    ion_desc = ", ".join(
+        f"{ion.name} (Z={ion.Z:+.3g}, {ion.concentration / molar:g} M,"
+        f" Rhs={ion.Rhs:g} a0)"
+        for ion in ions
+    )
+    assert screening_length is not None
+    log.info(
+        f"  Electrolyte: {mode}  screening_length: {screening_length:g} a0"
+        f"  ions: {ion_desc}"
+    )
 
 
 class FluidSite(NamedTuple):

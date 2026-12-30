@@ -36,10 +36,12 @@ from ._solvent_properties import (
     FluidIon,
     FluidSite,
     calc_kappa_sq,
+    format_T,
     get_cavitation_properties,
     get_dielectric_properties,
     get_ion_sites,
     get_solvent_sites,
+    log_electrolyte,
     resolve_ions,
     set_component_properties,
 )
@@ -223,7 +225,26 @@ class SaLSA(LinearSolve[FieldH]):
             math.sqrt(self.epsilon_0 / self.kappa_sq) if self.kappa_sq else None
         )
         self._solvent_sites = solvent_sites[solvent]
-        self._cavity = variants.LA12(nc=self.nc, sigma=self.sigma)
+        self._cavity = variants.LA12(nc=self.nc, sigma=self.sigma, log_init=False)
+        log.info(
+            f"Model: SaLSA  solvent: {solvent!r} ({len(self._solvent_sites)} sites)"
+            f"  T: {format_T(self.T)}"
+        )
+        log.info(
+            f"  Susceptibility: l_max: {self.l_max}  epsilon_0: {self.epsilon_0:g}"
+            f"  epsilon_inf: {self.epsilon_inf:g}  vdw_scale: {self.vdw_scale:g}"
+        )
+        log.info(
+            f"  Cavity / Cavitation: nc: {self.nc:g}  sigma: {self.sigma:g}"
+            f"  N_bulk: {self.N_bulk:g} a0^-3  R_vdw: {self.R_vdw:g} a0"
+            f"  P_vap: {self.P_vap:g} Eh/a0^3  sigma_bulk: {self.sigma_bulk:g} Eh/a0^2"
+        )
+        log_electrolyte(self.ions, self.screening_length, mode="linear Debye")
+        log.info(
+            f"  Solver: linear  threshold: {self.threshold:g}"
+            f"  n_iterations: {self.n_iterations}"
+            f"  zero_nyquist: {self.zero_nyquist}"
+        )
         self._Gmax_radial = -1.0
         self.energy = Energy(name="Afluid")
         self._phi_loaded = False

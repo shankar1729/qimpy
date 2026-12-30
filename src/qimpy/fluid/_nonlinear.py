@@ -19,7 +19,9 @@ from ._solvent_properties import (
     DEFAULT_TEMPERATURE,
     FluidIon,
     calc_kappa_sq,
+    format_T,
     get_dielectric_properties,
+    log_electrolyte,
     resolve_ions,
     set_component_properties,
 )
@@ -199,6 +201,23 @@ class Nonlinear(Minimize[FieldH]):
             T=self.T,
             eps_bulk=self.epsilon_0,
             ions=self.ions,
+        )
+        diel_mode = (
+            "linear" if self._linear_dielectric else "nonlinear (rotational saturation)"
+        )
+        ion_mode = "linear Debye" if self._linear_screening else "steric nonlinear"
+        log.info(f"Model: Nonlinear  solvent: {solvent!r}  T: {format_T(self.T)}")
+        log.info(
+            f"  Dielectric: {diel_mode}  epsilon_0: {self.epsilon_0:g}"
+            f"  epsilon_inf: {self.epsilon_inf:g}  p_mol: {self.p_mol:g} e*a0"
+            f"  N_bulk: {self.N_bulk:g} a0^-3"
+        )
+        log_electrolyte(self.ions, self.screening_length, mode=ion_mode)
+        log.info(
+            f"  Solver: {self.method}  energy_threshold: {self.energy_threshold:g}"
+            f"  grad_threshold: {float(grad_threshold):g}"
+            f"  n_iterations: {self.n_iterations}"
+            f"  zero_nyquist: {self.zero_nyquist}"
         )
 
         init_variant(
