@@ -1,34 +1,37 @@
-"""Warm up `torch.compile` kernels on a single process and persist cache artifacts.
+"""Warm up `torch.compile` kernels and persist portable cache artifacts.
 
 Run as:
     python -m qimpy.compile.warm_cache [--scope dft,fluid[,transport|all]] [-o PATH]
 
-For GPU jobs on a cluster, run with a single process on a GPU node
-so that compiled artifacts match the target GPU architecture.
-For example, using SLURM:
+Runs across all visible local GPUs (or splits tasks across MPI ranks).
+For example, on a 4-GPU node using SLURM (keeping all GPUs visible for NCCL):
 
-    srun -n 1 -G 1 python -m qimpy.compile.warm_cache
+    srun -n 4 -G 4 python -m qimpy.compile.warm_cache
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from functools import partial
 import os
 from pathlib import Path
 import tempfile
 import time
 from typing import Callable, Iterator
 
+from mpi4py import MPI
 import torch
 
 from qimpy import rc
 from . import (
     compile as qimpy_compile,
+    export_cache_bytes,
     get_cache_path,
     get_compile_mode,
     get_default_cache_path,
     is_torch_compile,
-    save_cache,
+    merge_cache_blobs,
     update_compile,
+    write_cache_blob,
 )
 
 _ALL_SCOPES = ("dft", "fluid", "transport")
@@ -57,20 +60,15 @@ def _isolated_inductor_env() -> Iterator[None]:
                 os.environ["TRITON_CACHE_DIR"] = prev_triton
 
 
-def _init_single_process() -> None:
-    """Configure `rc.device` and compiler backend on a single process without c10d."""
-    if rc.n_procs > 1:
-        raise RuntimeError(
-            "warm_cache must run on a single process (1 MPI rank); "
-            f"got {rc.n_procs} processes."
-        )
-    if torch.accelerator.is_available():
-        torch.accelerator.set_device_index(0)
-        rc.device = torch.device(0)
-        rc.use_accelerator = True
-    else:
+def _select_device(gpu_id: int | None) -> None:
+    """Configure `rc.device` and compiler backend without `torch.distributed`."""
+    if gpu_id is None:
         rc.device = rc.cpu
         rc.use_accelerator = False
+    else:
+        torch.accelerator.set_device_index(gpu_id)
+        rc.device = torch.device(gpu_id)
+        rc.use_accelerator = True
     update_compile(rc.device, rc.use_accelerator)
 
 
@@ -131,9 +129,9 @@ def _make_xc_task(
 
 def _dft_tasks(device: torch.device) -> list[tuple[str, Callable[[], int]]]:
     """Return `(label, runner)` tasks for all internal LDA, GGA, and MGGA XC functionals."""
-    from functools import partial
     from qimpy.dft.electrons.xc import gga, lda, mgga
 
+    # Unpack internal functionals by Jacob's rung and variant:
     specs: list[tuple[str, Callable[[], object]]] = [
         ("DFT XC: lda.ke_tf", lda.ke_tf),
         ("DFT XC: lda.x_slater", lda.x_slater),
@@ -171,6 +169,7 @@ def _fluid_tasks(device: torch.device) -> list[tuple[str, Callable[[], int]]]:
 
     flags = ((False, False), (True, False), (True, True), (False, True))
 
+    # Nonlinear dielectric response kernel across gradient/cavity-derivative combinations:
     def _run_dielectric() -> int:
         h2o = get_dielectric_properties()["H2O"]
         T = 298.0 * Unit.MAP["K"]
@@ -188,6 +187,7 @@ def _fluid_tasks(device: torch.device) -> list[tuple[str, Callable[[], int]]]:
             dielectric.apply(s, Dphi, need_dphi=need_deriv, need_shape=need_shape)
         return len(flags)
 
+    # Nonlinear steric ionic screening kernel across potential/cavity-derivative flags:
     def _run_screening() -> int:
         T = 298.0 * Unit.MAP["K"]
         screening = _ScreeningLookup(
@@ -216,6 +216,7 @@ def _transport_tasks(device: torch.device) -> list[tuple[str, Callable[[], int]]
     from qimpy.transport.advect import Advect
     from qimpy.transport.geometry._geometry import _face_limiter
 
+    # Finite-volume face reconstruction limiter kernel:
     def _run_face_limiter() -> int:
         compiled_limiter = qimpy_compile(_face_limiter)
         n_cells, n_sel, n_faces, n_nbr, n_kbb = 16, 8, 3, 4, 2
@@ -228,6 +229,7 @@ def _transport_tasks(device: torch.device) -> list[tuple[str, Callable[[], int]]
         compiled_limiter(rho_sel, rho, neighbors, recon, 0.0)
         return 1
 
+    # 1D-along-axis advection operator used by EMField:
     def _run_advect() -> int:
         advect = qimpy_compile(Advect(cent_diff_deriv=False))
         flux = torch.rand((2, 2, 3, 2, 2, 8), dtype=torch.double, device=device)
@@ -244,18 +246,34 @@ def _transport_tasks(device: torch.device) -> list[tuple[str, Callable[[], int]]
 
 
 def _run_tasks(
-    tasks: list[tuple[str, Callable[[], int]]], *, verbose: bool = True
+    tasks: list[tuple[str, Callable[[], int]]],
+    *,
+    verbose: bool = True,
+    prefix: str = "",
+    atomic_lines: bool = False,
+    reset_dynamo: bool = False,
 ) -> int:
     """Execute warm-up tasks sequentially, optionally printing `(x/N)` progress."""
     n_calls = 0
     n_tasks = len(tasks)
     for idx, (label, runner) in enumerate(tasks, 1):
-        if verbose:
-            print(f"  ({idx}/{n_tasks}) {label}...", end="", flush=True)
+        # Clear in-memory Dynamo guards between tasks to avoid hitting recompile_limit
+        # across shared wrapper classes while keeping disk/artifact caches intact:
+        if reset_dynamo and idx > 1 and is_torch_compile():
+            torch._dynamo.reset()
+        if verbose and not atomic_lines:
+            print(f"  {prefix}({idx}/{n_tasks}) {label}...", end="", flush=True)
         t0 = time.perf_counter()
         n_calls += runner()
+        dt = time.perf_counter() - t0
         if verbose:
-            print(f" {time.perf_counter() - t0:.2f}s", flush=True)
+            if atomic_lines:
+                print(
+                    f"  {prefix}({idx}/{n_tasks}) {label}... {dt:.2f}s",
+                    flush=True,
+                )
+            else:
+                print(f" {dt:.2f}s", flush=True)
     return n_calls
 
 
@@ -299,31 +317,9 @@ def parse_scopes(raw_scopes: list[str] | None) -> list[str]:
     return selected or list(_DEFAULT_SCOPES)
 
 
-def warm_cache(
-    scopes: list[str], output_path: Path | None = None
-) -> tuple[Path, int, int]:
-    """Compile kernels for `scopes` and save portable cache artifacts to `output_path`."""
-    _init_single_process()
-    if not is_torch_compile():
-        raise RuntimeError(
-            f"torch.compile is disabled (mode={get_compile_mode()!r}). "
-            "Run on a supported GPU/toolchain or set QIMPY_COMPILE_MODE=default."
-        )
-
-    target = (
-        output_path.expanduser()
-        if output_path is not None
-        else (
-            get_cache_path(rc.device, rc.use_accelerator)
-            or get_default_cache_path(rc.device, rc.use_accelerator)
-        )
-    )
-    print(
-        f"Warming torch.compile cache on device={rc.device} "
-        f"(mode={get_compile_mode()!r}, scopes={','.join(scopes)})...",
-        flush=True,
-    )
-
+def _build_scope_tasks(
+    scopes: list[str], device: torch.device
+) -> list[tuple[str, Callable[[], int]]]:
     task_builders = {
         "dft": _dft_tasks,
         "fluid": _fluid_tasks,
@@ -331,19 +327,115 @@ def warm_cache(
     }
     tasks: list[tuple[str, Callable[[], int]]] = []
     for scope in scopes:
-        tasks.extend(task_builders[scope](rc.device))
+        tasks.extend(task_builders[scope](device))
+    return tasks
 
-    t_total = time.perf_counter()
-    with _isolated_inductor_env():
-        _run_tasks(tasks, verbose=True)
-        n_bytes, n_artifacts = save_cache(target)
-    total_elapsed = time.perf_counter() - t_total
-    print(
-        f"Saved {n_artifacts} artifacts ({n_bytes / 1e6:.2f} MB) "
-        f"to {target} in {total_elapsed:.2f}s.",
-        flush=True,
-    )
-    return target, n_bytes, n_artifacts
+
+def warm_cache(
+    scopes: list[str], output_path: Path | None = None
+) -> tuple[Path, int, int]:
+    """Compile kernels for `scopes` across MPI ranks/GPUs and save merged cache."""
+    # Assign local GPUs and intra-GPU MPI slices across ranks:
+    comm = rc.comm
+    comm_node = comm.Split_type(MPI.COMM_TYPE_SHARED)
+    comm_gpu: MPI.Comm | None = None
+    try:
+        i_node = comm_node.Get_rank()
+        n_node = comm_node.Get_size()
+        has_accel = torch.accelerator.is_available()
+        n_gpus = torch.accelerator.device_count() if has_accel else 0
+
+        if not has_accel:
+            assignments = [(None, comm.rank, comm.size)]
+        elif n_node >= n_gpus:
+            gpu_id = i_node % n_gpus
+            comm_gpu = comm.Split(color=gpu_id, key=comm.rank)
+            assignments = [(gpu_id, comm_gpu.Get_rank(), comm_gpu.Get_size())]
+        else:
+            assignments = [(g, 0, 1) for g in range(i_node, n_gpus, n_node)]
+
+        # Validate torch.compile availability and resolve output path:
+        _select_device(assignments[0][0])
+        if not is_torch_compile():
+            raise RuntimeError(
+                f"torch.compile is disabled (mode={get_compile_mode()!r}). "
+                "Run on a supported GPU/toolchain or set QIMPY_COMPILE_MODE=default."
+            )
+
+        target = (
+            output_path.expanduser()
+            if output_path is not None
+            else (
+                get_cache_path(rc.device, rc.use_accelerator)
+                or get_default_cache_path(rc.device, rc.use_accelerator)
+            )
+        )
+        if comm.rank == 0:
+            gpu_info = f"{n_gpus} GPU(s)/node" if has_accel else "CPU"
+            print(
+                f"Warming torch.compile cache across {comm.size} rank(s) on "
+                f"{gpu_info} (mode={get_compile_mode()!r}, "
+                f"scopes={','.join(scopes)})...",
+                flush=True,
+            )
+
+        # Compile assigned kernels in isolated scratch dirs and export per-rank blobs:
+        try:
+            from torch.compiler._cache import CacheArtifactManager
+
+            fresh_cache = CacheArtifactManager.with_fresh_cache()
+        except ImportError:
+            fresh_cache = nullcontext()
+
+        t_total = time.perf_counter()
+        with _isolated_inductor_env(), fresh_cache:
+            torch.compiler.reset()
+            for gpu_id, sub_rank, sub_size in assignments:
+                _select_device(gpu_id)
+                tasks = _build_scope_tasks(scopes, rc.device)[sub_rank::sub_size]
+                if comm.size > 1:
+                    prefix = f"[rank {comm.rank}/{comm.size} {rc.device}] "
+                elif len(assignments) > 1:
+                    prefix = f"[{rc.device}] "
+                else:
+                    prefix = ""
+                _run_tasks(
+                    tasks,
+                    verbose=True,
+                    prefix=prefix,
+                    atomic_lines=(comm.size > 1),
+                    reset_dynamo=True,
+                )
+            local_blob, local_count = export_cache_bytes()
+
+        # Gather, deduplicate, and write the merged cache blob from rank 0:
+        if comm.size == 1:
+            n_bytes, n_artifacts = len(local_blob), local_count
+            if local_blob:
+                write_cache_blob(target, local_blob)
+        else:
+            blobs = comm.gather(local_blob, root=0)
+            if comm.rank == 0:
+                merged_blob, n_artifacts = merge_cache_blobs(blobs or [])
+                n_bytes = len(merged_blob)
+                if merged_blob:
+                    write_cache_blob(target, merged_blob)
+            else:
+                n_bytes, n_artifacts = 0, 0
+            n_bytes, n_artifacts = comm.bcast((n_bytes, n_artifacts), root=0)
+
+        total_elapsed = time.perf_counter() - t_total
+        if comm.rank == 0:
+            print(
+                f"Saved {n_artifacts} artifacts ({n_bytes / 1e6:.2f} MB) "
+                f"to {target} in {total_elapsed:.2f}s.",
+                flush=True,
+            )
+        return target, n_bytes, n_artifacts
+    finally:
+        if comm_gpu is not None:
+            comm_gpu.Free()
+        comm_node.Free()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -365,7 +457,10 @@ def main(argv: list[str] | None = None) -> None:
         "--output",
         type=Path,
         default=None,
-        help="Output path for the cache blob (default: QIMPY_COMPILE_CACHE or ~/.cache/qimpy/...).",
+        help=(
+            "Output path for the cache blob "
+            "(default: QIMPY_COMPILE_CACHE or ~/.cache/qimpy/...)."
+        ),
     )
     args = parser.parse_args(argv)
     scopes = parse_scopes(args.scope)

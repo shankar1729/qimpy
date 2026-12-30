@@ -1,5 +1,7 @@
 """Portable `torch.compile` artifact cache management across MPI jobs."""
 
+from collections import defaultdict
+from collections.abc import Sequence
 import importlib.metadata
 import os
 from pathlib import Path
@@ -14,11 +16,14 @@ from qimpy.pre_init import __version__, log
 from ._backend import get_compile_mode, is_torch_compile
 
 __all__ = (
+    "export_cache_bytes",
     "get_cache_path",
     "get_cache_tag",
     "get_default_cache_path",
     "load_cache",
+    "merge_cache_blobs",
     "save_cache",
+    "write_cache_blob",
 )
 
 _DISABLED_CACHE_VALUES = {"", "0", "false", "none", "off"}
@@ -114,6 +119,7 @@ def load_cache(
     if cache_path is None:
         return False
 
+    # Read persisted cache once on rank 0 and broadcast bytes over MPI:
     t0 = time.perf_counter()
     data: bytes | None = None
     if comm.rank == 0 and cache_path.is_file():
@@ -160,22 +166,61 @@ def load_cache(
     return True
 
 
-def save_cache(path: Path) -> tuple[int, int]:
-    """Serialize current session's `torch.compile` artifacts atomically to `path`.
-
-    Returns `(num_bytes, num_artifacts)`. Writes via a same-directory temporary file
-    and `os.replace` so shared filesystems do not require file locks.
-    """
+def export_cache_bytes() -> tuple[bytes, int]:
+    """Serialize current session's `torch.compile` artifacts into `(bytes, count)`."""
     if not hasattr(torch.compiler, "save_cache_artifacts"):
         raise RuntimeError(
             "torch.compiler.save_cache_artifacts requires PyTorch >= 2.7."
         )
     saved = torch.compiler.save_cache_artifacts()
     if saved is None:
-        return 0, 0
+        return b"", 0
     data, info = saved
     n_artifacts = sum(len(keys) for keys in info.artifacts.values())
+    return data, n_artifacts
 
+
+def merge_cache_blobs(blobs: Sequence[bytes]) -> tuple[bytes, int]:
+    """Merge multiple `torch.compile` cache blobs, deduplicating by `(type, key)`."""
+    non_empty = [blob for blob in blobs if blob]
+    if not non_empty:
+        return b"", 0
+
+    from torch.compiler._cache import (
+        CacheArtifact,
+        CacheArtifactManager,
+        _serialize_single_cache,
+    )
+    from torch.utils._appending_byte_serializer import AppendingByteSerializer
+
+    # Deserialize and deduplicate artifacts across blobs by `(artifact_type, key)`:
+    merged: dict[str, list[CacheArtifact]] = defaultdict(list)
+    seen_keys: set[tuple[str, str]] = set()
+    for blob in non_empty:
+        artifacts = CacheArtifactManager.deserialize(blob)
+        if artifacts is None:
+            raise RuntimeError("Failed to deserialize cache blob during merge.")
+        for artifact_type, items in artifacts.items():
+            for artifact in items:
+                key = (artifact_type, artifact.key)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    merged[artifact_type].append(artifact)
+
+    # Re-serialize deduplicated artifact groups into a single portable blob:
+    if not merged:
+        return b"", 0
+    serializer: AppendingByteSerializer[tuple[str, list[CacheArtifact]]] = (
+        AppendingByteSerializer(serialize_fn=_serialize_single_cache)
+    )
+    serializer.extend(merged.items())
+    n_artifacts = sum(len(items) for items in merged.values())
+    return serializer.to_bytes(), n_artifacts
+
+
+def write_cache_blob(path: Path, data: bytes) -> None:
+    """Atomically write cache blob `data` to `path` via temp file + `os.replace`."""
+    # Write to same-directory temp file first so rename replaces atomically:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_name = tempfile.mkstemp(
         dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
@@ -189,4 +234,16 @@ def save_cache(path: Path) -> tuple[int, int]:
         if os.path.exists(tmp_name):
             os.remove(tmp_name)
         raise
+
+
+def save_cache(path: Path) -> tuple[int, int]:
+    """Serialize current session's `torch.compile` artifacts atomically to `path`.
+
+    Returns `(num_bytes, num_artifacts)`. Writes via a same-directory temporary file
+    and `os.replace` so shared filesystems do not require file locks.
+    """
+    data, n_artifacts = export_cache_bytes()
+    if not data:
+        return 0, 0
+    write_cache_blob(path, data)
     return len(data), n_artifacts
