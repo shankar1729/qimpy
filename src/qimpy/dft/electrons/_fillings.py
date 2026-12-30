@@ -38,7 +38,8 @@ class Fillings(TreeNode):
     sigma: float | None  #: Gaussian width (:math:`2k_BT` for Fermi)
     mu: float  #: Electron chemical potential
     mu_constrain: bool  #: Whether to constrain chemical potential
-    charge_step_max: float  #: Maximum electron-count change per step in fixed-mu mode
+    charge_step_max: float  #: Max fractional change of `n_electrons` per step
+    _n_step_max: float  #: Effective per-step electron-count limit [e]
     B: torch.Tensor  #: Magnetic field (vector in spinorial mode)
     M: torch.Tensor  #: Total magnetization (vector in spinorial mode)
     M_constrain: bool  #: Whether to constrain magnetization
@@ -58,7 +59,7 @@ class Fillings(TreeNode):
         kT: float | None = None,
         mu: float = np.nan,
         mu_constrain: bool = False,
-        charge_step_max: float = 2.0,
+        charge_step_max: float = 0.01,
         B: float | Sequence[float] = 0.0,
         M: float | Sequence[float] = 0.0,
         M_constrain: bool = False,
@@ -99,9 +100,11 @@ class Fillings(TreeNode):
             If True, perform grand-canonical electronic DFT.
             Note that this only takes effect when `smearing` is not None.
         charge_step_max
-            :yaml:`Maximum electron-count change per step in fixed-mu mode.`
-            Larger charge swings are clamped relative to the previous step
-            while still evaluating the grand potential at fixed `mu`.
+            :yaml:`Maximum fractional change of electron count per fixed-mu step.`
+            Specified as a fraction of ``n_electrons_neutral`` (with an internal
+            floor of 1 electron for small systems; set to ``.inf`` to disable).
+            Larger swings are clamped relative to the previous step while still
+            evaluating the grand potential at fixed `mu`.
         B
             :yaml:`External magnetic field (only for spin-polarized modes).`
             Must be scalar for non-spinorial and 3-vector for spinorial modes.
@@ -196,11 +199,21 @@ class Fillings(TreeNode):
         self.mu = float(mu)
         self.mu_constrain = bool(mu_constrain)
         self.charge_step_max = float(charge_step_max)
-        if self.charge_step_max <= 0.0:
+        if not (self.charge_step_max > 0.0):
             raise ValueError("charge_step_max must be positive")
+        self._n_step_max = (
+            math.inf
+            if math.isinf(self.charge_step_max)
+            else max(1.0, self.charge_step_max * self.n_electrons_neutral)
+        )
         if self.mu_constrain and np.isnan(self.mu):
             raise ValueError("mu must be specified for mu_constrain = True")
-        log.info(f"mu: initial: {self.mu}" f"  constrained: {self.mu_constrain}")
+        limit_str = (
+            f"  charge_step_max: {self.charge_step_max:g} ({self._n_step_max:g} e)"
+            if self.mu_constrain
+            else ""
+        )
+        log.info(f"mu: initial: {self.mu}  constrained: {self.mu_constrain}{limit_str}")
         if electrons.spin_polarized:
             log.info(
                 f"M: initial: {fmt(self.M)}"
@@ -406,12 +419,12 @@ class Fillings(TreeNode):
         if (
             self.mu_constrain
             and (not el.fixed_H)
-            and math.isfinite(self.charge_step_max)
-            and (abs(n_unclamped - n_prev) > self.charge_step_max)
+            and math.isfinite(self._n_step_max)
+            and (abs(n_unclamped - n_prev) > self._n_step_max)
         ):
             charge_clamped = True
             solver.NM_target[0] = n_prev + math.copysign(
-                self.charge_step_max, n_unclamped - n_prev
+                self._n_step_max, n_unclamped - n_prev
             )
             solver.solve(np.concatenate(([0], i_free)))
 

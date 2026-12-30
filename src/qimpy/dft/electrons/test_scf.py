@@ -284,7 +284,7 @@ def test_fixed_mu_charge_step_limit(
     upf_file = get_test_pseudo("Si")
     coords = [["Si", *pos] for pos in geom.positions]
     results = []
-    for charge_step_max in (0.5, 10.0):
+    for charge_step_max in (0.01, np.inf):
         system = dft.System(
             lattice=geom.lattice_kwargs,
             ions=dict(coordinates=coords, pseudopotentials=[upf_file]),
