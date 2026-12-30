@@ -273,3 +273,40 @@ def test_uspp_mgga_scf_and_fixed_h(
                 sys_ref.electrons.eig[:, 0, :n_bands],
                 atol=1e-5,
             )
+
+
+@pytest.mark.mpi_skip
+def test_fixed_mu_charge_step_limit(
+    get_test_pseudo: Callable[..., str],
+) -> None:
+    """Verify fixed-mu SCF `charge_step_max` stabilizes swings to the same `Phi`."""
+    geom = CrystalGeometry.build("D6h_dimer", a=8.0, c=10.0)
+    upf_file = get_test_pseudo("Si")
+    coords = [["Si", *pos] for pos in geom.positions]
+    results = []
+    for charge_step_max in (0.5, 10.0):
+        system = dft.System(
+            lattice=geom.lattice_kwargs,
+            ions=dict(coordinates=coords, pseudopotentials=[upf_file]),
+            electrons=dict(
+                basis=dict(ke_cutoff=5.0),
+                k_mesh=dict(size=(1, 1, 1)),
+                fillings=dict(
+                    n_bands=10,
+                    smearing="Gauss",
+                    sigma=0.02,
+                    mu=-0.1,
+                    mu_constrain=True,
+                    charge_step_max=charge_step_max,
+                ),
+                scf=dict(
+                    energy_threshold=1e-10,
+                    residual_threshold=1e-8,
+                ),
+            ),
+            checkpoint=None,
+        )
+        system.electrons.run(system)
+        results.append((float(system.energy), system.electrons.fillings.n_electrons))
+    assert np.isclose(results[0][0], results[1][0], rtol=1e-7, atol=1e-7)
+    assert np.isclose(results[0][1], results[1][1], atol=1e-5)

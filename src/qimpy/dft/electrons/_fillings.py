@@ -1,5 +1,6 @@
 from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
+import math
 from numbers import Integral
 from typing import NamedTuple
 
@@ -36,6 +37,7 @@ class Fillings(TreeNode):
     sigma: float | None  #: Gaussian width (:math:`2k_BT` for Fermi)
     mu: float  #: Electron chemical potential
     mu_constrain: bool  #: Whether to constrain chemical potential
+    charge_step_max: float  #: Maximum electron-count change per step in fixed-mu mode
     B: torch.Tensor  #: Magnetic field (vector in spinorial mode)
     M: torch.Tensor  #: Total magnetization (vector in spinorial mode)
     M_constrain: bool  #: Whether to constrain magnetization
@@ -55,6 +57,7 @@ class Fillings(TreeNode):
         kT: float | None = None,
         mu: float = np.nan,
         mu_constrain: bool = False,
+        charge_step_max: float = 2.0,
         B: float | Sequence[float] = 0.0,
         M: float | Sequence[float] = 0.0,
         M_constrain: bool = False,
@@ -94,6 +97,10 @@ class Fillings(TreeNode):
             :yaml:`Whether to hold chemical potential fixed to mu.`
             If True, perform grand-canonical electronic DFT.
             Note that this only takes effect when `smearing` is not None.
+        charge_step_max
+            :yaml:`Maximum electron-count change per step in fixed-mu mode.`
+            Larger charge swings are clamped relative to the previous step
+            while still evaluating the grand potential at fixed `mu`.
         B
             :yaml:`External magnetic field (only for spin-polarized modes).`
             Must be scalar for non-spinorial and 3-vector for spinorial modes.
@@ -187,6 +194,9 @@ class Fillings(TreeNode):
         log.info(f"smearing: {self.smearing}  sigma: {sigma_str}")
         self.mu = float(mu)
         self.mu_constrain = bool(mu_constrain)
+        self.charge_step_max = float(charge_step_max)
+        if self.charge_step_max <= 0.0:
+            raise ValueError("charge_step_max must be positive")
         if self.mu_constrain and np.isnan(self.mu):
             raise ValueError("mu must be specified for mu_constrain = True")
         log.info(f"mu: initial: {self.mu}" f"  constrained: {self.mu_constrain}")
@@ -345,83 +355,103 @@ class Fillings(TreeNode):
             i_free = np.where([not self.mu_constrain])[0]
         results: dict[str, torch.Tensor] = {}  # populated with NM and S by compute_NM
 
-        def compute_NM(params: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            """Compute electron number and magnetization from eigenvalues.
-            Here params are the entries in mu_B that are being optimized.
-            Return error in corresponding NM entries, and its gradient
-            with respect to the mu_B being optimized.
-            Also store NM, f and entropy in `results` of outer scope.
-            """
-            assert self._smearing_func is not None
-            mu_B[i_free] = params
-            mu_B_t = torch.tensor(mu_B).to(rc.device)
-            mu_eff = (mu_B_t.view(-1, 1, 1, 1) * w_NM).sum(dim=0)
-            f, f_eig, S = self._smearing_func(eig, mu_eff, sigma_cur)
-            NM = (w_NM * (w_sk * f)).sum(dim=(1, 2, 3))
-            NM_mu_B = -((w_NM[None, ...] * w_NM[:, None, ...]) * (w_sk * f_eig)).sum(
-                dim=(2, 3, 4)
+        def solve_nm(free_idx: np.ndarray) -> None:
+            sigma_cur = self.sigma
+            assert sigma_cur is not None
+
+            def compute_NM(params: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                """Compute electron number and magnetization from eigenvalues.
+                Here params are the entries in mu_B that are being optimized.
+                Return error in corresponding NM entries, and its gradient
+                with respect to the mu_B being optimized.
+                Also store NM, f and entropy in `results` of outer scope.
+                """
+                assert self._smearing_func is not None
+                mu_B[free_idx] = params
+                mu_B_t = torch.tensor(mu_B).to(rc.device)
+                mu_eff = (mu_B_t.view(-1, 1, 1, 1) * w_NM).sum(dim=0)
+                f, f_eig, S = self._smearing_func(eig, mu_eff, sigma_cur)
+                NM = (w_NM * (w_sk * f)).sum(dim=(1, 2, 3))
+                NM_mu_B = -(
+                    (w_NM[None, ...] * w_NM[:, None, ...]) * (w_sk * f_eig)
+                ).sum(dim=(2, 3, 4))
+                # Collect across MPI and make consistent to machine precision:
+                for tensor in (NM, NM_mu_B):
+                    dist.reduce(tensor, group=el.kpoints.group, group_dst=0)
+                    dist.broadcast(tensor, group=el.kpoints.group, group_src=0)
+                self.f = f
+                self.f_eig = f_eig
+                results["NM"] = NM
+                results["S"] = S
+                # Compute errors:
+                NM_err = rc.to_np(NM) - NM_target
+                NM_err_mu_B = rc.to_np(NM_mu_B)
+                return NM_err[free_idx], NM_err_mu_B[free_idx][:, free_idx]
+
+            if len(free_idx) == 0:
+                compute_NM(np.array([]))  # both mu and B are fixed
+            elif (len(free_idx) == 1) and (free_idx[0] == 0):
+                from scipy import optimize
+
+                # Only mu is free: use a stable bracketing algorithm
+                def root_func1d(mu: float) -> float:
+                    return compute_NM(np.full(1, mu))[0][0]
+
+                def expand_range(sign: int) -> float:
+                    mu_limit = mu_B[0]
+                    dmu = sign * sigma_cur
+                    while sign * root_func1d(mu_limit) <= 0.0:
+                        mu_limit += dmu
+                        dmu *= 2.0
+                    return mu_limit
+
+                mu_min = expand_range(-1)
+                mu_max = expand_range(+1)
+                mu_B[0] = optimize.brentq(root_func1d, mu_min, mu_max)
+            else:  # B (and possibly mu) is free: use a quasi-Newton method
+                from scipy import optimize
+
+                # Start with a larger sigma and reduce down for stability:
+                eig_diff_max = globalreduce.max(
+                    eig.diff(dim=-1), el.kpoints.group
+                ).item()
+                sigma_cur = max(self.sigma, min(0.1, eig_diff_max))
+                final_step = False
+                while not final_step:
+                    final_step = sigma_cur == self.sigma
+                    xtol = 1e-12 if final_step else (0.1 * sigma_cur)
+                    res = optimize.root(
+                        compute_NM,
+                        mu_B[free_idx],
+                        jac=True,
+                        method="lm",
+                        options={"xtol": xtol, "ftol": 1e-12},
+                    )
+                    sigma_cur = max(self.sigma, 0.5 * sigma_cur)
+                if np.max(np.abs(res.fun)) > 1e-10 * max(abs(NM_target[0]), 1.0):
+                    raise ValueError(
+                        "Density/magnetization constraint failed:"
+                        " check if n_bands is sufficient or if"
+                        " mu/B guesses are reasonable."
+                    )
+
+        n_prev = self.n_electrons
+        solve_nm(i_free)
+
+        # Transiently clamp |Delta N| between updates in fixed-mu mode:
+        n_unclamped = results["NM"][0].item()
+        charge_clamped = False
+        if (
+            self.mu_constrain
+            and (not el.fixed_H)
+            and math.isfinite(self.charge_step_max)
+            and (abs(n_unclamped - n_prev) > self.charge_step_max)
+        ):
+            charge_clamped = True
+            NM_target[0] = n_prev + math.copysign(
+                self.charge_step_max, n_unclamped - n_prev
             )
-            # Collect across MPI and make consistent to machine precision:
-            for tensor in (NM, NM_mu_B):
-                dist.reduce(tensor, group=el.kpoints.group, group_dst=0)
-                dist.broadcast(tensor, group=el.kpoints.group, group_src=0)
-            self.f = f
-            self.f_eig = f_eig
-            results["NM"] = NM
-            results["S"] = S
-            # Compute errors:
-            NM_err = rc.to_np(NM) - NM_target
-            NM_err_mu_B = rc.to_np(NM_mu_B)
-            return NM_err[i_free], NM_err_mu_B[i_free][:, i_free]
-
-        if len(i_free) == 0:
-            sigma_cur = self.sigma
-            compute_NM(np.array([]))  # both mu and B are fixed
-        elif not self.M_constrain:
-            from scipy import optimize
-
-            # Only mu is free: use a stable bracketing algorithm
-            # --- Find a bracketing interval:
-            def root_func1d(mu: float) -> float:
-                return compute_NM(np.full(1, mu))[0][0]
-
-            def expand_range(sign: int) -> float:
-                mu_limit = self.mu
-                dmu = sign * sigma_cur
-                while sign * root_func1d(mu_limit) <= 0.0:
-                    mu_limit += dmu
-                    dmu *= 2.0
-                return mu_limit
-
-            sigma_cur = self.sigma
-            mu_min = expand_range(-1)
-            mu_max = expand_range(+1)
-            self.mu = optimize.brentq(root_func1d, mu_min, mu_max)
-        else:  # B is free: use a quasi-Newton method
-            from scipy import optimize
-
-            # Find mu and/or B to match N and/or M as appropriate:
-            # --- start with a larger sigma and reduce down for stability:
-            eig_diff_max = globalreduce.max(eig.diff(dim=-1), el.kpoints.group).item()
-            sigma_cur = max(self.sigma, min(0.1, eig_diff_max))
-            final_step = False
-            while not final_step:
-                final_step = sigma_cur == self.sigma
-                xtol = 1e-12 if final_step else (0.1 * sigma_cur)
-                res = optimize.root(
-                    compute_NM,
-                    mu_B[i_free],
-                    jac=True,
-                    method="lm",
-                    options={"xtol": xtol, "ftol": 1e-12},
-                )
-                sigma_cur = max(self.sigma, 0.5 * sigma_cur)
-            if np.max(np.abs(res.fun)) > 1e-10 * self.n_electrons:
-                raise ValueError(
-                    "Density/magnetization constraint failed:"
-                    " check if n_bands is sufficient or if"
-                    " mu/B guesses are reasonable."
-                )
+            solve_nm(np.concatenate(([0], i_free)))
 
         # Update fillings and entropy accordingly:
         energy["-TS"] = (-0.5 * self.sigma) * globalreduce.sum(
@@ -434,7 +464,7 @@ class Fillings(TreeNode):
             self.n_electrons = n_electrons
             energy["-muN"] = -self.mu * n_electrons_tensor.detach()
         else:
-            self.mu = mu_B[0].item()
+            self.mu = float(mu_B[0])
         # --- update magnetization or B, depending on which is free
         if el.spin_polarized:
             M = results["NM"][1:]
@@ -445,9 +475,10 @@ class Fillings(TreeNode):
             M_str = f'  M: {fmt(M, floatmode="fixed", precision=5)}'
         else:
             M_str = ""
+        clamp_str = f" (clamped from {n_unclamped:.6f})" if charge_clamped else ""
         log.info(
             f"  FillingsUpdate:  mu: {self.mu:.9f}"
-            f"  n_electrons: {n_electrons:.6f}{M_str}"
+            f"  n_electrons: {n_electrons:.6f}{clamp_str}{M_str}"
         )
 
     def save_variable_groups(self) -> dict[str, str | None]:
@@ -463,6 +494,7 @@ class Fillings(TreeNode):
             attrs["sigma"] = self.sigma
         attrs["mu"] = self.mu
         attrs["mu_constrain"] = self.mu_constrain
+        attrs["charge_step_max"] = self.charge_step_max
         attrs["M_constrain"] = self.M_constrain
         attrs["M"] = self.M.to(rc.cpu)
         attrs["B"] = self.B.to(rc.cpu)
