@@ -1,13 +1,15 @@
 """Portable `torch.compile` artifact cache management across MPI jobs."""
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 import importlib.metadata
 import os
 from pathlib import Path
 import re
 import tempfile
 import time
+from typing import Any
 
 from mpi4py import MPI
 import torch
@@ -17,6 +19,7 @@ from ._backend import get_compile_mode, is_torch_compile
 
 __all__ = (
     "export_cache_bytes",
+    "fresh_cache_context",
     "get_cache_path",
     "get_cache_tag",
     "get_default_cache_path",
@@ -143,8 +146,7 @@ def load_cache(
     if should_populate:
         try:
             info = torch.compiler.load_cache_artifacts(data)
-            if info is not None:
-                n_artifacts = sum(len(keys) for keys in info.artifacts.values())
+            n_artifacts = _count_cache_info_artifacts(info)
         except Exception as exc:  # noqa: BLE001 - cache issues must not abort run
             error_msg = str(exc)
 
@@ -166,6 +168,57 @@ def load_cache(
     return True
 
 
+def _get_cache_artifact_manager() -> Any | None:
+    """Import `CacheArtifactManager` safely across PyTorch 2.7+ import orders."""
+    # Pre-import compiler subsystems so PyTorch 2.7 avoids circular imports in _cache:
+    for mod_name in ("torch.compiler", "torch._dynamo", "torch._inductor.codecache"):
+        try:
+            __import__(mod_name)
+        except ImportError:
+            pass
+    try:
+        from torch.compiler._cache import CacheArtifactManager
+
+        return CacheArtifactManager
+    except ImportError:
+        return None
+
+
+@contextmanager
+def fresh_cache_context() -> Iterator[None]:
+    """Isolate `CacheArtifactManager` state across runs when supported by PyTorch."""
+    manager = _get_cache_artifact_manager()
+    if manager is not None and hasattr(manager, "with_fresh_cache"):
+        with manager.with_fresh_cache():
+            yield
+        return
+    if manager is not None and hasattr(manager, "clear"):
+        manager.clear()
+        try:
+            yield
+        finally:
+            manager.clear()
+        return
+    with nullcontext():
+        yield
+
+
+def _count_cache_info_artifacts(info: Any) -> int:
+    """Count artifacts in `CacheInfo` across PyTorch 2.7 (`*_artifacts`) and 2.8+."""
+    if info is None:
+        return 0
+    artifacts = getattr(info, "artifacts", None)
+    if isinstance(artifacts, Mapping):
+        return sum(len(keys) for keys in artifacts.values())
+    total = 0
+    for attr in dir(info):
+        if attr.endswith("_artifacts"):
+            value = getattr(info, attr, None)
+            if isinstance(value, (list, tuple, set)):
+                total += len(value)
+    return total
+
+
 def export_cache_bytes() -> tuple[bytes, int]:
     """Serialize current session's `torch.compile` artifacts into `(bytes, count)`."""
     if not hasattr(torch.compiler, "save_cache_artifacts"):
@@ -176,8 +229,7 @@ def export_cache_bytes() -> tuple[bytes, int]:
     if saved is None:
         return b"", 0
     data, info = saved
-    n_artifacts = sum(len(keys) for keys in info.artifacts.values())
-    return data, n_artifacts
+    return data, _count_cache_info_artifacts(info)
 
 
 def merge_cache_blobs(blobs: Sequence[bytes]) -> tuple[bytes, int]:
@@ -186,18 +238,19 @@ def merge_cache_blobs(blobs: Sequence[bytes]) -> tuple[bytes, int]:
     if not non_empty:
         return b"", 0
 
-    from torch.compiler._cache import (
-        CacheArtifact,
-        CacheArtifactManager,
-        _serialize_single_cache,
-    )
+    manager = _get_cache_artifact_manager()
+    if manager is None:
+        raise RuntimeError(
+            "Merging cache blobs requires torch.compiler._cache.CacheArtifactManager."
+        )
+    from torch.compiler._cache import CacheArtifact, _serialize_single_cache
     from torch.utils._appending_byte_serializer import AppendingByteSerializer
 
     # Deserialize and deduplicate artifacts across blobs by `(artifact_type, key)`:
     merged: dict[str, list[CacheArtifact]] = defaultdict(list)
     seen_keys: set[tuple[str, str]] = set()
     for blob in non_empty:
-        artifacts = CacheArtifactManager.deserialize(blob)
+        artifacts = manager.deserialize(blob)
         if artifacts is None:
             raise RuntimeError("Failed to deserialize cache blob during merge.")
         for artifact_type, items in artifacts.items():

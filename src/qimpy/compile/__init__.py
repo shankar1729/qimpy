@@ -3,6 +3,7 @@
 from ._backend import compile, get_compile_mode, is_torch_compile, update_compile
 from ._cache import (
     export_cache_bytes,
+    fresh_cache_context,
     get_cache_path,
     get_cache_tag,
     get_default_cache_path,
@@ -15,6 +16,7 @@ from ._cache import (
 __all__ = (
     "compile",
     "export_cache_bytes",
+    "fresh_cache_context",
     "get_cache_path",
     "get_cache_tag",
     "get_compile_mode",

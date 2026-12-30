@@ -10,7 +10,7 @@ For example, on a 4-GPU node using SLURM (keeping all GPUs visible for NCCL):
 """
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from functools import partial
 import os
 from pathlib import Path
@@ -25,6 +25,7 @@ from qimpy import rc
 from . import (
     compile as qimpy_compile,
     export_cache_bytes,
+    fresh_cache_context,
     get_cache_path,
     get_compile_mode,
     get_default_cache_path,
@@ -380,15 +381,8 @@ def warm_cache(
             )
 
         # Compile assigned kernels in isolated scratch dirs and export per-rank blobs:
-        try:
-            from torch.compiler._cache import CacheArtifactManager
-
-            fresh_cache = CacheArtifactManager.with_fresh_cache()
-        except ImportError:
-            fresh_cache = nullcontext()
-
         t_total = time.perf_counter()
-        with _isolated_inductor_env(), fresh_cache:
+        with _isolated_inductor_env(), fresh_cache_context():
             torch.compiler.reset()
             for gpu_id, sub_rank, sub_size in assignments:
                 _select_device(gpu_id)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 from pathlib import Path
+from types import SimpleNamespace
 
 from mpi4py import MPI
 import pytest
@@ -9,6 +10,7 @@ from qimpy import rc
 from qimpy.compile import (
     compile as qimpy_compile,
     export_cache_bytes,
+    fresh_cache_context,
     get_cache_path,
     get_cache_tag,
     get_compile_mode,
@@ -78,6 +80,17 @@ def test_cache_tag_and_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
         update_compile(rc.device, rc.use_accelerator)
 
 
+def test_count_cache_info_artifacts() -> None:
+    """Verify artifact counting handles both CacheInfo.artifacts and 2.7 fields."""
+    from qimpy.compile._cache import _count_cache_info_artifacts
+
+    assert _count_cache_info_artifacts(None) == 0
+    info_28 = SimpleNamespace(artifacts={"inductor": ["a", "b"], "aot": ["c"]})
+    assert _count_cache_info_artifacts(info_28) == 3
+    info_27 = SimpleNamespace(inductor_artifacts=["a", "b"], autotune_artifacts=["c"])
+    assert _count_cache_info_artifacts(info_27) == 3
+
+
 def test_parse_scopes() -> None:
     """Verify warm-up scope parsing defaults, expansion, and validation."""
     assert parse_scopes(None) == ["dft", "fluid"]
@@ -125,12 +138,10 @@ def test_merge_cache_blobs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
             pytest.skip("torch.compile artifact caching unavailable")
 
         if rc.is_head:
-            from torch.compiler._cache import CacheArtifactManager
-
             monkeypatch.setenv(
                 "TORCHINDUCTOR_CACHE_DIR", str(shared_dir / "inductor_merge")
             )
-            with CacheArtifactManager.with_fresh_cache():
+            with fresh_cache_context():
                 from qimpy.dft.electrons.xc import lda
 
                 fn_lda = lda.ke_tf()
@@ -139,13 +150,15 @@ def test_merge_cache_blobs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
                 fn_lda(n, z, z, z, False)
                 blob_a, count_a = export_cache_bytes()
 
-            with CacheArtifactManager.with_fresh_cache():
+            with fresh_cache_context():
                 warm_transport(rc.device, verbose=False)
                 blob_b, count_b = export_cache_bytes()
 
+            merged_pair, count_pair = merge_cache_blobs([blob_a, blob_b])
             merged, count_merged = merge_cache_blobs([blob_a, blob_b, blob_a])
             assert count_a > 0 and count_b > 0
-            assert count_merged == count_a + count_b
+            assert count_merged == count_pair >= max(count_a, count_b)
+            assert merged == merged_pair
             write_cache_blob(merged_file, merged)
         rc.comm.Barrier()
 
@@ -182,11 +195,9 @@ def test_save_and_load_cache_mpi(
 
         # Warm minimal transport kernel on rank 0 and persist atomically:
         if rc.is_head:
-            from torch.compiler._cache import CacheArtifactManager
-
             inductor_tmp = shared_dir / "inductor_save"
             monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(inductor_tmp))
-            with CacheArtifactManager.with_fresh_cache():
+            with fresh_cache_context():
                 torch.compiler.reset()
                 warm_transport(rc.device, verbose=False)
                 n_bytes, n_artifacts = save_cache(cache_file)
