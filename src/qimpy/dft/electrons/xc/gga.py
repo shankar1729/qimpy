@@ -61,20 +61,14 @@ class SpinScaled(torch.nn.Module):
         sigma: torch.Tensor,
         lap: torch.Tensor,
         tau: torch.Tensor,
-        requires_grad: bool,
         scale_factor: float,
     ) -> torch.Tensor:
         n_spins = n.shape[0]
-        n.requires_grad_(requires_grad)
-        sigma.requires_grad_(requires_grad)
         n_safe = n.clamp(min=1e-20)
         rs = ((n_spins * 4.0 * np.pi / 3.0) * n_safe) ** (-1.0 / 3)  # rs for each spin
         s2 = ((18.0 * np.pi) ** (-2.0 / 3)) * sigma[::2] * (rs / n_safe).square()
         e = self.compute(rs, s2)
-        E = (e * n).sum() * scale_factor
-        if requires_grad:
-            E.backward()  # updates n.grad and sigma.grad
-        return E
+        return (e * n).sum() * scale_factor
 
 
 def get_e_slater(rs: torch.Tensor) -> torch.Tensor:
@@ -231,11 +225,8 @@ class SpinUnpolarized(torch.nn.Module):
         sigma: torch.Tensor,
         lap: torch.Tensor,
         tau: torch.Tensor,
-        requires_grad: bool,
         scale_factor: float,
     ) -> torch.Tensor:
-        n.requires_grad_(requires_grad)
-        sigma.requires_grad_(requires_grad)
         # Compute dimensionless parameters of correlation functionals:
         n_tot = n[0].clamp(min=1e-20)
         rs = get_rs(n_tot)
@@ -244,10 +235,7 @@ class SpinUnpolarized(torch.nn.Module):
         sigma_tot = sigma[0]
         t2 = ((np.pi / 96) ** (2.0 / 3)) * sigma_tot * rs / n_tot.square()
         # Compute energy:
-        E = (n[0] * self.get_ec(rs, zeta, g, t2)).sum() * scale_factor
-        if requires_grad:
-            E.backward()  # updates n.grad and sigma.grad
-        return E
+        return (n[0] * self.get_ec(rs, zeta, g, t2)).sum() * scale_factor
 
 
 class SpinPolarized(torch.nn.Module):
@@ -263,11 +251,8 @@ class SpinPolarized(torch.nn.Module):
         sigma: torch.Tensor,
         lap: torch.Tensor,
         tau: torch.Tensor,
-        requires_grad: bool,
         scale_factor: float,
     ) -> torch.Tensor:
-        n.requires_grad_(requires_grad)
-        sigma.requires_grad_(requires_grad)
         # Compute dimensionless parameters of correlation functionals:
         n_up, n_dn = n.clamp(min=1e-20).unbind(0)
         n_tot = n_up + n_dn
@@ -279,10 +264,7 @@ class SpinPolarized(torch.nn.Module):
         sigma_tot = sigma[0] + 2 * sigma[1] + sigma[2]
         t2 = ((np.pi / 96) ** (2.0 / 3)) * sigma_tot * rs / (g * n_tot).square()
         # Compute per-particle energy and total:
-        E = ((n[0] + n[1]) * self.get_ec(rs, zeta, g, t2)).sum() * scale_factor
-        if requires_grad:
-            E.backward()  # updates n.grad and sigma.grad
-        return E
+        return ((n[0] + n[1]) * self.get_ec(rs, zeta, g, t2)).sum() * scale_factor
 
 
 def PW91_H0(

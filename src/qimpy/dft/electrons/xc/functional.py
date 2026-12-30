@@ -28,7 +28,7 @@ except ImportError:
 
 
 FunctionalApply = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool, float], torch.Tensor
+    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor
 ]
 
 
@@ -100,7 +100,20 @@ class Functional:
             else self._apply
         )
         assert _apply is not None  # Derived class should override if no _apply provided
-        return _apply(n, sigma, lap, tau, requires_grad, self.scale_factor)
+        if requires_grad:
+            n.requires_grad_(True)
+            if self.needs_sigma:
+                sigma.requires_grad_(True)
+            if self.needs_lap:
+                lap.requires_grad_(True)
+            if self.needs_tau:
+                tau.requires_grad_(True)
+            with torch.enable_grad():
+                E = _apply(n, sigma, lap, tau, self.scale_factor)
+            E.backward()
+            return E
+        with torch.no_grad():
+            return _apply(n, sigma, lap, tau, self.scale_factor)
 
 
 @functools.cache

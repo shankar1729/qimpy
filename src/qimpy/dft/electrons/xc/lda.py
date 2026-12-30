@@ -93,17 +93,12 @@ def _ke_tf(
     sigma: torch.Tensor,
     lap: torch.Tensor,
     tau: torch.Tensor,
-    requires_grad: bool,
     scale_factor: float,
 ) -> torch.Tensor:
     """Internal JIT-friendly implementation of Thomas-Fermi kinetic energy"""
     n_spins = n.shape[0]
     prefactor = 0.3 * ((3 * (np.pi**2) * n_spins) ** (2.0 / 3.0)) * scale_factor
-    n.requires_grad_(requires_grad)
-    E = prefactor * (n ** (5.0 / 3)).sum()
-    if requires_grad:
-        E.backward()  # updates n.grad
-    return E
+    return prefactor * (n ** (5.0 / 3)).sum()
 
 
 def _x_slater(
@@ -111,17 +106,12 @@ def _x_slater(
     sigma: torch.Tensor,
     lap: torch.Tensor,
     tau: torch.Tensor,
-    requires_grad: bool,
     scale_factor: float,
 ) -> torch.Tensor:
     """Internal JIT-friendly implementation of Slater exchange"""
     n_spins = n.shape[0]
     prefactor = -0.75 * ((3 * n_spins / np.pi) ** (1.0 / 3.0)) * scale_factor
-    n.requires_grad_(requires_grad)
-    E = prefactor * (n ** (4.0 / 3)).sum()
-    if requires_grad:
-        E.backward()  # updates n.grad
-    return E
+    return prefactor * (n ** (4.0 / 3)).sum()
 
 
 def get_rs(n_tot: torch.Tensor) -> torch.Tensor:
@@ -152,18 +142,13 @@ class SpinUnpolarized(torch.nn.Module):
         sigma: torch.Tensor,
         lap: torch.Tensor,
         tau: torch.Tensor,
-        requires_grad: bool,
         scale_factor: float,
     ) -> torch.Tensor:
-        n.requires_grad_(requires_grad)
         # Compute rs:
         n_tot = n[0].clamp(min=1e-20)
         rs = get_rs(n_tot)
         # Compute energy:
-        E = (n[0] * self.get_ec(rs, rs)).sum() * scale_factor
-        if requires_grad:
-            E.backward()  # updates n.grad
-        return E
+        return (n[0] * self.get_ec(rs, rs)).sum() * scale_factor
 
 
 class SpinPolarized(torch.nn.Module):
@@ -179,20 +164,15 @@ class SpinPolarized(torch.nn.Module):
         sigma: torch.Tensor,
         lap: torch.Tensor,
         tau: torch.Tensor,
-        requires_grad: bool,
         scale_factor: float,
     ) -> torch.Tensor:
-        n.requires_grad_(requires_grad)
         # Compute rs and zeta:
         n_up, n_dn = n.clamp(min=1e-20).unbind(0)
         n_tot = n_up + n_dn
         rs = get_rs(n_tot)
         zeta = (n_up - n_dn) / n_tot
         # Compute energy:
-        E = ((n[0] + n[1]) * self.get_ec(rs, zeta)).sum() * scale_factor
-        if requires_grad:
-            E.backward()  # updates n.grad
-        return E
+        return ((n[0] + n[1]) * self.get_ec(rs, zeta)).sum() * scale_factor
 
 
 class SpinInterpolate1(torch.nn.Module):
