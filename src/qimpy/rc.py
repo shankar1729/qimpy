@@ -25,7 +25,7 @@ import torch.distributed as dist
 from torch.distributed.elastic.utils.distributed import get_free_port
 
 from . import log, MPI
-from .compile import compile, load_cache, update_compile
+from .compile import compile, update_compile
 
 # List exported symbols for doc generation
 __all__ = (
@@ -133,7 +133,6 @@ def init(
         device = torch.device(gpu_id)
         use_accelerator = True
     update_compile(device, use_accelerator)
-    load_cache(comm, comm_node, device, use_accelerator)
     # --- count unique GPUs on node using IDs (average over processes on same node)
     gpu_ids_mine = np.array([gpu_id], dtype=int)
     gpu_ids_local = np.zeros(n_procs_node, dtype=int)

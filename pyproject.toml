@@ -37,7 +37,6 @@ transport = [
 [project.scripts]
 qimpy-dft = "qimpy.dft.__main__:main"
 qimpy-transport = "qimpy.transport.__main__:main"
-qimpy-warm-cache = "qimpy.compile.warm_cache:main"
 
 [project.urls]
 Homepage = "https://qimpy.org"
