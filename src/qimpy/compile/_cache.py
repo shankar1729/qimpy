@@ -1,0 +1,192 @@
+"""Portable `torch.compile` artifact cache management across MPI jobs."""
+
+import importlib.metadata
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+
+from mpi4py import MPI
+import torch
+
+from qimpy.pre_init import __version__, log
+from ._backend import get_compile_mode, is_torch_compile
+
+__all__ = (
+    "get_cache_path",
+    "get_cache_tag",
+    "get_default_cache_path",
+    "load_cache",
+    "save_cache",
+)
+
+_DISABLED_CACHE_VALUES = {"", "0", "false", "none", "off"}
+
+
+def _sanitize_tag(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("_")
+
+
+def _get_device_tag(device: torch.device, use_accelerator: bool) -> str:
+    """Return architecture identifier string for `device`."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        dev = device if use_accelerator else 0
+        if torch.version.hip is not None:
+            props = torch.cuda.get_device_properties(dev)
+            arch = (
+                getattr(props, "gcnArchName", None) or f"cc{props.major}_{props.minor}"
+            )
+            tag = f"rocm_{arch}"
+        else:
+            major, minor = torch.cuda.get_device_capability(dev)
+            tag = f"cuda_sm{major}{minor}"
+        try:
+            triton_ver = importlib.metadata.version("triton").split("+")[0]
+            tag = f"{tag}_triton{triton_ver}"
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        return _sanitize_tag(tag)
+    return _sanitize_tag(device.type)
+
+
+def get_cache_tag(device: torch.device, use_accelerator: bool) -> str:
+    """Build hardware-, backend-, and version-specific cache tag."""
+    device_tag = _get_device_tag(device, use_accelerator)
+    mode_tag = _sanitize_tag(get_compile_mode())
+    torch_ver = _sanitize_tag(torch.__version__.split("+")[0])
+    qimpy_ver = _sanitize_tag(__version__)
+    return f"{device_tag}_{mode_tag}_torch{torch_ver}_qimpy{qimpy_ver}"
+
+
+def get_default_cache_path(device: torch.device, use_accelerator: bool) -> Path:
+    """Return default cache path `~/.cache/qimpy/torch_compile/<tag>.bin`."""
+    tag = get_cache_tag(device, use_accelerator)
+    return Path.home() / ".cache" / "qimpy" / "torch_compile" / f"{tag}.bin"
+
+
+def get_cache_path(device: torch.device, use_accelerator: bool) -> Path | None:
+    """Return path to persisted compile cache blob, or `None` if explicitly disabled.
+
+    Reads `QIMPY_COMPILE_CACHE`: if unset, defaults to
+    `~/.cache/qimpy/torch_compile/<tag>.bin`. Setting `QIMPY_COMPILE_CACHE` to
+    empty, `"0"`, `"false"`, `"none"`, or `"off"` disables loading/defaulting.
+    """
+    env_path = os.environ.get("QIMPY_COMPILE_CACHE")
+    if env_path is not None:
+        stripped = env_path.strip()
+        if stripped.lower() in _DISABLED_CACHE_VALUES:
+            return None
+        return Path(stripped).expanduser()
+    return get_default_cache_path(device, use_accelerator)
+
+
+def _get_inductor_cache_dir() -> str:
+    """Return resolved Inductor local cache directory without forcing dir creation."""
+    env_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    if env_dir:
+        return os.path.abspath(env_dir)
+    try:
+        from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+
+        return os.path.abspath(default_cache_dir())
+    except ImportError:
+        return os.path.abspath(os.path.join(tempfile.gettempdir(), "torchinductor"))
+
+
+def load_cache(
+    comm: MPI.Comm,
+    comm_node: MPI.Comm,
+    device: torch.device,
+    use_accelerator: bool,
+) -> bool:
+    """Broadcast cached `torch.compile` artifacts over MPI and populate local cache.
+
+    Rank 0 reads the persisted artifact blob read-only and broadcasts it in memory
+    to all ranks. On each node, if ranks share `TORCHINDUCTOR_CACHE_DIR` (e.g. `/tmp`),
+    only node-rank 0 unpacks the artifacts before an intra-node barrier to avoid
+    concurrent writes and lock contention; if each rank has a distinct directory, every
+    rank unpacks into its own directory. Returns `True` if cache artifacts were loaded.
+    """
+    if not is_torch_compile() or not hasattr(torch.compiler, "load_cache_artifacts"):
+        return False
+    cache_path = get_cache_path(device, use_accelerator)
+    if cache_path is None:
+        return False
+
+    t0 = time.perf_counter()
+    data: bytes | None = None
+    if comm.rank == 0 and cache_path.is_file():
+        try:
+            data = cache_path.read_bytes()
+        except OSError as exc:
+            log.warning(f"Failed to read torch.compile cache {cache_path}: {exc}")
+            data = None
+
+    data = comm.bcast(data, root=0)
+    if not data:
+        return False
+
+    # Avoid intra-node write races when ranks share the same local cache dir:
+    node_dirs = comm_node.allgather(_get_inductor_cache_dir())
+    shared_node_dir = len(set(node_dirs)) == 1
+    should_populate = (comm_node.rank == 0) if shared_node_dir else True
+
+    n_artifacts = 0
+    error_msg: str | None = None
+    if should_populate:
+        try:
+            info = torch.compiler.load_cache_artifacts(data)
+            if info is not None:
+                n_artifacts = sum(len(keys) for keys in info.artifacts.values())
+        except Exception as exc:  # noqa: BLE001 - cache issues must not abort run
+            error_msg = str(exc)
+
+    if shared_node_dir:
+        n_artifacts, error_msg = comm_node.bcast((n_artifacts, error_msg), root=0)
+
+    if error_msg is not None:
+        log.warning(
+            f"Failed to populate torch.compile cache from {cache_path}: {error_msg}"
+        )
+        return False
+
+    elapsed = time.perf_counter() - t0
+    if comm.rank == 0:
+        log.info(
+            f"Loaded torch.compile cache ({len(data) / 1e6:.2f} MB, "
+            f"{n_artifacts} artifacts) from {cache_path} in {elapsed:.2f}s."
+        )
+    return True
+
+
+def save_cache(path: Path) -> tuple[int, int]:
+    """Serialize current session's `torch.compile` artifacts atomically to `path`.
+
+    Returns `(num_bytes, num_artifacts)`. Writes via a same-directory temporary file
+    and `os.replace` so shared filesystems do not require file locks.
+    """
+    if not hasattr(torch.compiler, "save_cache_artifacts"):
+        raise RuntimeError(
+            "torch.compiler.save_cache_artifacts requires PyTorch >= 2.7."
+        )
+    saved = torch.compiler.save_cache_artifacts()
+    if saved is None:
+        return 0, 0
+    data, info = saved
+    n_artifacts = sum(len(keys) for keys in info.artifacts.values())
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(tmp_fd, "wb") as f:
+            f.write(data)
+            f.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+    return len(data), n_artifacts
