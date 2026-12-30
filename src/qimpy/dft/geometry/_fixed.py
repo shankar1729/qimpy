@@ -3,7 +3,7 @@ from collections.abc import Sequence
 
 import torch.distributed as dist
 
-from qimpy import dft
+from qimpy import dft, log
 from qimpy.io import CheckpointPath
 from qimpy.lattice import Lattice
 from . import Relax
@@ -25,7 +25,9 @@ class Fixed(Relax):
             group=group,
             lattice=lattice,
             checkpoint_in=checkpoint_in,
+            verbose=False,
         )
+        log.info("Action: Fixed geometry")
 
     def run(self, system: dft.System) -> None:
         if system.electrons.fixed_H:

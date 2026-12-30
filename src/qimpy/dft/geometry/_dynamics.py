@@ -146,6 +146,24 @@ class Dynamics(TreeNode):
         self.add_child(
             "thermostat", Thermostat, thermostat, checkpoint_in, dynamics=self
         )
+        barostat_str = ""
+        if (lattice is not None) and lattice.movable:
+            barostat_str = (
+                f"  {'P0' if self.isotropic else 'stress0'}: "
+                + (
+                    f"{float(P0) / Unit.MAP['bar']:g} bar"
+                    if self.isotropic
+                    else "custom tensor"
+                )
+                + f"  t_damp_P: {self.t_damp_P / Unit.MAP['fs']:g} fs"
+            )
+        log.info(
+            f"Action: Dynamics  thermostat: {type(self.thermostat.method).__name__}"
+            f"  dt: {self.dt / Unit.MAP['fs']:g} fs  n_steps: {self.n_steps}"
+            f"  T0: {self.T0 / Unit.MAP['K']:g} K"
+            f"  t_damp_T: {self.t_damp_T / Unit.MAP['fs']:g} fs{barostat_str}\n"
+            f"  seed: {self.seed}  drag_wavefunctions: {self.drag_wavefunctions}"
+        )
 
     def run(self, system: dft.System) -> None:
         self.system = system

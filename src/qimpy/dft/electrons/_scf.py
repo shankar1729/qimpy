@@ -140,6 +140,25 @@ class SCF(Pulay["Variable"]):
         self._profile_scf_only = os.environ.get("QIMPY_PROFILE_SCF_ONLY", "0") != "0"
         self._profile_scf_cycle = int(os.environ.get("QIMPY_PROFILE_SCF_CYCLE", "0"))
 
+        mix_var = "density" if self.mix_density else "potential"
+        q_kappa_str = "auto" if (self.q_kappa is None) else f"{self.q_kappa:g}"
+        scales = []
+        if self.scale_kinetic:
+            scales.append(f"scale_kinetic: {self.scale_kinetic:g}")
+        if self.scale_atomic:
+            scales.append(f"scale_atomic: {self.scale_atomic:g}")
+        extra_str = ("  " + "  ".join(scales)) if scales else ""
+        log.info(
+            f"\nSCF: mix: {mix_var}  n_iterations: {self.n_iterations}"
+            f"  n_history: {self.n_history}  mix_fraction: {self.mix_fraction:g}"
+            f"  mix_fraction_mag: {self.mix_fraction_mag:g}\n"
+            f"  thresholds: energy: {self.energy_threshold:g}"
+            f"  residual: {self.residual_threshold:g}  eig: {self.eig_threshold:g}"
+            f"  n_consecutive: {self.n_consecutive}\n"
+            f"  kernels: q_kerker: {self.q_kerker:g}  q_metric: {self.q_metric:g}"
+            f"  q_kappa: {q_kappa_str}  n_eig_steps: {self.n_eig_steps}{extra_str}"
+        )
+
     def _save_checkpoint(
         self, cp_path: CheckpointPath, variables: Sequence[str]
     ) -> None:

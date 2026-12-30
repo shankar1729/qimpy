@@ -43,6 +43,7 @@ class Relax(Minimize[Gradient]):
         drag_wavefunctions: bool = True,
         history: History | dict | bool | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
+        verbose: bool = True,
     ) -> None:
         """
         Specify geometry relaxation algorithm and convergence parameters.
@@ -124,6 +125,16 @@ class Relax(Minimize[Gradient]):
                 checkpoint_in,
                 group=group,
                 n_max=(n_iterations + 1),
+            )
+        if verbose:
+            stress_str = f"  stress: {stress_threshold:g}" if lattice.movable else ""
+            log.info(
+                f"Action: Relax  method: {method}  line_minimize: {line_minimize}"
+                f"  n_iterations: {self.n_iterations}  n_history: {n_history}\n"
+                f"  thresholds: energy: {energy_threshold:g}  fmax: {fmax_threshold:g}"
+                f"{stress_str}  converge_on: {converge_on}"
+                f"  n_consecutive: {n_consecutive}"
+                f"  drag_wavefunctions: {self.drag_wavefunctions}"
             )
 
     def run(self, system: dft.System) -> None:

@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from qimpy import rc, dft
+from qimpy import log, rc, dft
 from qimpy.io import CheckpointPath
 from qimpy.math import eighg, dagger
 from qimpy.algorithms import Minimize, MinimizeState, MatrixArray
@@ -48,6 +48,11 @@ class LCAO(Minimize[MatrixArray]):
             extra_thresholds={"|grad|": gradient_threshold},
             energy_threshold=energy_threshold,
             n_consecutive=2,
+        )
+        log.info(
+            f"\nLCAO: n_iterations: {self.n_iterations}"
+            f"  energy_threshold: {self.energy_threshold:g}"
+            f"  gradient_threshold: {self.extra_thresholds['|grad|']:g}"
         )
 
     def _save_checkpoint(

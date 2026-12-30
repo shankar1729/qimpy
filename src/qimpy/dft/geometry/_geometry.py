@@ -3,7 +3,7 @@ from typing import Protocol
 
 import torch.distributed as dist
 
-from qimpy import TreeNode, dft
+from qimpy import TreeNode, dft, log
 from qimpy.io import CheckpointPath
 from qimpy.lattice import Lattice
 from . import Fixed, Relax, Dynamics
@@ -45,6 +45,7 @@ class Geometry(TreeNode):
             :yaml:`Molecular dynamics of ions, and optionally, also the lattice.`
         """
         super().__init__()
+        log.info("\n--- Initializing Geometry ---")
         ChildOptions = TreeNode.ChildOptions
         self.add_child_one_of(
             "action",
