@@ -5,10 +5,12 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 
-from qimpy.grid import FieldR
+from qimpy import rc
+from qimpy.grid import FieldH, FieldR
 from qimpy.grid.coulomb import Coulomb
-from . import Fluid, Nonlinear
+from . import Fluid, Linear, Nonlinear
 from .conftest import (
     IONS_1M_NACL,
     IONS_MIX,
@@ -391,3 +393,33 @@ def test_nonlinear_linear_limit(ions: dict[str, Any] | None) -> None:
     assert (
         rho_tilde.grad - rho_grad_lin
     ).norm().item() < 1e-5 * rho_grad_lin.norm().item()
+
+
+def test_linear_nyquist_zeroing() -> None:
+    """Verify screened `Linear` projects out Nyquist modes in Hessian and preconditioner."""
+    grid = make_test_grid(shape=(16, 16, 16), periodic=(True, True, True))
+    n = make_gaussian_field(grid, peak=0.05, width=0.8)
+    rho_tilde = ~FieldR(grid, data=n.data[0] - n.data[0].mean())
+    fluid = Fluid(
+        grid=grid,
+        coulomb=Coulomb(grid=grid),
+        solvent="H2O",
+        ions=IONS_1M_NACL,
+        linear=dict(threshold=1e-12, GLSSA13={}),
+    )
+    assert isinstance(fluid.model, Linear)
+    fluid.update(n, rho_tilde, 0.0)
+
+    probe = FieldH(
+        grid, data=torch.ones(grid.shapeH_mine, dtype=torch.cdouble, device=rc.device)
+    )
+    probe_nz = probe.clone()
+    probe_nz.zero_nyquist()
+    assert (probe - probe_nz).norm().item() > 0.0
+    for out in (fluid.model.hessian(probe), fluid.model.precondition(probe)):
+        out_nz = out.clone()
+        out_nz.zero_nyquist()
+        assert (out - out_nz).norm().item() == 0.0
+    phi_nz = fluid.model.phi_tilde.clone()
+    phi_nz.zero_nyquist()
+    assert (fluid.model.phi_tilde - phi_nz).norm().item() == 0.0

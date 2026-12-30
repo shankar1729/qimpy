@@ -258,6 +258,8 @@ class Linear(LinearSolve[FieldH]):
         KINV_CUT = 1e-12  # regularization
         self.Kkernel = torch.clamp(Kinv, min=KINV_CUT).rsqrt()
         self.Kkernel[Kinv < KINV_CUT] = 0.0  # project out null-space
+        if self.zero_nyquist:
+            self.grid.zero_nyquist(self.Kkernel, "H")
 
     def _update_preconditioner(self) -> None:
         """Update spatial inverse dielectric and effective G-space kernel."""
@@ -284,6 +286,8 @@ class Linear(LinearSolve[FieldH]):
             )
             kappa_sq_r = self.kappa_sq * shape_ion  # fieldR
             result -= ~(kappa_sq_r * (~phi_tilde))
+            if self.zero_nyquist:
+                result.zero_nyquist()
         return (-1 / (4 * np.pi)) * result
 
     def precondition(self, r_tilde: FieldH) -> FieldH:
@@ -320,6 +324,8 @@ class Linear(LinearSolve[FieldH]):
         self.epsilon = 1.0 + (self.epsilon_0 - 1.0) * shape
         self._update_preconditioner()
 
+        if self.zero_nyquist:
+            self.phi_tilde.zero_nyquist()
         n_iter = self.solve(rho_tilde, self.phi_tilde)
         log.info(f"  Fluid: solve completed in {n_iter} iterations")
 
