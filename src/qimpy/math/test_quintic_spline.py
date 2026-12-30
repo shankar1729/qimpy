@@ -77,6 +77,22 @@ def test_interpolator():
     assert torch.allclose(bv0, evaluate(x_fine, dx, full_coeff[:, 1:4], 0), atol=1e-15)
     assert torch.allclose(bv1, evaluate(x_fine, dx, full_coeff[:, 1:4], 1), atol=1e-15)
 
+    # Verify odd left-boundary extension on antisymmetric smooth function:
+    x_odd = torch.arange(0.0, 20.0, dx, device=rc.device)
+    x_odd_fine = torch.linspace(0.0, x_odd.max() - 1e-6 * dx, 1001, device=rc.device)
+    y_odd = torch.sin(0.2 * x_odd) * torch.exp(-0.01 * x_odd * x_odd)
+    y_odd_fine = torch.sin(0.2 * x_odd_fine) * torch.exp(
+        -0.01 * x_odd_fine * x_odd_fine
+    )
+    y_odd_p_fine = (
+        0.2 * torch.cos(0.2 * x_odd_fine)
+        - 0.02 * x_odd_fine * torch.sin(0.2 * x_odd_fine)
+    ) * torch.exp(-0.01 * x_odd_fine * x_odd_fine)
+    y_odd_coeff = get_coeff(y_odd, odd=True)
+    assert torch.allclose(y_odd_coeff[:2], -y_odd_coeff[3:5].flip(0), atol=1e-14)
+    assert (y_odd_fine - evaluate(x_odd_fine, dx, y_odd_coeff, 0)).norm() < dx**4
+    assert (y_odd_p_fine - evaluate(x_odd_fine, dx, y_odd_coeff, 1)).norm() < dx**3
+
 
 def main():
     """Run test and additionally plot for visual inspection."""

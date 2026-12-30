@@ -12,12 +12,13 @@ import numpy as np
 import torch
 
 
-def get_coeff(samples: torch.Tensor) -> torch.Tensor:
+def get_coeff(samples: torch.Tensor, odd: bool = False) -> torch.Tensor:
     """Compute spline coefficients from uniformly-spaced `samples`.
-    This 1D spline assumes a mirror-symmetry boundary condition at the left
-    end, since this is used primarily for radial functions defined with this
-    symmetry.  At the right end, the coefficients are generated using natural
-    boundary conditions i.e. zero third and fourth derivatives.
+    By default (`odd=False`), this 1D spline assumes an even mirror-symmetry
+    boundary condition at the left end (`x = 0`), as used for radial functions
+    of even angular momentum. Pass `odd=True` for an odd (antisymmetric) left
+    extension (`samples[..., 0] = 0`). At the right end, natural boundary
+    conditions (zero third and fourth derivatives) are used.
 
     The output are coefficients to localized 5th order 'blip' functions,
     and will have two extra coefficients on each end since the blip functions
@@ -33,10 +34,11 @@ def get_coeff(samples: torch.Tensor) -> torch.Tensor:
     off1 = 13.0 / 33  # value of quintic blip function one grid point away
     off2 = 1.0 / 66  # value of quintic blip function two grid points away
     band = np.tile(np.array([[off2, off1, 1.0, off1, off2]]).T, (1, N))
-    # --- Mirror boundary at left end:
-    band[2, 1] += off2
-    band[1, 1] += off1
-    band[0, 2] += off2
+    # --- Mirror (even or odd) boundary condition at left end:
+    sign = -1.0 if odd else 1.0
+    band[2, 1] += sign * off2
+    band[1, 1] += sign * off1
+    band[0, 2] += sign * off2
     # --- Natural boundary conditions at right end:
     extrap = np.array(((1.0, -3.0, 3.0), (3.0, -8.0, 6.0)))
     band[(3, 2, 1), (-3, -2, -1)] += off2 * extrap[0]
@@ -44,12 +46,15 @@ def get_coeff(samples: torch.Tensor) -> torch.Tensor:
 
     # Solve system (flatten any batch dims here):
     samples_np = samples.view(-1, N).to(torch.device("cpu")).numpy()
+    if odd:
+        samples_np = samples_np.copy()
+        samples_np[:, 0] = 0.0
     coeff_np = solve_banded((2, 2), band, samples_np.T)
 
     # Pad boundaries:
     coeff_np = np.vstack(
         (
-            coeff_np[2:0:-1],  # mirror B.C.
+            sign * coeff_np[2:0:-1],  # even/odd mirror B.C.
             coeff_np,
             extrap @ coeff_np[-3:],  # extrapolation with natural B.C.
         )
