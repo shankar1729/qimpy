@@ -160,7 +160,8 @@ def test_fluid_checkpoint_roundtrip(
     f0 = Fluid(grid=grid, coulomb=coulomb, **fluid_kwargs)
 
     n, rho_tilde, _, _ = make_solute_fields(grid)
-    rho_tilde = rho_tilde + ~(make_gaussian_field(grid, peak=0.08, width=0.9)[0])
+    extra_peak = -0.04 if ("CANON" in fluid_kwargs.get("nonlinear", {})) else 0.08
+    rho_tilde = rho_tilde + ~(make_gaussian_field(grid, peak=extra_peak, width=0.9)[0])
     ions = (
         MockIons(
             n_ions=1,

@@ -298,7 +298,8 @@ def test_fluid_mask_gradients(
         **{model_key: model_kwargs},
     )
     assert fluid.cavity_mask.enabled
-    check_fluid_gradients(fluid, grid, extra_peak=0.1, check_forces=check_forces)
+    extra_peak = -0.05 if ("CANON" in model_kwargs) else 0.1
+    check_fluid_gradients(fluid, grid, extra_peak=extra_peak, check_forces=check_forces)
 
 
 def test_salsa_rejects_separate_ion_mask() -> None:

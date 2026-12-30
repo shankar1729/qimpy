@@ -458,6 +458,21 @@ class Nonlinear(Minimize[FieldH]):
         self._shape = shape
         self._shape_ion = shape_ion
 
+        # Guard against unbounded PhiPB when solute charge exceeds steric ion capacity:
+        if (self._screening is not None) and (not self._screening.linear):
+            Q_solute = rho_tilde.integral().item()
+            if Q_solute != 0.0:
+                q_max_density = (
+                    self._screening.q_max_pos
+                    if (Q_solute > 0.0)
+                    else self._screening.q_max_neg
+                )
+                Q_max = shape_ion.integral().item() * q_max_density
+                assert abs(Q_solute) <= Q_max, (
+                    f"|Q_solute| = {abs(Q_solute):.6g} exceeds maximum steric "
+                    f"ionic screening capacity Q_max = {Q_max:.6g} of the fluid cell."
+                )
+
         # Store solute charge and minimize variational Poisson-Boltzmann functional:
         self._rho_tilde = rho_tilde
         self._A0 = 0.5 * (rho_tilde ^ phi_ext_tilde)
@@ -775,6 +790,8 @@ class _ScreeningLookup:
         """Tabulate `1 / (1 + F_ion(V)/(N_ion*T))` over `V_mapped in [-1, 1]`."""
         self.linear = bool(linear)
         self.kappa_sq = kappa_sq
+        self.q_max_pos = math.inf
+        self.q_max_neg = math.inf
         if linear:
             self.poly_coeff = None
             return
@@ -796,7 +813,7 @@ class _ScreeningLookup:
             den = 1.0 / (1.0 - x)
             den0 = 1.0 / (1.0 - x0)
             comb = (x - x0) * den * den0
-            comb_x = den * den * den0
+            comb_x = den * den
             prefac = 2.0 / x0
             return prefac * comb * comb, prefac * 2.0 * comb * comb_x
 
@@ -844,10 +861,25 @@ class _ScreeningLookup:
                 samples[i] = 1.0 / (1.0 + energy)
 
         coeff = quintic_spline.get_coeff(
-            torch.tensor(samples, dtype=torch.double, device=rc.device)
+            torch.tensor(samples, dtype=torch.double, device=rc.device), odd=True
         )
         self.poly_coeff = quintic_spline.get_poly_coeff(coeff)
         self._kernel = rc.compile(_screening_kernel)
+
+        # Maximum screening charge densities set by packing volumes and spline endpoints:
+        abs_Z = abs(Z_anion)
+        # Slope dE_inv/dV_mapped at V_mapped = -1 (t=0) and V_mapped = +1 (t=1):
+        dE_left = float(self.poly_coeff[0, 1]) / self._DX
+        k_deriv = torch.arange(1, 6, dtype=torch.double, device=self.poly_coeff.device)
+        dE_right = float((k_deriv * self.poly_coeff[-1, 1:]).sum()) / self._DX
+        q_phys_pos = (abs_Z / Vhs_plus) if (Vhs_plus > 0.0) else math.inf
+        q_phys_neg = (abs_Z / Vhs_minus) if (Vhs_minus > 0.0) else math.inf
+        q_spline_pos = (2.0 * N_ion * abs_Z / dE_left) if (dE_left > 0.0) else math.inf
+        q_spline_neg = (
+            (-2.0 * N_ion * abs_Z / dE_right) if (dE_right < 0.0) else math.inf
+        )
+        self.q_max_pos = min(q_phys_pos, q_spline_pos)
+        self.q_max_neg = min(q_phys_neg, q_spline_neg)
 
     def apply(
         self,

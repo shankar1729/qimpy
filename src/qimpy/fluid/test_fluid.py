@@ -249,7 +249,7 @@ _FLUID_GRADIENT_CASES: list[
             CANON=dict(ion_spacing=0.6, cavity_pressure=-1e-5),
             ions=IONS_1M_NACL,
         ),
-        0.15,
+        -0.06,
     ),
     (
         "nonlinear",
@@ -423,3 +423,40 @@ def test_linear_nyquist_zeroing() -> None:
     phi_nz = fluid.model.phi_tilde.clone()
     phi_nz.zero_nyquist()
     assert (fluid.model.phi_tilde - phi_nz).norm().item() == 0.0
+
+
+def test_nonlinear_screening_bounds() -> None:
+    """Verify odd-extension screening spline positivity and steric `Q_max` assertion."""
+    from ._nonlinear import _eval_poly_01
+
+    grid = make_test_grid(shape=(12, 12, 12), periodic=(True, True, True))
+    n = make_gaussian_field(grid, peak=0.05, width=0.8)
+    fluid = Fluid(
+        grid=grid,
+        coulomb=Coulomb(grid=grid),
+        solvent="H2O",
+        ions=IONS_1M_NACL,
+        nonlinear=dict(GLSSA13={}),
+    )
+    assert isinstance(fluid.model, Nonlinear)
+    screening = fluid.model._screening
+    assert (screening is not None) and (screening.poly_coeff is not None)
+
+    # Odd left BC keeps E_inv = 1 / (1 + energy) strictly positive across domain:
+    vm = torch.linspace(1e-13, 2.0 - 1e-13, 50000, dtype=torch.double, device=rc.device)
+    E_inv, _ = _eval_poly_01(vm, 1.0 / screening._DX, screening.poly_coeff, False)
+    assert torch.all(E_inv > 0.0)
+
+    # Solute net charge exceeding cell steric packing capacity must raise AssertionError:
+    shape_ion_est = grid.lattice.volume
+    Q_over_neg = -(shape_ion_est * screening.q_max_neg + 1.0)
+    Q_over_pos = shape_ion_est * screening.q_max_pos + 1.0
+    for Q_solute in (Q_over_neg, Q_over_pos):
+        rho_tilde = ~FieldR(
+            grid,
+            data=torch.full(
+                grid.shapeR_mine, Q_solute / grid.lattice.volume, device=rc.device
+            ),
+        )
+        with pytest.raises(AssertionError, match="Q_max"):
+            fluid.update(n, rho_tilde, 0.0)
