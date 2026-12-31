@@ -18,9 +18,9 @@ This tutorial compares ``gga-pbe``, ``mgga-r2scan``, ``hyb-hse06``, and
    QimPy supports ultrasoft pseudopotentials for both meta-GGAs (density- and
    :math:`\tau`-augmentation) and exact exchange (via pair-density
    augmentation). However, evaluating exact exchange with ultrasoft pair
-   augmentation is several times slower than with norm-conserving
-   pseudopotentials, so this tutorial uses ``SG15/$ID_ONCV_PBE.upf`` to keep run
-   times under ~1.5 minutes per hybrid calculation.
+   augmentation is several times slower than with norm-conserving pseudopotentials,
+   so this tutorial uses norm-conserving SG15 pseudopotentials
+   to keep run times under ~1.5 minutes per hybrid calculation.
 
 Comparing GGA, meta-GGA, and hybrids on Si
 ------------------------------------------
@@ -197,3 +197,17 @@ On the tailored :math:`\Gamma \to X` path, ``gga-pbe`` predicts only 0.541 eV
 and ``mgga-r2scan`` raises it to 0.690 eV, whereas screened hybrid
 ``hyb-hse06`` gives **1.182 eV** in close agreement with experiment (~1.17 eV),
 and global hybrid ``hyb-pbe0`` widens the gap further to 1.837 eV.
+
+You can visualize all four band dispersions together around the mid-gap
+reference (:math:`E - \mu`) using ``qimpy.interfaces.bandstructure`` with
+``-r`` (``--relative-to-mu``) and ``-y`` (``--ylim``):
+
+.. code-block:: bash
+
+    (qimpy) $ python -m qimpy.interfaces.bandstructure \
+      -c band_gga-pbe.h5 band_mgga-r2scan.h5 band_hyb-hse06.h5 band_hyb-pbe0.h5 \
+      -l PBE r2SCAN HSE06 PBE0 \
+      -u eV -r -y -3 3 \
+      -o Si_hybrids_bandstructure.png
+
+.. image:: Si_hybrids_bandstructure.png

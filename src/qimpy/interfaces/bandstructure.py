@@ -5,7 +5,7 @@ Command-line parameters (obtained using
 
 .. code-block:: bash
 
-    python -m qimpy.interfaces.bandstructure [-h] -c FILE [FILE ...] -o FILE [-u UNITS] [-l Labels [Labels ...]] [-r]
+    python -m qimpy.interfaces.bandstructure [-h] -c FILE [FILE ...] -o FILE [-u UNITS] [-l Labels [Labels ...]] [-r] [-y YMIN YMAX]
 
 Options:
 
@@ -19,9 +19,12 @@ Options:
   -l Labels [Labels ...], --labels Labels [Labels ...]
                         labels for band structure plots
   -r, --relative-to-mu  plot energies relative to chemical potential (E - mu)
+  -y YMIN YMAX, --ylim YMIN YMAX
+                        y-axis energy limits (relative to mu when -r is specified)
 """
 
 import argparse
+from collections.abc import Sequence
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -70,14 +73,19 @@ def plot(
     plot_labels: list[str] | None,
     units: str,
     relative_to_mu: bool = False,
+    ylim: Sequence[float] | None = None,
 ) -> None:
     """Plot band structure from HDF5 checkpoint name(s) `checkpoint_files`.
     Save plot to `output_file` in a matplotlib supported format (based on extension).
     If `relative_to_mu` is True, shift energies by each checkpoint's chemical
-    potential `mu`.
+    potential `mu`. Optional `ylim` overrides automatic y-axis limits (in `units`,
+    and relative to `mu` when `relative_to_mu` is True).
     """
     if plot_labels is not None:
         assert len(plot_labels) == len(checkpoint_files)
+    if ylim is not None:
+        if len(ylim) != 2 or ylim[0] >= ylim[1]:
+            raise ValueError(f"ylim must satisfy ymin < ymax, got {tuple(ylim)}.")
     eigs = []  # list of eigenvalues for each checkpoint
     k_lengths = []  # list of k-path coordinates for each checkpoint
     labels_list = []  # list of high-symmetry labels for each checkpoint
@@ -117,8 +125,14 @@ def plot(
             )
 
     band_range_energies = _get_band_range_energies(eigs, n_occupied_bands, plot_units)
-    split_axis = len(band_range_energies) > 1
+    split_axis = (ylim is None) and (len(band_range_energies) > 1)
+    if ylim is not None:
+        band_range_energies = [(float(ylim[0]), float(ylim[1]))]
     ax_heights = [3] + [1] * (len(band_range_energies) - 1)
+    multi_compare = len(checkpoint_files) > 2
+    linestyles = ("solid", "dashed", "dashdot", "dotted")
+    legend_handles = []
+    legend_labels = []
 
     # Prepare figure and panels:
     yformatter = ticker.ScalarFormatter(useOffset=False)
@@ -144,17 +158,22 @@ def plot(
             for i_ax, brange_energy in enumerate(band_range_energies[::-1]):
                 plt.sca(axes[i_ax])
                 for i_spin in range(n_spins):
+                    color = "k" if (multi_compare and n_spins == 1) else "kr"[i_spin]
                     lines = plt.plot(
                         k_length,
                         eig[i_spin, ...],
-                        color="kr"[i_spin],
+                        color=color,
                         linestyle="solid",
                     )
-                    if (i_ax == 0) and (plot_label is not None):
-                        first_legend = plt.gca().legend(
-                            lines[:1], [plot_label], loc="upper right"
-                        )
-                        plt.gca().add_artist(first_legend)
+                    if (i_ax == 0) and (i_spin == 0) and (plot_label is not None):
+                        if multi_compare:
+                            legend_handles.append(lines[0])
+                            legend_labels.append(plot_label)
+                        else:
+                            first_legend = plt.gca().legend(
+                                lines[:1], [plot_label], loc="upper right"
+                            )
+                            plt.gca().add_artist(first_legend)
                 for pos in tick_pos[1:-1]:
                     plt.axvline(pos, color="k", ls="dotted", lw=1)
                 plt.xlim(0, k_length[-1])
@@ -167,9 +186,10 @@ def plot(
             energy_label = r"E - \mu" if relative_to_mu else "E"
             unit_label = r"$E_h$" if units == "Hartree" else units
             axes[0].set_ylabel(rf"${energy_label}$ [{unit_label}]")
-            y_max = min(float(e[..., -1].min()) for e in eigs)
-            if y_max > band_range_energies[-1][0]:
-                axes[0].set_ylim(None, y_max)
+            if ylim is None:
+                y_max = min(float(e[..., -1].min()) for e in eigs)
+                if y_max > band_range_energies[-1][0]:
+                    axes[0].set_ylim(None, y_max)
             for ax in axes[:-1]:
                 ax.spines["bottom"].set_visible(False)
                 ax.tick_params(axis="x", top=False, bottom=False)  # no x-ticks
@@ -195,24 +215,39 @@ def plot(
             for i_ax, ax in enumerate(axes):
                 plt.sca(ax)
                 xlim = ax.get_xlim()
-                ylim = ax.get_ylim()
+                cur_ylim = ax.get_ylim()
                 for i_spin in range(n_spins):
+                    if multi_compare and n_spins == 1:
+                        color = f"C{cf_num - 1}"
+                        linestyle = "solid"
+                        linewidth = 1.5
+                    else:
+                        color = "kr"[i_spin]
+                        linestyle = linestyles[cf_num % len(linestyles)]
+                        linewidth = 2.0
                     lines = plt.plot(
                         k_length,
                         eig[i_spin, :, :],
-                        color="kr"[i_spin],
-                        linestyle="dashed",
-                        linewidth=2,
+                        color=color,
+                        linestyle=linestyle,
+                        linewidth=linewidth,
                     )
-                    if (i_ax == 0) and (plot_label is not None):
-                        additional_legend = plt.legend(
-                            [*lines[:1]], [plot_label], loc="lower right"
-                        )
-                        plt.gca().add_artist(additional_legend)
+                    if (i_ax == 0) and (i_spin == 0) and (plot_label is not None):
+                        if multi_compare:
+                            legend_handles.append(lines[0])
+                            legend_labels.append(plot_label)
+                        else:
+                            additional_legend = plt.legend(
+                                [*lines[:1]], [plot_label], loc="lower right"
+                            )
+                            plt.gca().add_artist(additional_legend)
                 ax.set_xlim(xlim)
-                ax.set_ylim(ylim)
+                ax.set_ylim(cur_ylim)
                 if (not np.isnan(mu)) and (not i_ax):
                     plt.axhline(mu, color="k", ls="dashed", lw=1)
+
+    if legend_handles:
+        axes[0].legend(legend_handles, legend_labels, loc="upper right")
 
     plt.savefig(output_file, bbox_inches="tight")
     plt.show()
@@ -259,6 +294,14 @@ def main() -> None:
         action="store_true",
         help="plot energies relative to chemical potential (E - mu)",
     )
+    parser.add_argument(
+        "-y",
+        "--ylim",
+        metavar=("YMIN", "YMAX"),
+        nargs=2,
+        type=float,
+        help="y-axis energy limits (relative to mu when -r is specified)",
+    )
     args = parser.parse_args()
     plot(
         args.checkpoint_file,
@@ -266,6 +309,7 @@ def main() -> None:
         args.labels,
         args.units,
         relative_to_mu=args.relative_to_mu,
+        ylim=args.ylim,
     )
 
 

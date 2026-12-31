@@ -435,3 +435,55 @@ def test_slab_fluid_and_animated_xsf(
 
     movable_html = x3d_view(frames, iframe=False)._repr_html_()
     assert "<CoordinateInterpolator DEF='cell_interp'" in movable_html
+
+
+def test_bandstructure_ylim_and_multi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--ylim` / `--relative-to-mu` and multi-file comparison in bandstructure."""
+    if rc.n_procs > 1:
+        pytest.skip("Interface bandstructure test runs serially.")
+    import matplotlib
+    import matplotlib.pyplot as plt
+    from .bandstructure import plot as plot_bands
+
+    matplotlib.use("Agg", force=True)
+    monkeypatch.setattr(plt, "show", lambda: None)
+
+    cp_files: list[str] = []
+    for idx, gap in enumerate((0.02, 0.04, 0.06)):
+        path = tmp_path / f"bands_{idx}.h5"
+        cp_files.append(str(path))
+        with h5py.File(path, "w") as f:
+            k_len = np.linspace(0.0, 1.0, 5)
+            eig = np.zeros((1, 5, 4), dtype=float)
+            eig[0, :, 0] = -1.5  # semi-core band to verify ylim suppresses split axis
+            eig[0, :, 1] = 0.2 - 0.1 * k_len
+            eig[0, :, 2] = 0.2 + gap + 0.1 * k_len
+            eig[0, :, 3] = 0.5 + 0.1 * k_len
+            f.create_dataset("/electrons/eig", data=eig)
+            g_k = f.create_group("/electrons/kpoints")
+            g_k.attrs["variant_name"] = "k-path"
+            g_k.create_dataset("k_length", data=k_len)
+            g_k.create_dataset("labels", data=np.bytes_(r"$\Gamma$,X"))
+            g_k.create_dataset("label_indices", data=np.array([0, 4]))
+            g_fill = f.create_group("/electrons/fillings")
+            g_fill.attrs["mu"] = 0.2 + 0.5 * gap
+
+    out_png = tmp_path / "compare.png"
+    plot_bands(
+        cp_files,
+        str(out_png),
+        plot_labels=["m0", "m1", "m2"],
+        units="eV",
+        relative_to_mu=True,
+        ylim=(-3.0, 3.0),
+    )
+    assert out_png.exists() and out_png.stat().st_size > 0
+    axes = plt.gcf().axes
+    assert len(axes) == 1
+    assert np.allclose(axes[0].get_ylim(), (-3.0, 3.0))
+    plt.close("all")
+
+    with pytest.raises(ValueError, match="ymin < ymax"):
+        plot_bands(cp_files[:1], str(out_png), None, "eV", ylim=(2.0, 1.0))
