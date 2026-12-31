@@ -15,6 +15,7 @@ from qimpy.dft.ions.symbols import ATOMIC_NUMBERS
 from qimpy.io import Unit
 from ._atom_data import get_atom_appearance
 from ._checkpoint import align_field_to_solute, prepare_solute_geometry, to_angstrom
+from ._isosurface import surface_nets
 
 
 class _HTMLFallback:
@@ -237,10 +238,17 @@ def x3d_view(
     if contours is not None:
         try:
             from skimage import measure
-        except ImportError as exc:
-            raise ImportError(
-                "Rendering contours requires scikit-image ('pip install scikit-image')."
-            ) from exc
+
+            def _marching_mesh(
+                field: np.ndarray, level: float
+            ) -> tuple[np.ndarray, np.ndarray]:
+                verts_m, faces_m, _, _ = measure.marching_cubes(
+                    field, level, allow_degenerate=False
+                )
+                return verts_m, faces_m
+
+        except ImportError:
+            _marching_mesh = surface_nets
 
         np.set_printoptions(
             linewidth=100, precision=5, suppress=True, threshold=sys.maxsize
@@ -254,9 +262,7 @@ def x3d_view(
                     f"Contour level must be between {field_min} and {field_max} "
                     f"for '{contour.name}'"
                 )
-            verts_mesh, faces, _, _ = measure.marching_cubes(
-                contour.field, contour.level, allow_degenerate=False
-            )
+            verts_mesh, faces = _marching_mesh(contour.field, contour.level)
             dx = 1.0 / np.array(contour.field.shape, dtype=float)
             cell_ang = RbasisT if (contour.cell is None) else np.asarray(contour.cell)
             origin_ang = (

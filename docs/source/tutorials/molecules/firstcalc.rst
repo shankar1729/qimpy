@@ -88,18 +88,44 @@ To check which data is saved in the HDF5 checkpoint file, run :code:`h5dump -H w
 which lists the data saved and their data type.
 
 Finally, let's visualize the electron density output by this calculation.
-Use :doc:`/api/qimpy.interfaces.xsf` to create `water.xsf`, containing the
+Use ``qimpy.interfaces.xsf`` to create `water.xsf`, containing the
 ionic geometry and the electron density, from HDF5 checkpoint file `water.h5`:
 
 .. code-block:: bash
 
     (qimpy) $ python -m qimpy.interfaces.xsf -c water.h5 -x water.xsf --data-symbol n
 
-You can specify 3d data to be written in the XSF file by specifying its symbol in the checkpoint file
-(electron density's symbol is **n**).
+You can specify 3D data to be written in the XSF file by specifying its symbol in the checkpoint file
+(the electron density's symbol is **n**).
 Now open the XSF file using the visualization program VESTA
 (or another program that supports XSF such as XCrysDen).
 You should initially see the water molecule torn between the
 corners of the box since it was centered at [0,0,0].
 Change the visualization boundary settings from [0,1) to [-0.5,0.5)
 to see the (intact molecule) image at the top of the page!
+(Or pass ``--center`` to ``xsf`` when ``periodic`` is disabled to center it automatically.)
+
+Alternatively, in a Jupyter notebook, you can render the structure and electron
+density isosurface directly from `water.h5` as an interactive 3D X3D widget
+using ``qimpy.interfaces.x3d``:
+
+.. code-block:: python
+
+    from qimpy.interfaces.x3d import Contour, view_checkpoint
+
+    view_checkpoint(
+        "water.h5",
+        contours=[Contour("n", level=0.05, color=(0.95, 0.85, 0.1, 0.6))],
+        center=(True, True, True),
+    )
+
+Here ``center=(True, True, True)`` rolls the `[0, 0, 0]`-centered density to the
+middle of the periodic box so the isosurface stays unbroken (for isolated calculations
+with `lattice.periodic` set to false, default ``center=True`` handles this automatically).
+Drag to rotate and scroll to zoom the resulting interactive 3D view below:
+
+.. raw:: html
+
+   <iframe src="../../_static/x3d/water_density.html"
+           style="width: 100%; height: 420px; border: 1px solid #ddd; border-radius: 4px;"
+           title="Interactive 3D electron density of H2O"></iframe>

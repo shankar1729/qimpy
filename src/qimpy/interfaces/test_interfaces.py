@@ -331,6 +331,30 @@ def test_x3d_viewer_mixed_solute_and_embedded_fluid(
     assert '<iframe srcdoc="' in html_iframe
 
 
+def test_x3d_surface_nets_unmocked(
+    tmp_path: Path,
+    h_pseudo: str,
+) -> None:
+    """Verify `view_checkpoint` generates valid X3D contours unmocked via Surface Nets."""
+    if rc.n_procs > 1:
+        pytest.skip("Interface checkpoint tests run serially.")
+    cp_path = tmp_path / "h2_sn.h5"
+    _run_dft_checkpoint(
+        cp_path,
+        h_pseudo,
+        periodic=(False, False, False),
+        center=(0.0, 0.0, 0.0),
+        coords=[["H", 0.0, 0.0, -0.1], ["H", 0.0, 0.0, 0.1]],
+    )
+    html_raw = view_checkpoint(
+        str(cp_path),
+        contours=[Contour("n", level=0.02, color=(0.0, 0.7, 1.0, 0.6))],
+        iframe=False,
+    )._repr_html_()
+    assert "<IndexedFaceSet solid='false' coordIndex='" in html_raw
+    assert "<Coordinate point='" in html_raw
+
+
 def test_slab_fluid_and_animated_xsf(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
