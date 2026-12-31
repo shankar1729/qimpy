@@ -9,3 +9,6 @@ Solids tutorials
     metals
     soc
     lattice_opt
+    magnetism
+    dft_plus_u
+    hybrids_mgga
