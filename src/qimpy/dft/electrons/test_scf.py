@@ -87,7 +87,7 @@ def test_scf_kinetic_mixing(
             ),
         )
         system.electrons.run(system)
-        var = system.electrons.scf.variable
+        var = system.electrons.optimize.variable
         assert (var.tau is not None) == bool(scale_kinetic)
         assert var.rho_atom is None
         energies.append(float(system.energy))
@@ -126,7 +126,7 @@ def test_scf_atomic_mixing(
             ),
         )
         system.electrons.run(system)
-        var = system.electrons.scf.variable
+        var = system.electrons.optimize.variable
         assert var.tau is None
         assert (var.rho_atom is not None) == bool(scale_atomic)
         assert float(system.energy["U"]) > 0.0

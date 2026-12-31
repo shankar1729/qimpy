@@ -24,6 +24,7 @@ from . import (
     Davidson,
     CheFSI,
     SCF,
+    Minimize,
     LCAO,
     Wavefunction,
 )
@@ -47,7 +48,8 @@ class Electrons(TreeNode):
     density: Density  #: Electron density and registered grid-density terms
     functionals: list[Functional]  #: Registered electronic functionals
     diagonalize: Davidson  #: Hamiltonian diagonalization method
-    scf: SCF  #: Self-consistent field method
+    optimize: SCF | Minimize  #: Electronic optimization: SCF or variational minimize
+    converge_empty_states: bool  #: Whether to converge empty bands after optimization
     C: Wavefunction  #: Electronic wavefunctions
     _n_bands_done: int  #: Number of bands in C that have been initialized
     fixed_H: (
@@ -79,6 +81,8 @@ class Electrons(TreeNode):
         davidson: dict | Davidson | None = None,
         chefsi: dict | CheFSI | None = None,
         scf: dict | SCF | None = None,
+        minimize: dict | Minimize | None = None,
+        converge_empty_states: bool = False,
         save: Mapping[str, str | Sequence[str]] | str | None = None,
     ) -> None:
         """Initialize from components and/or dictionary of options.
@@ -137,6 +141,12 @@ class Electrons(TreeNode):
             Specify only one of davidson or chefsi.
         scf
             :yaml:`Self-consistent field (SCF) iteration parameters.`
+            Specify only one of scf or minimize (defaults to scf).
+        minimize
+            :yaml:`Variational electronic total/free-energy minimization parameters.`
+            Specify only one of scf or minimize (defaults to scf).
+        converge_empty_states
+            :yaml:`Converge empty orbitals after electronic optimization.`
         save
             :yaml:`Variables to save in checkpoints for each stage.`
             Supported variables: ``C``, ``eig`` (group ``state``), ``n``, ``tau``,
@@ -252,7 +262,7 @@ class Electrons(TreeNode):
         assert self.fixed_H or (not isinstance(self.kpoints, Kpath))
 
         # Initialize LCAO subspace initializer:
-        if isinstance(lcao, bool):
+        if isinstance(lcao, (bool, np.bool_)):
             if lcao:
                 raise ValueError("lcao must be False or LCAO parameters")
             self.lcao = None
@@ -279,8 +289,15 @@ class Electrons(TreeNode):
         )
         log.info("\nDiagonalization: " + repr(self.diagonalize))
 
-        # Initialize SCF:
-        self.add_child("scf", SCF, scf, checkpoint_in, group=self.group)
+        # Initialize electronic optimizer (SCF or variational minimize):
+        self.add_child_one_of(
+            "optimize",
+            checkpoint_in,
+            TreeNode.ChildOptions("scf", SCF, scf, group=self.group),
+            TreeNode.ChildOptions("minimize", Minimize, minimize, group=self.group),
+            have_default=True,
+        )
+        self.converge_empty_states = bool(converge_empty_states)
 
     def initialize_functionals(
         self, system: dft.System, cp_el: CheckpointPath = CheckpointPath()
@@ -487,8 +504,32 @@ class Electrons(TreeNode):
                     self.eig += delta_mu
             log.info(f"\n--- Electronic optimization{suffix} ---\n")
             self.initialize_wavefunctions(system)  # LCAO / randomize
-            self.scf.update(system)
-            self.scf.optimize()
+            self.optimize.update(system)
+            self.optimize.optimize()
+            if self.converge_empty_states and (not suffix):
+                self.converge_empty(system)
+
+    def converge_empty(self, system: dft.System | None = None) -> None:
+        """Converge occupied and empty states via `self.diagonalize` at fixed potential."""
+        log.info("\n--- Converging empty states ---\n")
+        exx = self.xc.exact_exchange if hasattr(self, "xc") else None
+        use_ace = (
+            (exx is not None) and bool(exx) and exx.use_ace and (system is not None)
+        )
+        if use_ace:
+            assert (exx is not None) and (system is not None)
+            self.fillings.update(system.energy)
+            exx.update_ace(system)
+        try:
+            self.diagonalize()
+        finally:
+            if use_ace:
+                assert exx is not None
+                exx.clear_ace()
+        n_bands = self.fillings.n_bands
+        if self.C.n_bands() > n_bands:
+            self.C = self.C[:, :, :n_bands]
+            self.eig = self.eig[:, :, :n_bands]
 
     def save_variable_groups(self) -> dict[str, str | None]:
         variables: dict[str, str | None] = {"eig": "state", "C": "state"}
@@ -517,3 +558,4 @@ class Electrons(TreeNode):
             self.C[:, :, :n_bands].write(cp_path.relative("C"))
         if self.lcao is None:
             attrs["lcao"] = False
+        attrs["converge_empty_states"] = self.converge_empty_states

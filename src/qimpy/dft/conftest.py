@@ -124,6 +124,8 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
         exact_exchange: dict[str, Any] | None = None,
         vdw: dict[str, Any] | str | None = None,
         scf: dict[str, Any] | None = None,
+        minimize: dict[str, Any] | None = None,
+        converge_empty_states: bool = False,
         davidson: dict[str, Any] | None = None,
         k_path: dict[str, Any] | None = None,
         fixed_H: str | System = "",
@@ -183,6 +185,10 @@ def make_dft_system(get_test_pseudo: Callable[..., str]) -> Callable[..., System
             electrons_cfg["xc"] = xc_cfg
         if scf is not None:
             electrons_cfg["scf"] = scf
+        if minimize is not None:
+            electrons_cfg["minimize"] = minimize
+        if converge_empty_states:
+            electrons_cfg["converge_empty_states"] = True
         lattice_cfg = dict(geom.lattice_kwargs)
         if compute_stress:
             lattice_cfg["compute_stress"] = True

@@ -5,7 +5,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from qimpy import log, rc, dft
+from qimpy import log, dft
 from qimpy.io import CheckpointPath
 from qimpy.math import eighg, dagger
 from qimpy.algorithms import Minimize, MinimizeState, MatrixArray
@@ -77,13 +77,17 @@ class LCAO(Minimize[MatrixArray]):
         C_HC = el.C ^ el.hamiltonian(el.C)
         el.eig, V = eighg(C_HC, C_OC)
         el.C = el.C @ V  # Set to eigenvectors
+        n_bands = el.fillings.n_bands
+        if V.shape[-1] > n_bands:
+            el.eig = el.eig[:, :, :n_bands]
+            el.C = el.C[:, :, :n_bands]
         if (el.fillings.smearing is None) or el.fixed_H:
             return
 
         # Subspace optimization (with frozen ACE if active):
         el.deig_max = np.inf  # allow fillings to use these eigenvalues
         self.system = system
-        self._rot_prev = torch.eye(V.shape[-1], dtype=V.dtype, device=V.device)[
+        self._rot_prev = torch.eye(el.eig.shape[-1], dtype=V.dtype, device=V.device)[
             None, None
         ]
         exx = el.xc.exact_exchange
@@ -119,30 +123,9 @@ class LCAO(Minimize[MatrixArray]):
         if energy_only:
             return
         C_HC = (el.C ^ el.hamiltonian(el.C)).wait()
-        # Compute fillings constraint gradients:
-        dH_sub = C_HC - el.eig.diag_embed()  # difference in Hamiltonian
-        dH_sub_diag = dH_sub.diagonal(dim1=-2, dim2=-1).real
-        wf_eig = el.basis.w_sk * el.fillings.f_eig
-        E_mu_num = (wf_eig * dH_sub_diag).sum(dim=(1, 2))
-        E_mu_den = wf_eig.sum(dim=(1, 2))  # TODO: make this more general:
-        dist.all_reduce(E_mu_num, group=el.kpoints.group)
-        dist.all_reduce(E_mu_den, group=el.kpoints.group)
-        E_mu_den.clamp_(max=-1e-20)  # avoid 0/0 in large-gap corner cases
-        if (el.n_spins == 1) or el.fillings.M_constrain:
-            E_mu = E_mu_num / E_mu_den  # N of each spin channel constrained
-        else:
-            E_mu = E_mu_num.sum() / E_mu_den.sum()  # only total N constrained
-        E_mu = E_mu.view(-1, 1, 1, 1)
-        E_f = dH_sub - (
-            torch.eye(el.fillings.n_bands, device=rc.device)[None, None] * E_mu
-        )
-        # Compute auxiliary hamiltonian gradient:
-        delta_f = el.fillings.f[..., None] - el.fillings.f[:, :, None, :]
-        delta_eig = el.eig[..., None] - el.eig[:, :, None, :]
-        f_eig_mat = torch.where(
-            delta_eig.abs() < 1e-6, el.fillings.f_eig.diag_embed(), delta_f / delta_eig
-        )
-        E_H_aux = el.basis.w_sk[..., None] * (E_f * f_eig_mat)
+        # Compute fillings constraint gradients and auxiliary hamiltonian gradient:
+        dH_sub = C_HC - el.eig.diag_embed()
+        E_f, E_H_aux = el.fillings.aux_gradient(dH_sub)
         K_E_H_aux = -E_f  # drop f' and weights in preconditioned gradient
         # Transform back to original rotation (which CG remains in):
         dagger_rot_prev = dagger(self._rot_prev)

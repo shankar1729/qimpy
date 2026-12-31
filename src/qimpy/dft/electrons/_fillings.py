@@ -413,12 +413,13 @@ class Fillings(TreeNode):
         n_prev = self.n_electrons
         solver.solve(i_free)
 
-        # Transiently clamp |Delta N| between updates in fixed-mu mode:
+        # Transiently clamp |Delta N| between updates in fixed-mu SCF mode:
         n_unclamped = solver.NM[0].item()
         charge_clamped = False
         if (
             self.mu_constrain
             and (not el.fixed_H)
+            and isinstance(getattr(el, "optimize", None), dft.electrons.SCF)
             and math.isfinite(self._n_step_max)
             and (abs(n_unclamped - n_prev) > self._n_step_max)
         ):
@@ -429,6 +430,52 @@ class Fillings(TreeNode):
             solver.solve(np.concatenate(([0], i_free)))
 
         self._apply_nm_results(energy, solver, n_unclamped, charge_clamped)
+
+    def aux_gradient(self, dH_sub: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute constrained free-energy derivatives `(E_f, E_H_aux)` wrt auxiliary
+        Hamiltonian from `dH_sub = H_sub - diag(eig)` (assuming `smearing` is active).
+        """
+        assert self.sigma is not None
+        el = self.electrons
+        eig = el.eig[..., : self.n_bands]
+        w_sk = el.basis.w_sk
+
+        # Account for N / M constraints via Lagrange-multiplier shifts (dmu, dB):
+        w_NM = self._get_nm_weights(eig)
+        n_nm = w_NM.shape[0]
+        i_free = np.where([not self.mu_constrain] + [self.M_constrain] * (n_nm - 1))[0]
+        if len(i_free):
+            dH_sub_diag = dH_sub.diagonal(dim1=-2, dim2=-1).real
+            wf_eig = w_sk * self.f_eig
+            w_free = w_NM[i_free]  # (n_free, s_or_1, k_or_1, b_or_1)
+            rhs = (w_free * (wf_eig * dH_sub_diag)[None]).sum(dim=(1, 2, 3))
+            jac = ((w_free[:, None] * w_free[None, :]) * wf_eig[None, None]).sum(
+                dim=(2, 3, 4)
+            )
+            if el.kpoints.group.size() > 1:
+                dist.all_reduce(rhs, group=el.kpoints.group)
+                dist.all_reduce(jac, group=el.kpoints.group)
+            # Small negative regularization avoids 0/0 in large-gap insulators:
+            jac -= 1e-20 * torch.eye(len(i_free), dtype=jac.dtype, device=jac.device)
+            d_lambda = torch.linalg.solve(jac, rhs)
+            shift = (d_lambda.view(-1, 1, 1, 1) * w_free).sum(dim=0)
+            eye = torch.eye(self.n_bands, dtype=dH_sub.dtype, device=rc.device)[
+                None, None
+            ]
+            E_f = dH_sub - shift.unsqueeze(-1) * eye
+        else:
+            E_f = dH_sub
+
+        # Propagate through smearing function: (f_i - f_j) / (eig_i - eig_j):
+        delta_f = self.f[..., None] - self.f[:, :, None, :]
+        delta_eig = eig[..., None] - eig[:, :, None, :]
+        f_eig_avg = 0.5 * (self.f_eig[..., None] + self.f_eig[:, :, None, :])
+        deg_mask = delta_eig.abs() < 1e-6
+        delta_eig_safe = torch.where(deg_mask, 1.0, delta_eig)
+        f_eig_mat = torch.where(deg_mask, f_eig_avg, delta_f / delta_eig_safe)
+        E_H_aux = w_sk[..., None] * (E_f * f_eig_mat)
+        E_H_aux = 0.5 * (E_H_aux + E_H_aux.conj().transpose(-2, -1))
+        return E_f, E_H_aux
 
     def save_variable_groups(self) -> dict[str, str | None]:
         return {"f": "state"}
