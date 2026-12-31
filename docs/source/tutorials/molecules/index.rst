@@ -5,5 +5,6 @@ Molecules tutorials
     :maxdepth: 1
 
     firstcalc
+    coulomb_trunc
     geometryopt
     openshell
