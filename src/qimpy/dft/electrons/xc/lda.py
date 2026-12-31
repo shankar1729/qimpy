@@ -16,7 +16,7 @@ def ke_tf(scale_factor: float = 1.0) -> Functional:
         name="Thomas-Fermi LDA KE",
         has_kinetic=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(_ke_tf),
+        _apply=rc.compile(_ke_tf, domain="xc", reps="low"),
     )
 
 
@@ -26,7 +26,7 @@ def x_slater(scale_factor: float = 1.0) -> Functional:
         name="Slater LDA exchange",
         has_exchange=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(_x_slater),
+        _apply=rc.compile(_x_slater, domain="xc", reps="low"),
     )
 
 
@@ -36,8 +36,12 @@ def c_pz(scale_factor: float = 1.0) -> Functional:
         name="Perdew-Zunger LDA correlation",
         has_correlation=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinUnpolarized(SpinInterpolate1, _C_PZ)),
-        _apply_spin=rc.compile(SpinPolarized(SpinInterpolate2, _C_PZ)),
+        _apply=rc.compile(
+            SpinUnpolarized(SpinInterpolate1, _C_PZ), domain="xc", reps="low"
+        ),
+        _apply_spin=rc.compile(
+            SpinPolarized(SpinInterpolate2, _C_PZ), domain="xc", reps="low"
+        ),
     )
 
 
@@ -55,9 +59,15 @@ def c_pw(high_precision: bool, scale_factor: float = 1.0) -> Functional:
         name="Perdew-Zunger LDA correlation",
         has_correlation=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinUnpolarized(SpinInterpolate1, _C_PW, high_precision)),
+        _apply=rc.compile(
+            SpinUnpolarized(SpinInterpolate1, _C_PW, high_precision),
+            domain="xc",
+            reps="low",
+        ),
         _apply_spin=rc.compile(
-            SpinPolarized(SpinInterpolate3, _C_PW, stiffness_scale, high_precision)
+            SpinPolarized(SpinInterpolate3, _C_PW, stiffness_scale, high_precision),
+            domain="xc",
+            reps="low",
         ),
     )
 
@@ -68,8 +78,12 @@ def c_vwn(scale_factor: float = 1.0) -> Functional:
         name="Vosko-Wilk-Nusair LDA correlation",
         has_correlation=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinUnpolarized(SpinInterpolate1, _C_VWN)),
-        _apply_spin=rc.compile(SpinPolarized(SpinInterpolate3, _C_VWN)),
+        _apply=rc.compile(
+            SpinUnpolarized(SpinInterpolate1, _C_VWN), domain="xc", reps="low"
+        ),
+        _apply_spin=rc.compile(
+            SpinPolarized(SpinInterpolate3, _C_VWN), domain="xc", reps="low"
+        ),
     )
 
 
@@ -80,8 +94,12 @@ def xc_teter(scale_factor: float = 1.0) -> Functional:
         has_exchange=True,
         has_correlation=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinUnpolarized(_XC_TeterUnpolarized)),
-        _apply_spin=rc.compile(SpinPolarized(_XC_TeterPolarized)),
+        _apply=rc.compile(
+            SpinUnpolarized(_XC_TeterUnpolarized), domain="xc", reps="low"
+        ),
+        _apply_spin=rc.compile(
+            SpinPolarized(_XC_TeterPolarized), domain="xc", reps="low"
+        ),
     )
 
 

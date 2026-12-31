@@ -18,7 +18,7 @@ def x_pbe(sol: bool, scale_factor: float = 1.0) -> Functional:
         has_exchange=True,
         needs_sigma=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinScaled(_X_PBE, sol)),
+        _apply=rc.compile(SpinScaled(_X_PBE, sol), domain="xc", reps="low"),
     )
 
 
@@ -29,7 +29,7 @@ def x_wpbe(omega: float = 0.11, scale_factor: float = 1.0) -> Functional:
         has_exchange=True,
         needs_sigma=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinScaled(_X_wPBE, omega)),
+        _apply=rc.compile(SpinScaled(_X_wPBE, omega), domain="xc", reps="low"),
     )
 
 
@@ -40,8 +40,12 @@ def c_pbe(sol: bool, scale_factor: float = 1.0) -> Functional:
         has_correlation=True,
         needs_sigma=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinUnpolarized(_C_PBE, SpinInterpolate1, sol)),
-        _apply_spin=rc.compile(SpinPolarized(_C_PBE, SpinInterpolate3, sol)),
+        _apply=rc.compile(
+            SpinUnpolarized(_C_PBE, SpinInterpolate1, sol), domain="xc", reps="low"
+        ),
+        _apply_spin=rc.compile(
+            SpinPolarized(_C_PBE, SpinInterpolate3, sol), domain="xc", reps="low"
+        ),
     )
 
 

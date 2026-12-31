@@ -20,7 +20,7 @@ def x_tpss(rev: bool, scale_factor: float = 1.0) -> Functional:
         needs_sigma=True,
         needs_tau=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinScaled(_X_TPSS, rev)),
+        _apply=rc.compile(SpinScaled(_X_TPSS, rev), domain="xc", reps="low"),
     )
 
 
@@ -32,8 +32,16 @@ def c_tpss(rev: bool, scale_factor: float = 1.0) -> Functional:
         needs_sigma=True,
         needs_tau=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinUnpolarized(_C_TPSS, SpinInterpolate3, rev, False)),
-        _apply_spin=rc.compile(SpinPolarized(_C_TPSS, SpinInterpolate3, rev, True)),
+        _apply=rc.compile(
+            SpinUnpolarized(_C_TPSS, SpinInterpolate3, rev, False),
+            domain="xc",
+            reps="low",
+        ),
+        _apply_spin=rc.compile(
+            SpinPolarized(_C_TPSS, SpinInterpolate3, rev, True),
+            domain="xc",
+            reps="low",
+        ),
     )
 
 
@@ -49,7 +57,7 @@ def x_scan(variant: str = "r2scan", scale_factor: float = 1.0) -> Functional:
         needs_sigma=True,
         needs_tau=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(SpinScaled(_X_SCAN, variant)),
+        _apply=rc.compile(SpinScaled(_X_SCAN, variant), domain="xc", reps="low"),
     )
 
 
@@ -62,8 +70,8 @@ def c_scan(variant: str = "r2scan", scale_factor: float = 1.0) -> Functional:
         needs_sigma=True,
         needs_tau=True,
         scale_factor=scale_factor,
-        _apply=rc.compile(_C_SCAN(variant, False)),
-        _apply_spin=rc.compile(_C_SCAN(variant, True)),
+        _apply=rc.compile(_C_SCAN(variant, False), domain="xc", reps="low"),
+        _apply_spin=rc.compile(_C_SCAN(variant, True), domain="xc", reps="low"),
     )
 
 

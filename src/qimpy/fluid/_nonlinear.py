@@ -768,7 +768,7 @@ class _DielectricLookup:
             torch.tensor(samples, dtype=torch.double, device=rc.device)
         )
         self.poly_coeff = quintic_spline.get_poly_coeff(coeff)
-        self._kernel = rc.compile(_dielectric_kernel)
+        self._kernel = rc.compile(_dielectric_kernel, domain="fluid", reps="high")
 
     def apply(
         self,
@@ -883,7 +883,7 @@ class _ScreeningLookup:
             torch.tensor(samples, dtype=torch.double, device=rc.device), odd=True
         )
         self.poly_coeff = quintic_spline.get_poly_coeff(coeff)
-        self._kernel = rc.compile(_screening_kernel)
+        self._kernel = rc.compile(_screening_kernel, domain="fluid", reps="high")
 
         # Maximum screening charge densities set by packing volumes and spline endpoints:
         abs_Z = abs(Z_anion)

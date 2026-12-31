@@ -78,7 +78,11 @@ class Geometry(TreeNode):
         self.is_spatial = neighbors.shape[1] > 0  # else, pure dynamics
         self.neighbors = rc.from_np(neighbors)
         self.reconstruct = rc.from_np(reconstruct)
-        self._face_limiter = rc.compile(_face_limiter) if compile else _face_limiter
+        self._face_limiter = (
+            rc.compile(_face_limiter, domain="transport", reps="high")
+            if compile
+            else _face_limiter
+        )
 
         # Get properties of local faces and their mapping to cells:
         face_weights, face_map = self.mesh.get_face_weights()
