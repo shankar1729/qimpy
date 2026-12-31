@@ -1,0 +1,138 @@
+
+        <!DOCTYPE html>
+        <html><head><title>QimPy 3D visualization</title>
+        <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/x3dom@1.8.3/x3dom.css"/>
+        <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/x3dom@1.8.3/x3dom.js"></script>
+        <style>
+          html, body, x3d { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; }
+        </style>
+        </head>
+        <body><X3D><Scene>
+        
+            <Transform DEF='atom_0' translation="0.0000 0.0000 0.0000">
+            <Shape DEF='atom_shape_14'><Appearance><Material diffuseColor='0.941 0.784 0.627' specularColor='0.5 0.5 0.5'/></Appearance><Sphere radius='1.11'/></Shape>
+            </Transform>
+            
+            <Transform DEF='atom_1' translation="1.7939 1.7939 1.7939">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_2' translation="2.9899 2.9899 0.0000">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_3' translation="4.7838 4.7838 1.7939">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_4' translation="2.9899 0.0000 2.9899">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_5' translation="4.7838 1.7939 4.7838">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_6' translation="5.9797 2.9899 2.9899">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_7' translation="7.7736 4.7838 4.7838">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_8' translation="0.0000 2.9899 2.9899">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_9' translation="1.7939 4.7838 4.7838">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_10' translation="2.9899 5.9797 2.9899">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_11' translation="4.7838 7.7736 4.7838">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_12' translation="2.9899 2.9899 5.9797">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_13' translation="4.7838 4.7838 7.7736">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_14' translation="5.9797 5.9797 5.9797">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+            <Transform DEF='atom_15' translation="7.7736 7.7736 7.7736">
+            <Shape USE='atom_shape_14'/>
+            </Transform>
+            
+        <Shape>
+        <Appearance><Material diffuseColor='0 0 0' specularColor='0 0 0'/></Appearance>
+        <IndexedLineSet coordIndex='0 1 3 2 0 -1 4 5 7 6 4 -1 0 4 -1 1 5 -1 2 6 -1 3 7 -1'>
+        <Coordinate DEF='cell_coords' point='0.0000 0.0000 0.0000 2.9899 2.9899 0.0000 2.9899 0.0000 2.9899 5.9797 2.9899 2.9899 0.0000 2.9899 2.9899 2.9899 5.9797 2.9899 2.9899 2.9899 5.9797 5.9797 5.9797 5.9797'/>
+        </IndexedLineSet>
+        </Shape>
+        <TimeSensor DEF='clock' cycleInterval='2.5' loop='true'></TimeSensor>
+<PositionInterpolator DEF='pos_0' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='0.0000 0.0000 0.0000 0.1188 0.1188 0.1188 0.1485 0.1485 0.1485 0.1138 0.1138 0.1138 0.1316 0.1316 0.1316 0.1339 0.1339 0.1339 0.1339 0.1339 0.1339 0.1342 0.1342 0.1342 0.1355 0.1355 0.1355 0.1364 0.1364 0.1364 0.1364 0.1364 0.1364'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_0' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_0' fromField='value_changed' toNode='atom_0' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_1' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='1.7939 1.7939 1.7939 1.6127 1.6127 1.6127 1.4967 1.4967 1.4967 1.5247 1.5247 1.5247 1.5084 1.5084 1.5084 1.5049 1.5049 1.5049 1.5035 1.5035 1.5035 1.5021 1.5021 1.5021 1.5033 1.5033 1.5033 1.5038 1.5038 1.5038 1.5038 1.5038 1.5038'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_1' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_1' fromField='value_changed' toNode='atom_1' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_2' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='2.9899 2.9899 0.0000 2.9998 2.9998 0.1285 2.9056 2.9056 0.1186 2.8583 2.8583 0.0865 2.8775 2.8775 0.1063 2.8763 2.8763 0.1118 2.8718 2.8718 0.1161 2.8654 2.8654 0.1261 2.8684 2.8684 0.1323 2.8705 2.8705 0.1357 2.8705 2.8705 0.1357'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_2' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_2' fromField='value_changed' toNode='atom_2' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_3' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='4.7838 4.7838 1.7939 4.4937 4.4937 1.6223 4.2538 4.2538 1.4669 4.2691 4.2691 1.4973 4.2543 4.2543 1.4831 4.2473 4.2473 1.4828 4.2414 4.2414 1.4857 4.2334 4.2334 1.4940 4.2362 4.2362 1.5001 4.2378 4.2378 1.5030 4.2378 4.2378 1.5030'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_3' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_3' fromField='value_changed' toNode='atom_3' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_4' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='2.9899 0.0000 2.9899 2.9998 0.1285 2.9998 2.9056 0.1186 2.9056 2.8583 0.0865 2.8583 2.8775 0.1063 2.8775 2.8763 0.1118 2.8763 2.8718 0.1161 2.8718 2.8654 0.1261 2.8654 2.8684 0.1323 2.8684 2.8705 0.1357 2.8705 2.8705 0.1357 2.8705'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_4' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_4' fromField='value_changed' toNode='atom_4' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_5' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='4.7838 1.7939 4.7838 4.4937 1.6223 4.4937 4.2538 1.4669 4.2538 4.2691 1.4973 4.2691 4.2543 1.4831 4.2543 4.2473 1.4828 4.2473 4.2414 1.4857 4.2414 4.2334 1.4940 4.2334 4.2362 1.5001 4.2362 4.2378 1.5030 4.2378 4.2378 1.5030 4.2378'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_5' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_5' fromField='value_changed' toNode='atom_5' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_6' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='5.9797 2.9899 2.9899 5.8808 3.0095 3.0095 5.6627 2.8757 2.8757 5.6027 2.8309 2.8309 5.6235 2.8523 2.8523 5.6188 2.8542 2.8542 5.6096 2.8540 2.8540 5.5967 2.8573 2.8573 5.6012 2.8652 2.8652 5.6045 2.8697 2.8697 5.6045 2.8697 2.8697'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_6' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_6' fromField='value_changed' toNode='atom_6' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_7' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='7.7736 4.7838 4.7838 7.3746 4.5033 4.5033 7.0109 4.2239 4.2239 7.0136 4.2418 4.2418 7.0003 4.2290 4.2290 6.9898 4.2252 4.2252 6.9793 4.2236 4.2236 6.9646 4.2252 4.2252 6.9690 4.2330 4.2330 6.9719 4.2371 4.2371 6.9719 4.2371 4.2371'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_7' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_7' fromField='value_changed' toNode='atom_7' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_8' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='0.0000 2.9899 2.9899 0.1285 2.9998 2.9998 0.1186 2.9056 2.9056 0.0865 2.8583 2.8583 0.1063 2.8775 2.8775 0.1118 2.8763 2.8763 0.1161 2.8718 2.8718 0.1261 2.8654 2.8654 0.1323 2.8684 2.8684 0.1357 2.8705 2.8705 0.1357 2.8705 2.8705'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_8' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_8' fromField='value_changed' toNode='atom_8' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_9' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='1.7939 4.7838 4.7838 1.6223 4.4937 4.4937 1.4669 4.2538 4.2538 1.4973 4.2691 4.2691 1.4831 4.2543 4.2543 1.4828 4.2473 4.2473 1.4857 4.2414 4.2414 1.4940 4.2334 4.2334 1.5001 4.2362 4.2362 1.5030 4.2378 4.2378 1.5030 4.2378 4.2378'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_9' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_9' fromField='value_changed' toNode='atom_9' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_10' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='2.9899 5.9797 2.9899 3.0095 5.8808 3.0095 2.8757 5.6627 2.8757 2.8309 5.6027 2.8309 2.8523 5.6235 2.8523 2.8542 5.6188 2.8542 2.8540 5.6096 2.8540 2.8573 5.5967 2.8573 2.8652 5.6012 2.8652 2.8697 5.6045 2.8697 2.8697 5.6045 2.8697'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_10' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_10' fromField='value_changed' toNode='atom_10' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_11' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='4.7838 7.7736 4.7838 4.5033 7.3746 4.5033 4.2239 7.0109 4.2239 4.2418 7.0136 4.2418 4.2290 7.0003 4.2290 4.2252 6.9898 4.2252 4.2236 6.9793 4.2236 4.2252 6.9646 4.2252 4.2330 6.9690 4.2330 4.2371 6.9719 4.2371 4.2371 6.9719 4.2371'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_11' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_11' fromField='value_changed' toNode='atom_11' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_12' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='2.9899 2.9899 5.9797 3.0095 3.0095 5.8808 2.8757 2.8757 5.6627 2.8309 2.8309 5.6027 2.8523 2.8523 5.6235 2.8542 2.8542 5.6188 2.8540 2.8540 5.6096 2.8573 2.8573 5.5967 2.8652 2.8652 5.6012 2.8697 2.8697 5.6045 2.8697 2.8697 5.6045'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_12' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_12' fromField='value_changed' toNode='atom_12' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_13' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='4.7838 4.7838 7.7736 4.5033 4.5033 7.3746 4.2239 4.2239 7.0109 4.2418 4.2418 7.0136 4.2290 4.2290 7.0003 4.2252 4.2252 6.9898 4.2236 4.2236 6.9793 4.2252 4.2252 6.9646 4.2330 4.2330 6.9690 4.2371 4.2371 6.9719 4.2371 4.2371 6.9719'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_13' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_13' fromField='value_changed' toNode='atom_13' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_14' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='5.9797 5.9797 5.9797 5.8904 5.8904 5.8904 5.6328 5.6328 5.6328 5.5754 5.5754 5.5754 5.5982 5.5982 5.5982 5.5967 5.5967 5.5967 5.5919 5.5919 5.5919 5.5885 5.5885 5.5885 5.5981 5.5981 5.5981 5.6038 5.6038 5.6038 5.6038 5.6038 5.6038'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_14' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_14' fromField='value_changed' toNode='atom_14' toField='set_translation'></ROUTE>
+<PositionInterpolator DEF='pos_15' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='7.7736 7.7736 7.7736 7.3843 7.3843 7.3843 6.9810 6.9810 6.9810 6.9862 6.9862 6.9862 6.9750 6.9750 6.9750 6.9676 6.9676 6.9676 6.9615 6.9615 6.9615 6.9565 6.9565 6.9565 6.9659 6.9659 6.9659 6.9711 6.9711 6.9711 6.9711 6.9711 6.9711'></PositionInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='pos_15' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='pos_15' fromField='value_changed' toNode='atom_15' toField='set_translation'></ROUTE>
+<CoordinateInterpolator DEF='cell_interp' key='0.000000 0.100000 0.200000 0.300000 0.400000 0.500000 0.600000 0.700000 0.800000 0.900000 1.000000' keyValue='0.0000 0.0000 0.0000 2.9899 2.9899 0.0000 2.9899 0.0000 2.9899 5.9797 2.9899 2.9899 0.0000 2.9899 2.9899 2.9899 5.9797 2.9899 2.9899 2.9899 5.9797 5.9797 5.9797 5.9797, 0.0000 0.0000 0.0000 2.8810 2.8810 0.0097 2.8810 0.0097 2.8810 5.7620 2.8906 2.8906 0.0097 2.8810 2.8810 2.8906 5.7620 2.8906 2.8906 2.8906 5.7620 5.7716 5.7716 5.7716, 0.0000 0.0000 0.0000 2.7571 2.7571 -0.0299 2.7571 -0.0299 2.7571 5.5142 2.7272 2.7272 -0.0299 2.7571 2.7571 2.7272 5.5142 2.7272 2.7272 2.7272 5.5142 5.4843 5.4843 5.4843, 0.0000 0.0000 0.0000 2.7445 2.7445 -0.0273 2.7445 -0.0273 2.7445 5.4889 2.7171 2.7171 -0.0273 2.7445 2.7445 2.7171 5.4889 2.7171 2.7171 2.7171 5.4889 5.4616 5.4616 5.4616, 0.0000 0.0000 0.0000 2.7459 2.7459 -0.0253 2.7459 -0.0253 2.7459 5.4919 2.7207 2.7207 -0.0253 2.7459 2.7459 2.7207 5.4919 2.7207 2.7207 2.7207 5.4919 5.4666 5.4666 5.4666, 0.0000 0.0000 0.0000 2.7424 2.7424 -0.0221 2.7424 -0.0221 2.7424 5.4849 2.7203 2.7203 -0.0221 2.7424 2.7424 2.7203 5.4849 2.7203 2.7203 2.7203 5.4849 5.4627 5.4627 5.4627, 0.0000 0.0000 0.0000 2.7379 2.7379 -0.0178 2.7379 -0.0178 2.7379 5.4758 2.7201 2.7201 -0.0178 2.7379 2.7379 2.7201 5.4758 2.7201 2.7201 2.7201 5.4758 5.4580 5.4580 5.4580, 0.0000 0.0000 0.0000 2.7312 2.7312 -0.0081 2.7312 -0.0081 2.7312 5.4625 2.7231 2.7231 -0.0081 2.7312 2.7312 2.7231 5.4625 2.7231 2.7231 2.7231 5.4625 5.4544 5.4544 5.4544, 0.0000 0.0000 0.0000 2.7329 2.7329 -0.0032 2.7329 -0.0032 2.7329 5.4657 2.7297 2.7297 -0.0032 2.7329 2.7329 2.7297 5.4657 2.7297 2.7297 2.7297 5.4657 5.4626 5.4626 5.4626, 0.0000 0.0000 0.0000 2.7341 2.7341 -0.0008 2.7341 -0.0008 2.7341 5.4681 2.7333 2.7333 -0.0008 2.7341 2.7341 2.7333 5.4681 2.7333 2.7333 2.7333 5.4681 5.4674 5.4674 5.4674, 0.0000 0.0000 0.0000 2.7341 2.7341 -0.0008 2.7341 -0.0008 2.7341 5.4681 2.7333 2.7333 -0.0008 2.7341 2.7341 2.7333 5.4681 2.7333 2.7333 2.7333 5.4681 5.4674 5.4674 5.4674'></CoordinateInterpolator>
+<ROUTE fromNode='clock' fromField='fraction_changed' toNode='cell_interp' toField='set_fraction'></ROUTE>
+<ROUTE fromNode='cell_interp' fromField='value_changed' toNode='cell_coords' toField='point'></ROUTE>
+
+        <Viewpoint
+        position='3.9 3.9 24.1'
+        centerOfRotation='3.9 3.9 3.9'/>
+        </Scene></X3D></body></html>

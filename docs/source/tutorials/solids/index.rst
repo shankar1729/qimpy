@@ -7,4 +7,5 @@ Solids tutorials
     bz
     band_structures
     metals
-    soc 
+    soc
+    lattice_opt
