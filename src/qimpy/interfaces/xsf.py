@@ -30,8 +30,8 @@ import numpy as np
 from qimpy.io import Unit
 from ._checkpoint import (
     align_field_to_solute,
-    get_ion_symbols,
     prepare_solute_geometry,
+    read_trajectory,
     to_angstrom,
 )
 
@@ -114,24 +114,21 @@ def write_xsf(
     to_ang = Unit.convert(1, "Angstrom").value
     with h5py.File(checkpoint, "r") as h5_file, open(xsf_file, "w") as f:
         if animated:
-            symbols = get_ion_symbols(h5_file)
-            lattice = h5_file["lattice"]
-            history = h5_file["geometry/action/history"]
-            fractional_positions = history["positions"][:]
-            animsteps = fractional_positions.shape[0]
+            Rbasis_steps, frac_steps, symbols, _ = read_trajectory(
+                h5_file, center=center
+            )
+            animsteps = frac_steps.shape[0]
             print_header(f, animated, animsteps)
 
-            if lattice.attrs["movable"]:
-                lattice_vecs = history["Rbasis"][:] * to_ang
-                positions = np.einsum(
-                    "ijk,ilk->ilj", lattice_vecs, fractional_positions
-                )
+            if bool(h5_file["lattice"].attrs.get("movable", False)):
+                lattice_vecs = Rbasis_steps * to_ang
+                positions = np.einsum("ijk,ilk->ilj", lattice_vecs, frac_steps)
                 for n, vec_n, pos_n in zip(range(animsteps), lattice_vecs, positions):
                     print_lattice_vecs(f, vec_n, f"{n + 1}")
                     print_positions(f, symbols, pos_n, f"{n + 1}")
             else:
-                lattice_vecs = np.asarray(lattice.attrs["Rbasis"], dtype=float) * to_ang
-                positions = np.einsum("ij,klj->kli", lattice_vecs, fractional_positions)
+                lattice_vecs = Rbasis_steps[0] * to_ang
+                positions = np.einsum("ij,klj->kli", lattice_vecs, frac_steps)
                 print_lattice_vecs(f, lattice_vecs, "")
                 for n, pos_n in enumerate(positions):
                     print_positions(f, symbols, pos_n, f"{n + 1}")

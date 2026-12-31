@@ -446,6 +446,38 @@ def prepare_solute_geometry(
     )
 
 
+def read_trajectory(
+    h5_file: h5py.File,
+    center: bool | Sequence[bool] = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[bool, bool, bool]]:
+    """Read `(Rbasis_steps, positions_steps, symbols, periodic)` from `geometry/action/history`.
+
+    Returns `Rbasis_steps` `(n_steps, 3, 3)` [Bohr] and fractional `positions_steps`
+    `(n_steps, n_ions, 3)`, centering non-periodic directions when `center` is enabled.
+    """
+    Rbasis_sol, _, symbols, periodic, center_sol = get_geometry(h5_file)
+    lattice = h5_file["lattice"]
+    history = h5_file["geometry/action/history"]
+    positions_steps = np.asarray(history["positions"][:], dtype=float)
+    n_steps = positions_steps.shape[0]
+    if bool(lattice.attrs.get("movable", False)):
+        Rbasis_steps = np.asarray(history["Rbasis"][:], dtype=float)
+    else:
+        Rbasis_steps = np.broadcast_to(Rbasis_sol[None], (n_steps, 3, 3)).copy()
+
+    wrap_axes = resolve_center_axes(periodic, center)
+    if any(wrap_axes):
+        shape_sol = np.asarray(h5_file["grid"].attrs["shape"], dtype=int)
+        iv_center_sol = np.round(center_sol * shape_sol).astype(int)
+        shift_frac = (
+            np.where(wrap_axes, (shape_sol // 2) - iv_center_sol, 0) / shape_sol
+        )
+        positions_steps = positions_steps + shift_frac[None, None, :]
+        positions_steps[..., wrap_axes] %= 1.0
+
+    return Rbasis_steps, positions_steps, symbols, periodic
+
+
 def to_angstrom(
     Rbasis_bohr: np.ndarray, positions_frac: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:

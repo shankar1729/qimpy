@@ -413,3 +413,25 @@ def test_slab_fluid_and_animated_xsf(
     write_xsf(str(cp_path), str(axsf_path), animated=True)
     axsf_text = axsf_path.read_text()
     assert "ANIMSTEPS " in axsf_text and "PRIMCOORD 1" in axsf_text
+
+    # Animated X3D trajectory on the same relaxed checkpoint:
+    frames = read_checkpoint(str(cp_path), animated=True)
+    assert isinstance(frames, list) and len(frames) >= 2
+    anim_html = view_checkpoint(str(cp_path), animated=True, iframe=False)._repr_html_()
+    assert "<TimeSensor" in anim_html
+    assert "<PositionInterpolator" in anim_html
+    assert "<ROUTE " in anim_html
+    assert "<CoordinateInterpolator" not in anim_html
+    with pytest.raises(ValueError, match="Contours are not supported"):
+        view_checkpoint(
+            str(cp_path),
+            contours=[Contour("n", 0.02, (0, 0.5, 1, 0.5))],
+            animated=True,
+        )
+
+    # Verify movable lattice animates cell coordinates via CoordinateInterpolator too:
+    frames[1].cell = frames[1].cell * 1.1
+    from .x3d import x3d_view
+
+    movable_html = x3d_view(frames, iframe=False)._repr_html_()
+    assert "<CoordinateInterpolator DEF='cell_interp'" in movable_html

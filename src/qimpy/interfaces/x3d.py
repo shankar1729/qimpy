@@ -14,7 +14,12 @@ import numpy as np
 from qimpy.dft.ions.symbols import ATOMIC_NUMBERS
 from qimpy.io import Unit
 from ._atom_data import get_atom_appearance
-from ._checkpoint import align_field_to_solute, prepare_solute_geometry, to_angstrom
+from ._checkpoint import (
+    align_field_to_solute,
+    prepare_solute_geometry,
+    read_trajectory,
+    to_angstrom,
+)
 from ._isosurface import surface_nets
 
 
@@ -100,14 +105,16 @@ def read_checkpoint(
     checkpoint_file: str,
     contours: Sequence[Contour] | None = None,
     *,
+    animated: bool = False,
     center: bool | Sequence[bool] = True,
-) -> Structure:
-    """Read atomic structure and optional scalar contour fields from a QimPy checkpoint.
+) -> Structure | list[Structure]:
+    """Read atomic structure (or animated trajectory) and optional contours from checkpoint.
 
-    The returned :class:`Structure` always uses the original solute unit cell and
-    atomic geometry regardless of which electronic, orbital, or fluid contours are
-    requested. Any embedded fluid contours on an expanded cell are centered onto
-    `lattice.center` inside the solute box so fluid and electron surfaces align cleanly.
+    The returned :class:`Structure` (or list of :class:`Structure` frames when
+    `animated=True`) always uses the solute unit cell and atomic geometry regardless
+    of which electronic, orbital, or fluid contours are requested. Any embedded fluid
+    contours on an expanded cell are centered onto `lattice.center` inside the
+    solute box so fluid and electron surfaces align cleanly.
 
     Parameters
     ----------
@@ -115,7 +122,9 @@ def read_checkpoint(
         Path to QimPy HDF5 checkpoint file.
     contours
         Optional sequence of :class:`Contour` specs whose `field`, `cell`, and
-        `origin` are populated in place.
+        `origin` are populated in place (not supported when `animated=True`).
+    animated
+        Read trajectory frames from `geometry/action/history` as a `list[Structure]`.
     center
         Shift non-periodic directions so `lattice.center` sits at fractional `0.5`
         of the solute box (`True`, default), keeping non-periodic solute isosurfaces
@@ -124,6 +133,26 @@ def read_checkpoint(
     """
     to_ang = Unit.convert(1, "Angstrom").value
     with h5py.File(checkpoint_file, "r") as h5_file:
+        if animated:
+            if contours is not None:
+                raise ValueError("Contours are not supported with animated=True.")
+            Rbasis_steps, frac_steps, symbols, periodic = read_trajectory(
+                h5_file, center=center
+            )
+            sym_list = symbols.tolist()
+            frames: list[Structure] = []
+            for Rbasis_i, frac_i in zip(Rbasis_steps, frac_steps):
+                lattice_ang, positions_ang = to_angstrom(Rbasis_i, frac_i)
+                frames.append(
+                    Structure(
+                        sym_list,
+                        positions=positions_ang,
+                        cell=lattice_ang.T,
+                        pbc=periodic,
+                    )
+                )
+            return frames
+
         (
             Rbasis_sol,
             pos_disp,
@@ -160,6 +189,68 @@ def read_checkpoint(
         )
 
 
+def _format_vec_list(arr: np.ndarray) -> str:
+    return " ".join(f"{val:.4f}" for val in arr.reshape(-1))
+
+
+def _write_contours_x3d(
+    output: StringIO,
+    contours: Sequence[Contour],
+    RbasisT: np.ndarray,
+) -> None:
+    """Append X3D `<IndexedFaceSet>` meshes for `contours` onto `output`."""
+    try:
+        from skimage import measure
+
+        def _marching_mesh(
+            field: np.ndarray, level: float
+        ) -> tuple[np.ndarray, np.ndarray]:
+            verts_m, faces_m, _, _ = measure.marching_cubes(
+                field, level, allow_degenerate=False
+            )
+            return verts_m, faces_m
+
+    except ImportError:
+        _marching_mesh = surface_nets
+
+    np.set_printoptions(
+        linewidth=100, precision=5, suppress=True, threshold=sys.maxsize
+    )
+    for contour in contours:
+        assert contour.field is not None
+        field_min = float(contour.field.min())
+        field_max = float(contour.field.max())
+        if not (field_min < contour.level < field_max):
+            raise ValueError(
+                f"Contour level must be between {field_min} and {field_max} "
+                f"for '{contour.name}'"
+            )
+        verts_mesh, faces = _marching_mesh(contour.field, contour.level)
+        dx = 1.0 / np.array(contour.field.shape, dtype=float)
+        cell_ang = RbasisT if (contour.cell is None) else np.asarray(contour.cell)
+        origin_ang = (
+            np.zeros(3, dtype=float)
+            if (contour.origin is None)
+            else np.asarray(contour.origin)
+        )
+        verts_cart = (verts_mesh * dx[None]) @ cell_ang + origin_ang[None, :]
+        r, g, b, alpha = contour.color
+        index_str = np.array2string(
+            np.hstack((faces, np.full((faces.shape[0], 1), -1))).flatten()
+        )[1:-1]
+        output.write(f"""
+            <Shape>
+            <Appearance>
+            <Material diffuseColor="{r:.3f} {g:.3f} {b:.3f}"
+                specularColor="0.5 0.5 0.5" transparency='{1 - alpha}'/>
+            </Appearance>
+            <IndexedFaceSet solid='false' coordIndex='{index_str}'>
+            <Coordinate point='{np.array2string(verts_cart.flatten())[1:-1]}'/>
+            </IndexedFaceSet>
+            </Shape>
+            """)
+
+
 def x3d_view(
     atoms: Any,
     repeat: Sequence[int] = (1, 1, 1),
@@ -167,14 +258,22 @@ def x3d_view(
     *,
     iframe: bool = True,
     height: int = 480,
+    interval: float | None = None,
 ) -> Any:
-    """Render interactive X3D notebook HTML for `atoms` (`Structure` or `ase.Atoms`).
+    """Render interactive X3D notebook HTML for `atoms` (`Structure`, `ase.Atoms`, or frame sequence).
 
-    When `iframe` is True (default), wraps the scene document in an
-    `<iframe srcdoc=...>` so X3DOM initializes reliably inside JupyterLab and
-    multiple notebook cells stay isolated. Set `iframe=False` to return raw
-    standalone HTML directly.
+    When `atoms` is a sequence of multiple frames (e.g. from ``read_checkpoint(...,
+    animated=True)``), animates the trajectory using X3D `TimeSensor`,
+    `PositionInterpolator`, and (for movable cells) `CoordinateInterpolator` nodes.
+    Isosurface `contours` are only supported for single static structures.
     """
+    frames = list(atoms) if isinstance(atoms, Sequence) else [atoms]
+    if not frames:
+        raise ValueError("Cannot render empty trajectory.")
+    is_animated = len(frames) > 1
+    if is_animated and (contours is not None):
+        raise ValueError("Contours are not supported for animated trajectories.")
+
     output = StringIO()
     output.write("""
         <!DOCTYPE html>
@@ -188,104 +287,108 @@ def x3d_view(
         <body><X3D><Scene>
         """)
 
-    atom_numbers = {int(atom.number) for atom in atoms}
-    atom_shapes = {}
-    for atom_number in atom_numbers:
-        radius, (r, g, b) = get_atom_appearance(atom_number)
-        atom_shapes[atom_number] = f"""
-            <Shape>
-            <Appearance>
-            <Material diffuseColor="{r:.3f} {g:.3f} {b:.3f}" specularColor="0.5 0.5 0.5"/>
-            </Appearance>
-            <Sphere radius="{radius:.2f}"/>
-            </Shape>
-            """
-
-    RbasisT = np.array(atoms.get_cell())
+    # Offset multipliers for periodic repeat along lattice vectors:
     offsets1d = [np.arange(repeat_i) - ((repeat_i - 1) // 2) for repeat_i in repeat]
     offsets = np.array(np.meshgrid(*offsets1d, indexing="ij")).reshape(3, -1).T
-    offsets_cart = offsets @ RbasisT
 
-    pos_arr: list[np.ndarray] = []
-    for offset_cart in offsets_cart:
-        for atom in atoms:
-            pos = atom.position + offset_cart
-            x, y, z = pos
-            output.write(f"""
-                <Transform translation="{x:.2f} {y:.2f} {z:.2f}">
-                {atom_shapes[int(atom.number)]}
-                </Transform>
-                """)
-            pos_arr.append(pos)
-
-    verts = (
+    # Collect per-frame atom coordinates and unit cell wireframe vertices:
+    verts_unit = (
         np.array(np.meshgrid([0, 1], [0, 1], [0, 1], indexing="ij")).reshape(3, -1).T
     )
-    verts_cart = verts @ RbasisT
+    frame_cells = np.array([np.asarray(f.get_cell(), dtype=float) for f in frames])
+    cell_verts_frames = np.einsum("vc,fck->fvk", verts_unit, frame_cells)
+
+    atom_list0 = list(frames[0])
+    atom_numbers = [int(atom.number) for atom in atom_list0]
+    atom_pos_frames: list[np.ndarray] = []
+    for f, cell_f in zip(frames, frame_cells):
+        base_pos = np.array([np.asarray(a.position, dtype=float) for a in f])
+        if len(base_pos):
+            rep_pos = (base_pos[None, :, :] + (offsets @ cell_f)[:, None, :]).reshape(
+                -1, 3
+            )
+        else:
+            rep_pos = np.zeros((0, 3), dtype=float)
+        atom_pos_frames.append(rep_pos)
+    pos_arr_frames = np.array(atom_pos_frames)  # (n_frames, n_inst, 3)
+
+    # Render atoms with reusable DEF/USE Shape templates per species:
+    atom_defined: set[int] = set()
+    rep_numbers = atom_numbers * len(offsets)
+    for idx, (atom_number, pos0) in enumerate(zip(rep_numbers, pos_arr_frames[0])):
+        radius, (r, g, b) = get_atom_appearance(atom_number)
+        if atom_number not in atom_defined:
+            shape_xml = (
+                f"<Shape DEF='atom_shape_{atom_number}'>"
+                f"<Appearance><Material diffuseColor='{r:.3f} {g:.3f} {b:.3f}' "
+                f"specularColor='0.5 0.5 0.5'/></Appearance>"
+                f"<Sphere radius='{radius:.2f}'/></Shape>"
+            )
+            atom_defined.add(atom_number)
+        else:
+            shape_xml = f"<Shape USE='atom_shape_{atom_number}'/>"
+        def_attr = f" DEF='atom_{idx}'" if is_animated else ""
+        x, y, z = pos0
+        output.write(f"""
+            <Transform{def_attr} translation="{x:.4f} {y:.4f} {z:.4f}">
+            {shape_xml}
+            </Transform>
+            """)
+
+    # Render unit cell wireframe:
+    coord_def = " DEF='cell_coords'" if is_animated else ""
     output.write(f"""
         <Shape>
         <Appearance><Material diffuseColor='0 0 0' specularColor='0 0 0'/></Appearance>
         <IndexedLineSet coordIndex='0 1 3 2 0 -1 4 5 7 6 4 -1 0 4 -1 1 5 -1 2 6 -1 3 7 -1'>
-        <Coordinate point='{np.array2string(verts_cart.flatten())[1:-1]}'/>
+        <Coordinate{coord_def} point='{_format_vec_list(cell_verts_frames[0])}'/>
         </IndexedLineSet>
         </Shape>
         """)
 
-    all_points = np.vstack((np.array(pos_arr), verts_cart)) if pos_arr else verts_cart
+    # Add X3D animation nodes & routes when multiple trajectory frames are supplied:
+    if is_animated:
+        n_frames = len(frames)
+        # Hold the final frame briefly before looping back to frame 0:
+        keys = [i / n_frames for i in range(n_frames)] + [1.0]
+        key_str = " ".join(f"{k:.6f}" for k in keys)
+        cycle = max(2.0, 0.25 * n_frames) if (interval is None) else float(interval)
+        output.write(
+            f"<TimeSensor DEF='clock' cycleInterval='{cycle:g}' loop='true'></TimeSensor>\n"
+        )
+        pos_loop = np.concatenate((pos_arr_frames, pos_arr_frames[-1:]), axis=0)
+        for idx in range(pos_loop.shape[1]):
+            vals_str = _format_vec_list(pos_loop[:, idx, :])
+            output.write(
+                f"<PositionInterpolator DEF='pos_{idx}' key='{key_str}' "
+                f"keyValue='{vals_str}'></PositionInterpolator>\n"
+                f"<ROUTE fromNode='clock' fromField='fraction_changed' "
+                f"toNode='pos_{idx}' toField='set_fraction'></ROUTE>\n"
+                f"<ROUTE fromNode='pos_{idx}' fromField='value_changed' "
+                f"toNode='atom_{idx}' toField='set_translation'></ROUTE>\n"
+            )
+        if not np.allclose(frame_cells, frame_cells[:1], atol=1e-10):
+            cell_loop = np.concatenate(
+                (cell_verts_frames, cell_verts_frames[-1:]), axis=0
+            )
+            vals_str = ", ".join(_format_vec_list(v) for v in cell_loop)
+            output.write(
+                f"<CoordinateInterpolator DEF='cell_interp' key='{key_str}' "
+                f"keyValue='{vals_str}'></CoordinateInterpolator>\n"
+                f"<ROUTE fromNode='clock' fromField='fraction_changed' "
+                f"toNode='cell_interp' toField='set_fraction'></ROUTE>\n"
+                f"<ROUTE fromNode='cell_interp' fromField='value_changed' "
+                f"toNode='cell_coords' toField='point'></ROUTE>\n"
+            )
+
+    all_points = np.vstack(
+        (pos_arr_frames.reshape(-1, 3), cell_verts_frames.reshape(-1, 3))
+    )
     bbox_min = all_points.min(axis=0)
     bbox_max = all_points.max(axis=0)
 
     if contours is not None:
-        try:
-            from skimage import measure
-
-            def _marching_mesh(
-                field: np.ndarray, level: float
-            ) -> tuple[np.ndarray, np.ndarray]:
-                verts_m, faces_m, _, _ = measure.marching_cubes(
-                    field, level, allow_degenerate=False
-                )
-                return verts_m, faces_m
-
-        except ImportError:
-            _marching_mesh = surface_nets
-
-        np.set_printoptions(
-            linewidth=100, precision=5, suppress=True, threshold=sys.maxsize
-        )
-        for contour in contours:
-            assert contour.field is not None
-            field_min = float(contour.field.min())
-            field_max = float(contour.field.max())
-            if not (field_min < contour.level < field_max):
-                raise ValueError(
-                    f"Contour level must be between {field_min} and {field_max} "
-                    f"for '{contour.name}'"
-                )
-            verts_mesh, faces = _marching_mesh(contour.field, contour.level)
-            dx = 1.0 / np.array(contour.field.shape, dtype=float)
-            cell_ang = RbasisT if (contour.cell is None) else np.asarray(contour.cell)
-            origin_ang = (
-                np.zeros(3, dtype=float)
-                if (contour.origin is None)
-                else np.asarray(contour.origin)
-            )
-            verts_cart = (verts_mesh * dx[None]) @ cell_ang + origin_ang[None, :]
-            r, g, b, alpha = contour.color
-            index_str = np.array2string(
-                np.hstack((faces, np.full((faces.shape[0], 1), -1))).flatten()
-            )[1:-1]
-            output.write(f"""
-                <Shape>
-                <Appearance>
-                <Material diffuseColor="{r:.3f} {g:.3f} {b:.3f}"
-                    specularColor="0.5 0.5 0.5" transparency='{1 - alpha}'/>
-                </Appearance>
-                <IndexedFaceSet solid='false' coordIndex='{index_str}'>
-                <Coordinate point='{np.array2string(verts_cart.flatten())[1:-1]}'/>
-                </IndexedFaceSet>
-                </Shape>
-                """)
+        _write_contours_x3d(output, contours, frame_cells[0])
 
     x0, y0, z0 = 0.5 * (bbox_min + bbox_max)
     view_distance = float(np.linalg.norm(bbox_max - bbox_min)) * 1.5
@@ -309,13 +412,20 @@ def view_checkpoint(
     checkpoint_file: str,
     contours: Sequence[Contour] | None = None,
     *,
+    animated: bool = False,
     repeat: Sequence[int] = (1, 1, 1),
     center: bool | Sequence[bool] = True,
     iframe: bool = True,
     height: int = 480,
+    interval: float | None = None,
 ) -> Any:
     """Load `checkpoint_file` and return an interactive X3D notebook view directly."""
-    atoms = read_checkpoint(checkpoint_file, contours, center=center)
+    atoms = read_checkpoint(checkpoint_file, contours, animated=animated, center=center)
     return x3d_view(
-        atoms, repeat=repeat, contours=contours, iframe=iframe, height=height
+        atoms,
+        repeat=repeat,
+        contours=contours,
+        iframe=iframe,
+        height=height,
+        interval=interval,
     )

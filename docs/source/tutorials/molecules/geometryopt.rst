@@ -104,7 +104,24 @@ checkpoint file (:code:`h5dump -d /ions/positions water.h5`).
 With the SG15 pseudopotentials and the PBE exchange-correlation functional,
 I get a converged O-H bond length of 0.97 A and an H-O-H bond angle of 104.3 degrees.
 
-We can visualize the geometry optimization steps using :doc:`/api/qimpy.interfaces.xsf`:
+We can visualize the geometry optimization trajectory interactively in a Jupyter
+notebook directly from `water.h5` using ``qimpy.interfaces.x3d``:
+
+.. code-block:: python
+
+    from qimpy.interfaces.x3d import view_checkpoint
+
+    view_checkpoint("water.h5", animated=True, center=(True, True, True))
+
+Drag to rotate the animated relaxation trajectory below:
+
+.. raw:: html
+
+   <iframe src="../../_static/x3d/water_relax.html"
+           style="width: 100%; height: 420px; border: 1px solid #ddd; border-radius: 4px;"
+           title="Animated 3D geometry optimization of H2O"></iframe>
+
+Alternatively, export an animated XSF trajectory using ``qimpy.interfaces.xsf``:
 
 .. code-block:: bash
 
@@ -114,3 +131,4 @@ Unfortunately, VESTA does not support animated XSF files.
 Open this file in XCrysDen instead, and you should be able to click through a number of slides corresponding to the geometry optimization steps.
 As before, you need to change the boundary settings to see the molecule intact instead of torn across the boundaries.
 Change the unit of repetition in the XCrysDen menu: Display -> Unit of Repetition -> Translational asymmetric unit.
+(Or pass ``--center`` when `lattice.periodic` is disabled to center it automatically.)
