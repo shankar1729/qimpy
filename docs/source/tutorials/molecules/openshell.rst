@@ -54,7 +54,7 @@ Rerunning QimPy now gives :math:`F = -0.4993\ E_h`, in close agreement with the 
 energy (and ``M: -1`` produces the identical result).
 
 Self-interaction error, Hartree-Fock, and hybrid functionals
------------------------------------------------------------
+------------------------------------------------------------
 
 Even though the spin-polarized PBE total energy is accurate, inspect the occupied
 Kohn-Sham eigenvalue saved in ``Hatom.h5``:
@@ -92,7 +92,7 @@ Functional         Energy (:math:`E_h`) Occupied eig (:math:`E_h`)
 ``hyb-hse06``      -0.501005             -0.320573
 ``hyb-pbe0``       -0.500821             -0.335488
 ``hartree-fock``   -0.499675             -0.499651
-================== ===================== ==========================
+================== ==================== ==========================
 
 With ``hartree-fock``, self-interaction vanishes and both the total energy and the
 occupied eigenvalue recover :math:`-0.500\ E_h`, while the 25% exact-exchange

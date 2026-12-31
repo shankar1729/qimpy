@@ -8,3 +8,5 @@ Molecules tutorials
     coulomb_trunc
     geometryopt
     openshell
+    solvation_molecules
+    solvation_ions
