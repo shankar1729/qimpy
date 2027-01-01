@@ -434,6 +434,10 @@ class Minimize(qimpy.algorithms.Minimize[Gradient]):
             el.C = el.C @ V
             el.C.constrain()
             el.deig_max = np.inf
+            if self._has_smearing and (
+                (not el.fillings.mu_constrain) or el.fillings.M_constrain
+            ):
+                el.fillings.update(self.system.energy)
         else:
             # Keep constant non-scalar fillings paired with their converged bands:
             el.eig = H_sub.diagonal(dim1=-2, dim2=-1).real

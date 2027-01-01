@@ -224,7 +224,7 @@ def test_minimize_matches_scf(get_test_pseudo: Callable[..., str], case: str) ->
     """Verify variational `Minimize` converges to the same state as `SCF`."""
     scf_cfg = dict(n_iterations=60, energy_threshold=1e-10, residual_threshold=1e-8)
     min_cfg = dict(n_iterations=100, energy_threshold=1e-10)
-    results: list[tuple[float, float, np.ndarray]] = []
+    results: list[tuple[float, float, float, np.ndarray]] = []
 
     for mode_kw in (dict(scf=scf_cfg), dict(minimize=min_cfg)):
         if case == "insulator_stress":
@@ -277,12 +277,19 @@ def test_minimize_matches_scf(get_test_pseudo: Callable[..., str], case: str) ->
         system.geometry_grad()
         forces = rc.to_np(system.ions.forces)
         results.append(
-            (float(system.energy), system.electrons.fillings.n_electrons, forces)
+            (
+                float(system.energy),
+                system.electrons.fillings.n_electrons,
+                system.electrons.fillings.mu,
+                forces,
+            )
         )
 
     assert np.isclose(results[0][0], results[1][0], rtol=0.0, atol=1e-7)
     assert np.isclose(results[0][1], results[1][1], rtol=0.0, atol=1e-4)
-    assert np.allclose(results[0][2], results[1][2], atol=1e-4)
+    if np.isfinite(results[0][2]) and np.isfinite(results[1][2]):
+        assert np.isclose(results[0][2], results[1][2], rtol=0.0, atol=1e-4)
+    assert np.allclose(results[0][3], results[1][3], atol=1e-4)
 
 
 def test_minimize_lcao_off_empty_states_and_checkpoint(
