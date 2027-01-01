@@ -5,5 +5,6 @@ Surfaces and electrochemistry tutorials
     :maxdepth: 1
 
     twod
-    slabs
+    oxide_surfaces
+    metal_surfaces
     fixed_potential
