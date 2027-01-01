@@ -183,47 +183,65 @@ matching the interior of the bridging oxygen layers (:math:`\pm 0.2245`), the
 mask reduces interior leakage 300× (planar mean max
 :math:`6.33\times 10^{-4} \to 2.09\times 10^{-6}`):
 
-.. list-table:: Rutile :math:`\mathrm{TiO_2}(110)` surface energies (:math:`2A = 0.3839\ \mathrm{nm}^2`) and potential shifts
+.. list-table:: Rutile :math:`\mathrm{TiO_2}(110)` surface energies (:math:`2A = 0.3839\ \mathrm{nm}^2`), potential steps, and band-edge shifts
    :header-rows: 1
 
    * - Setup
-     - Total energy :math:`A` [:math:`E_h`]
+     - :math:`A` [:math:`E_h`]
      - :math:`E_{\mathrm{surf}}` [:math:`\mathrm{eV/nm^2}`]
      - Interior ``shape`` mean max
      - Mid-slab :math:`\Delta \bar{V}_{\mathrm{KS}}` [eV]
+     - VBM (:math:`\Delta\mathrm{VBM}`) [eV]
+     - Gap [eV]
    * - Vacuum
      - -552.551678
      - 8.542
      - —
      - 0.000
+     - -6.892 (0.000)
+     - 0.944
    * - ``CANDLE``
      - -552.577106
      - 6.740
      - :math:`2.1\times 10^{-10}`
      - +0.096
+     - -6.800 (+0.092)
+     - 1.360
    * - ``GLSSA13`` (unmasked)
      - -552.600306
      - 5.095
      - :math:`6.3\times 10^{-4}`
      - +1.770
+     - -5.573 (+1.319)
+     - 1.529
    * - ``GLSSA13`` + slab mask
      - -552.598424
      - 5.229
      - :math:`2.1\times 10^{-6}`
      - +1.666
+     - -5.656 (+1.236)
+     - 1.507
 
 Even with interior pockets eliminated by the mask, ``GLSSA13`` still predicts a
 much larger surface stabilization (:math:`3.31` vs. :math:`1.80\ \mathrm{eV/nm^2}`)
 because its unmasked outer cavity creeps ~2 :math:`a_0` closer to the exposed
 :math:`\mathrm{Ti}` sites than water molecules physically fit; nonlocal ``CANDLE``
-avoids both artifacts automatically.
+avoids both artifacts automatically. The band-edge shifts reinforce this
+picture: in ``CANDLE``, the small interfacial potential step
+(:math:`\Delta \bar{V}_{\mathrm{KS}} = +0.096\ \text{eV}`) matches the valence-band
+maximum shift (:math:`\Delta\mathrm{VBM} = +0.092\ \text{eV}`), while surface
+screening opens the 3-layer slab gap from :math:`0.944` to :math:`1.360\ \text{eV}`.
+In ``GLSSA13``, pulling positive bound charge closer to the exposed surface pushes
+the interior potential up by :math:`+1.77\ \text{eV}` (`+1.67` eV masked) and
+correspondingly shifts the VBM by more than :math:`+1.2\ \text{eV}`.
 
-Planar averaging along the surface normal
+Planar averaging and band-edge extraction
 -----------------------------------------
 
 For any slab checkpoint, averaging 3D fields over the in-plane :math:`(x, y)`
-axes makes cavity profiles, interfacial bound charge, and electrostatic shifts
-easy to inspect. Because solvated checkpoints store ``n`` and ``V_ks`` on the
+axes makes cavity profiles, interfacial bound charge, and electrostatic steps
+easy to inspect alongside the valence and conduction band edges from
+``electrons/eig``. Because solvated checkpoints store ``n`` and ``V_ks`` on the
 solute grid centered at :math:`z = 0` and ``fluid/*`` datasets on the 2×
 embedded fluid grid, :func:`~qimpy.interfaces._checkpoint.prepare_solute_geometry`
 and :func:`~qimpy.interfaces._checkpoint.align_field_to_solute` place all fields
@@ -264,9 +282,25 @@ on a common :math:`z` coordinate cleanly:
         _, s_gls = planar_z(fg, "fluid/shape")
         _, s_msk = planar_z(fm, "fluid/shape")
         _, rb_can = planar_z(fc, "fluid/rho_bound")
+        _, rb_gls = planar_z(fg, "fluid/rho_bound")
+        _, rb_msk = planar_z(fm, "fluid/rho_bound")
+
+        # Extract VBM, CBM, and mid-slab potential step (144 electrons -> 72 occupied bands):
+        mid = np.abs(z_n - Lz / 2) < 2.0
+        vbm_vac = fv["electrons/eig"][0, :, 71].max() * EH_TO_EV
+        for name, fh, v_sol in [
+            ("Vacuum", fv, v_vac),
+            ("CANDLE", fc, v_can),
+            ("GLSSA13", fg, v_gls),
+            ("GLSSA13+mask", fm, v_msk),
+        ]:
+            vbm = fh["electrons/eig"][0, :, 71].max() * EH_TO_EV
+            cbm = fh["electrons/eig"][0, :, 72].min() * EH_TO_EV
+            dv_mid = (v_sol[mid].mean() - v_vac[mid].mean() - (v_sol[0] - v_vac[0])) * EH_TO_EV
+            print(f"{name:12s}: VBM={vbm:+.3f} (dVBM={vbm-vbm_vac:+.3f}), gap={cbm-vbm:.3f}, dV_KS={dv_mid:+.3f} eV")
 
     m_f = (z_f >= 0.0) & (z_f <= Lz)
-    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(6.8, 6.2))
+    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(6.8, 6.4))
     axes[0].plot(z_f[m_f], s_can[m_f], label="CANDLE (nonlocal)")
     axes[0].plot(z_f[m_f], s_gls[m_f], "--", label="GLSSA13 (unmasked)")
     axes[0].plot(z_f[m_f], s_msk[m_f], "-.", label="GLSSA13 + slab mask")
@@ -280,7 +314,9 @@ on a common :math:`z` coordinate cleanly:
     ax_in.set_xlim(11.5, 26.5)
     ax_in.set_ylim(-0.05, 0.72)
 
-    axes[1].plot(z_f[m_f], rb_can[m_f], label=r"$\bar{\rho}_{\mathrm{bound}}(z)$ (CANDLE)")
+    axes[1].plot(z_f[m_f], rb_can[m_f], label="CANDLE")
+    axes[1].plot(z_f[m_f], rb_gls[m_f], "--", label="GLSSA13")
+    axes[1].plot(z_f[m_f], rb_msk[m_f], "-.", label="GLSSA13 + mask")
     axes[1].set_ylabel(r"$\bar{\rho}_{\mathrm{bound}}(z)$ [$a_0^{-3}$]")
     axes[1].legend(frameon=False)
 
@@ -300,5 +336,8 @@ on a common :math:`z` coordinate cleanly:
 
 Notice in the inset how the two unmasked ``GLSSA13`` interior pockets between the
 outer and central :math:`\mathrm{TiO_2}` sheets vanish under the slab mask and
-never appear in nonlocal ``CANDLE``, while the bound-charge dipole layers in the
-middle panel match the opposing O-bridge and Ti surface polarities.
+never appear in nonlocal ``CANDLE``. In the middle panel, ``GLSSA13`` pulls positive
+bound charge ~1 :math:`a_0` closer to the slab than ``CANDLE``, driving the larger
+interior electrostatic potential step and VBM upward shift in the bottom panel
+(note also the faint interior bound-charge ripples around :math:`z \approx 15.8`
+and :math:`22.2\ a_0` that disappear once the slab mask is applied).

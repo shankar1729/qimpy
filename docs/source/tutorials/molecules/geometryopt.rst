@@ -84,7 +84,7 @@ To overwrite the output file when running a calculation use
 
     (qimpy) $ python -m qimpy.dft -i water.yaml -o water.out --no-append
 
-On the other hand, if you using tee to pipe to standard output please note that the default behavior is to overwrite the output file.
+On the other hand, if you are using tee to pipe to standard output please note that the default behavior is to overwrite the output file.
 To append the output file while piping to standard output use
 
 .. code-block:: bash
@@ -92,7 +92,7 @@ To append the output file while piping to standard output use
     (qimpy) $ python -m qimpy.dft -i water.yaml | tee water.out --append
 
 Examine the output file again.
-(If you appended the outut file, scroll past the first calculation to where the second one begins.)
+(If you appended the output file, scroll past the first calculation to where the second one begins.)
 Note that unlike previous times, the calculation skips the optimization of the electronic states in the atomic-orbital
 subspace (lines starting with **LCAO**) because the wavefunctions have already been read in.
 The first **SCF** completes very quickly since it starts with previously converged wavefunctions at the last ionic positions.

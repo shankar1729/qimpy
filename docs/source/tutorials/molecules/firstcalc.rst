@@ -60,7 +60,7 @@ Alternatively, to write the output to a file while also printing to standard out
 
     (qimpy) $ python -m qimpy.dft -i water.yaml | tee water.out
 
-For more details about this stand-alone calculation check :doc:`/api/qimpy.dft.main`. That should complete in a few
+For details on CLI options run ``python -m qimpy.dft -h`` (and see :doc:`/yamldoc/qimpy.dft.System`). That should complete in a few
 seconds and create files `water.out` and `water.h5`.
 Have a look at `water.out`.
 It lists the key-value pairs that were specified in the input file, then the initialization of

@@ -43,7 +43,7 @@ Here's an example input file for silicon, which you may save as ``Si.yaml``.
 
 Run the above input file using 4 mpi processes (writing the checkpoint to ``Si.h5`` by default) as follows: 
 
-.. code-block:: yaml
+.. code-block:: bash
 
     mpirun -n 4 python -m qimpy.dft -i Si.yaml | tee Si.out
 
@@ -58,7 +58,7 @@ covering the reciprocal space unit cell. Next, the code reduces the number of kp
 
 To visualize the Silicon unit cell as well as its ground state density, run: 
 
-.. code-block:: yaml
+.. code-block:: bash
 
     python -m qimpy.interfaces.xsf -c Si.h5 -x Si.xsf --data-symbol n
 
@@ -81,12 +81,12 @@ to
     
 In addition, add ``checkpoint: Si-$nk.h5`` so each calculation writes to a separate checkpoint file instead of overwriting ``Si.h5``. Then create the following bash script and save it as ``run.sh``: 
 
-.. code-block:: yaml
+.. code-block:: bash
 
     #!/bin/bash
     for nk in 1 2 4 8 12 16; do
-        export nk  #Export adds shell variable nk to the enviornment
-        #Without it, nk will not be visible to jdftx below
+        export nk  # Export adds shell variable nk to the environment
+        # Without it, nk will not be visible to qimpy below
         mpirun -n 4 python -m qimpy.dft -i Si.yaml | tee Si-$nk.out
     done
 
@@ -96,7 +96,7 @@ In addition, add ``checkpoint: Si-$nk.h5`` so each calculation writes to a separ
 
 To run this script, do ``chmod +x run.sh && ./run.sh``. This should then give an output like
 
-.. code-block:: yaml
+.. code-block:: text
 
     Relax: 0  F: -7.25985524162    fmax: +2.383e-23  t[s]: 7.58
     Relax: 0  F: -7.78880323458    fmax: +1.562e-18  t[s]: 9.00

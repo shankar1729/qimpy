@@ -9,7 +9,7 @@ speed of light and the non-relativistic approximation is valid.
 This is however no longer true close to the nuclei for electrons
 with non-zero angular momentum.
 Importantly, even valence electrons (with l > 0) in heavy atoms
-pick up relativsitic effects - especially spin-orbit coupling -
+pick up relativistic effects, especially spin-orbit coupling,
 from the regions of space close to the nuclei.
 This tutorial demonstrates the effect of spin-orbit coupling
 on the band structure of metallic platinum.
@@ -21,16 +21,16 @@ so we will use pseudopotentials from `Pseudo Dojo <http://www.pseudo-dojo.org/>`
 Download scalar relativistic (SR) and full relativistic (FR) pseudopotentials and store them in separate directories, ``$SR`` and 
 ``$FR`` (as the SR and FR pseudopotentials share file names for any given atom).
 
-Unpacked the tar files as follows: 
+Unpack the tar files as follows: 
 
-.. code-block:: yaml
+.. code-block:: bash
 
       tar -zxvf $SR/nc-sr-05_pbe_stringent_upf.tgz # Non (Scalar) Relativistic 
       tar -zxvf $FR/nc-fr-04_pbe_stringent_upf.tgz # Full Relativistic
 
 Your pseudopotential paths should now be: 
 
-.. code-block:: yaml
+.. code-block:: text
       
       $FR/Pt.upf   #the relativistic one
       $SR/Pt.upf   #the non-relativistic one

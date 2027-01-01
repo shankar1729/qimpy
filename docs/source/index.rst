@@ -10,10 +10,14 @@ as it is to apply to materials and chemistry modeling.
 
 Designed from the ground up in 2021, this code takes advantage of modern Python
 for ease of development and PyTorch for high performance on a wide range of computing hardware.
-It is intended as a successor of `JDFTx <https://jdftx.org>`_ and will develop a full feature set
-for first-principles electrochemistry, carrier dynamics and transport in 2023 and 2024.
-At the moment, QimPy is a fully-functional plane-wave DFT code with norm-conserving and ultrasoft pseudopotentials,
-supporing electronic structure, geometry optimization and *ab initio* molecular dynamics calciulations.
+It is intended as a successor to `JDFTx <https://jdftx.org>`_ for first-principles
+electrochemistry, carrier dynamics, and quantum transport. QimPy provides
+plane-wave DFT with norm-conserving and ultrasoft pseudopotentials,
+semi-local, meta-GGA, and hybrid exchange-correlation functionals, DFT+U,
+spin-orbit coupling and non-collinear magnetism, linear and nonlinear continuum
+solvation with grand-canonical fixed-potential electrochemistry, geometry and
+lattice optimization, *ab initio* molecular dynamics, and real-time density-matrix
+carrier dynamics in :doc:`transport/index`.
 
 QimPy is built on PyTorch as a hardware abstraction layer, and fully supports CPUs,
 NVIDIA GPUs and likely also AMD GPUs through the corresponding PyTorch device layers.
