@@ -537,3 +537,111 @@ def test_restart_parameter_changes(
     assert (
         sys_incompat.electrons._n_bands_done == sys_incompat.electrons.fillings.n_bands
     )
+
+
+@pytest.mark.mpi
+def test_relax_basis_reset(
+    make_dft_system: Callable[..., dft.System],
+    mpi_tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify variable-cell Relax basis resets, zero-strain end checkpoint, and disposal."""
+    ref = make_dft_system("Fd3m_diamond", k_size=(2, 1, 1), ke_cutoff=5.0)
+    upf_file = ref.ions.pseudopotential_filenames[0]
+    coords = [
+        [sym, *pos.tolist()] for sym, pos in zip(["Si", "Si"], ref.ions.positions)
+    ]
+
+    def _make_var_cell(
+        *,
+        scale: float = 1.08,
+        n_iterations: int = 4,
+        strain_reset_threshold: float = 0.015,
+        checkpoint=None,
+    ) -> dft.System:
+        return dft.System(
+            lattice=dict(Rbasis=ref.lattice.Rbasis.cpu() * scale, movable=True),
+            ions=dict(pseudopotentials=upf_file, coordinates=coords),
+            electrons=dict(
+                k_mesh=dict(size=(2, 1, 1)),
+                basis=dict(ke_cutoff=5.0),
+                scf=dict(n_iterations=8, energy_threshold=1e-7),
+            ),
+            geometry=dict(
+                relax=dict(
+                    n_iterations=n_iterations,
+                    fmax_threshold=1e-4,
+                    stress_threshold=1e-5,
+                    strain_reset_threshold=strain_reset_threshold,
+                )
+            ),
+            checkpoint=checkpoint,
+        )
+
+    # 1. Finite strain_reset_threshold requires a non-null checkpoint:
+    sys_no_cp = _make_var_cell(checkpoint=None)
+    with pytest.raises(ValueError, match="non-null checkpoint"):
+        sys_no_cp.run()
+
+    # 2. Mid-run strain reset + geometry/end checkpoint + System disposal:
+    geom_tmpl = str(mpi_tmp_path / "reset_step_{:04d}.h5")
+    end_file = str(mpi_tmp_path / "reset_end.h5")
+    sys0 = _make_var_cell(
+        scale=1.08,
+        n_iterations=5,
+        strain_reset_threshold=0.002,
+        checkpoint={"geometry": geom_tmpl, "end": end_file},
+    )
+    R0 = sys0.lattice.Rbasis.clone()
+    with caplog.at_level(logging.INFO, logger="qimpy"):
+        sys_final = sys0.run()
+    assert sys_final is not sys0
+    with pytest.raises(AttributeError):
+        _ = sys0.energy
+    assert not torch.allclose(sys_final.lattice.Rbasis, R0, atol=1e-3)
+    assert sys_final.geometry.action._strain_norm <= 1e-12
+    assert list(mpi_tmp_path.glob(".qimpy_basis_reset_*")) == []
+    if rc.is_head:
+        assert "Resetting plane-wave basis at Relax step" in caplog.text
+
+    with Checkpoint(end_file) as cp:
+        assert "C" in cp["electrons"]
+        assert "n" in cp["electrons"]
+        energies = cp["geometry/action/history/energy"][...]
+        assert energies.shape[0] >= 2
+        assert np.all(np.isfinite(energies))
+        R_saved = torch.as_tensor(cp["lattice"].attrs["Rbasis"], dtype=torch.double)
+        assert torch.allclose(R_saved, sys_final.lattice.Rbasis.cpu(), atol=1e-12)
+        assert float(
+            cp["geometry/action"].attrs["strain_reset_threshold"]
+        ) == pytest.approx(0.002)
+
+    # 3. Unconverged iteration limit still ends with a zero-strain single-point pass:
+    end_lim = str(mpi_tmp_path / "reset_lim_end.h5")
+    sys_lim0 = _make_var_cell(
+        scale=1.08,
+        n_iterations=1,
+        strain_reset_threshold=0.5,
+        checkpoint=end_lim,
+    )
+    sys_lim_final = sys_lim0.run()
+    assert sys_lim_final is not sys_lim0
+    with pytest.raises(AttributeError):
+        _ = sys_lim0.lattice
+    assert not sys_lim_final.geometry.action.converged
+    assert sys_lim_final.geometry.action._strain_norm <= 1e-12
+    assert list(mpi_tmp_path.glob(".qimpy_basis_reset_*")) == []
+
+    # 4. Geometry-only checkpoint mapping works cleanly across basis resets:
+    geom_only = str(mpi_tmp_path / "geom_only_{:04d}.h5")
+    sys_geom0 = _make_var_cell(
+        scale=1.08,
+        n_iterations=4,
+        strain_reset_threshold=0.002,
+        checkpoint={"geometry": geom_only},
+    )
+    sys_geom_final = sys_geom0.run()
+    assert sys_geom_final is not sys_geom0
+    assert sys_geom_final.geometry.action._strain_norm <= 1e-12
+    assert Path(geom_only.format(0)).exists()
+    assert list(mpi_tmp_path.glob(".qimpy_basis_reset_*")) == []

@@ -70,6 +70,5 @@ class QimPy(Calculator):
 
         rc.init()
         system = dft.System(lattice=lattice_dict, ions=ions)
-        system.run()
-
+        system = system.run()
         self.results = {"energy": float(system.energy) * eV}

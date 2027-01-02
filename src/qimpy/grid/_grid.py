@@ -180,7 +180,7 @@ class Grid(TreeNode):
     def _skip_checkpoint_attrs(
         cls, attrs: Mapping[str, Any], params: Mapping[str, Any]
     ) -> tuple[str, ...]:
-        """Preserve explicit override of shape, ke_cutoff across checkpoints."""
+        """Avoid forwarding derived grid attributes or `shape` when overridden by `ke_cutoff`."""
         skip = ["shape_explicit", "ke_cutoff_explicit"]
         if (not attrs.get("shape_explicit", True)) or ("ke_cutoff" in params):
             skip.append("shape")

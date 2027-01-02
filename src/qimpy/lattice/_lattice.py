@@ -248,6 +248,7 @@ class Lattice(TreeNode):
     def _skip_checkpoint_attrs(
         cls, attrs: Mapping[str, Any], params: Mapping[str, Any]
     ) -> tuple[str, ...]:
+        """Avoid forwarding checkpoint `Rbasis` when `system` or `vectors` overrides it."""
         return ("Rbasis",) if (("system" in params) or ("vectors" in params)) else ()
 
     def update(

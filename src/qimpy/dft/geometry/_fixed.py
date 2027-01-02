@@ -29,13 +29,13 @@ class Fixed(Relax):
         )
         log.info("Action: Fixed geometry")
 
-    def run(self, system: dft.System) -> None:
+    def run(self, system: dft.System) -> dft.System:
         if system.electrons.fixed_H:
             # Bypass stepper and force calculations for non-SCF calculations:
             system.electrons.run(system)
             system.save_stage("end")
-        else:
-            Relax.run(self, system)
+            return system
+        return Relax.run(self, system)
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, variables: Sequence[str]

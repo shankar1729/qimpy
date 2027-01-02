@@ -25,6 +25,7 @@ def cg(self: algorithms.Minimize[Vector]) -> Energy:
     step_size_test = self.step_size.initial  # test step size
     line_minimize = LINE_MINIMIZE[self.line_minimize]
     checks = initialize_convergence_checks(self, state)
+    self.converged = False
 
     # Iterate till convergence (or iteration limit):
     for i_iter in range(self.i_iter_start, self.n_iterations + 1):
@@ -38,7 +39,7 @@ def cg(self: algorithms.Minimize[Vector]) -> Energy:
         E, E_prev, should_exit = check_convergence(
             self, state, i_iter, checks, E, E_prev
         )
-        if should_exit:
+        if should_exit or self.should_stop(i_iter):
             return state.energy
 
         # Direction update:
@@ -135,7 +136,7 @@ def check_convergence(
     values = [dE] + self._sync(state.extra).tolist()
     converged = []
     for i_check, (check_name, check) in enumerate(checks.items()):
-        if not (i_check or i_iter):
+        if not (i_check or (i_iter - self.i_iter_start)):
             continue  # dE not available at first iteration
         value = values[i_check]
         value_str = f"{value:.3e}" if (check_name[0] == "|") else f"{value:+.3e}"
@@ -148,6 +149,7 @@ def check_convergence(
     # Stopping criteria:
     if len(converged) >= self.n_converge:
         self._log(f'Converged on {", ".join(converged)} criteria.')
+        self.converged = True
         return E, E_prev, True
     if not np.isfinite(E):
         self._log("Stopping due to non-finite energy.")

@@ -1,7 +1,9 @@
 from __future__ import annotations
 from collections.abc import Sequence
+import gc
 import os
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -21,6 +23,9 @@ class Relax(Minimize[Gradient]):
 
     latticeK: float  #: Preconditioning factor of lattice relative to ions
     drag_wavefunctions: bool  #: Whether to drag atomic components of wavefunctions
+    strain_reset_threshold: (
+        float  #: Strain norm triggering a basis reset (.inf disables)
+    )
     history: History | None  #: Utility to save trajectory data
     stepper: Stepper  #: Interface to move ions/lattice and compute forces/stress
 
@@ -41,6 +46,7 @@ class Relax(Minimize[Gradient]):
         n_history: int = 15,
         converge_on: str | int = "all",
         drag_wavefunctions: bool = True,
+        strain_reset_threshold: float = np.inf,
         history: History | dict | bool | None = None,
         checkpoint_in: CheckpointPath = CheckpointPath(),
         verbose: bool = True,
@@ -89,6 +95,13 @@ class Relax(Minimize[Gradient]):
             be satisfied simultaneously to achieve convergence.
         drag_wavefunctions
             :yaml:`Whether to drag atomic components of wavefunctions.`
+        strain_reset_threshold
+            :yaml:`Maximum lattice strain before resetting plane-wave basis.`
+            If this is finite in variable-cell relaxation (`lattice.movable = True`),
+            the basis is rebuilt at current lattice vectors each time the strain norm
+            reaches this limit or when cell relaxation (at fixed basis) converges.
+            The final checkpoint is then saved with a zero-strain basis.
+            Default: ``.inf`` (disabled).
         history
             :yaml:`Trajectory history options along geometry relaxation.`
             Set to False to disable collecting trajectory history.
@@ -112,7 +125,13 @@ class Relax(Minimize[Gradient]):
             converge_on=converge_on,
         )
         self.drag_wavefunctions = drag_wavefunctions
+        self.strain_reset_threshold = float(strain_reset_threshold)
+        if not (self.strain_reset_threshold > 0.0):
+            raise ValueError("strain_reset_threshold must be positive")
         self._i_iter = int(i_iter)
+        self._single_point = False
+        self._reset_needed = False
+        self._strain_norm = 0.0
         if history is False:
             self.history = None
         else:
@@ -128,22 +147,33 @@ class Relax(Minimize[Gradient]):
             )
         if verbose:
             stress_str = f"  stress: {stress_threshold:g}" if lattice.movable else ""
+            reset_str = (
+                f"  strain_reset_threshold: {self.strain_reset_threshold:g}"
+                if (lattice.movable and np.isfinite(self.strain_reset_threshold))
+                else ""
+            )
             log.info(
                 f"Action: Relax  method: {method}  line_minimize: {line_minimize}"
                 f"  n_iterations: {self.n_iterations}  n_history: {n_history}\n"
                 f"  thresholds: energy: {energy_threshold:g}  fmax: {fmax_threshold:g}"
                 f"{stress_str}  converge_on: {converge_on}"
                 f"  n_consecutive: {n_consecutive}"
-                f"  drag_wavefunctions: {self.drag_wavefunctions}"
+                f"  drag_wavefunctions: {self.drag_wavefunctions}{reset_str}"
             )
 
-    def run(self, system: dft.System) -> None:
+    def _run_single(
+        self, system: dft.System, *, single_point: bool = False, save_end: bool = True
+    ) -> tuple[bool, int, float]:
+        """Run one `Minimize` pass on `system` and return `(reset_needed, i_iter, strain)`."""
         assert not system.electrons.fixed_H
         log.info(
             "\n--- Geometry relaxation ---\n"
-            if self.n_iterations
+            if (self.n_iterations and not single_point)
             else "\n--- Fixed geometry ---\n"
         )
+        self._single_point = single_point
+        self._reset_needed = False
+        self._strain_norm = 0.0
         self.stepper = Stepper(system, drag_wavefunctions=self.drag_wavefunctions)
         self.latticeK = (
             system.lattice.move_scale.mean() / system.lattice.volume ** (1.0 / 3)
@@ -151,11 +181,86 @@ class Relax(Minimize[Gradient]):
         if os.environ.get("QIMPY_FDTEST_RELAX", "0") in {"1", "yes"}:
             self._run_fd_test()  # finite difference test if needed
         self.minimize()
+        i_iter_cur = self._i_iter
+        strain_norm = self._strain_norm
+        reset_needed = self._reset_needed
         del self.stepper
+        if save_end:
+            self._i_iter = i_iter_cur if single_point else self.n_iterations
+            system.save_stage("end")
+        return reset_needed, i_iter_cur, strain_norm
 
-        # Check point at end:
-        self._i_iter = self.n_iterations
-        system.save_stage("end")
+    def run(self, system: dft.System) -> dft.System:
+        """Run geometry relaxation (with optional basis resets) and return final `System`."""
+        assert not system.electrons.fixed_H
+        if not (
+            system.lattice.movable
+            and (self.n_iterations > 0)
+            and np.isfinite(self.strain_reset_threshold)
+        ):
+            self._run_single(system, save_end=True)
+            return system
+
+        if system.checkpoint is None:
+            raise ValueError(
+                "Finite strain_reset_threshold in variable-cell Relax requires "
+                "a non-null checkpoint path on a shared filesystem."
+            )
+
+        min_reopt_strain = min(1e-4, 0.1 * self.strain_reset_threshold)
+        cur_system = system
+        while True:
+            cur_relax = cur_system.geometry.action
+            assert isinstance(cur_relax, Relax)
+            reset_needed, i_iter_cur, strain_norm = cur_relax._run_single(
+                cur_system, save_end=False
+            )
+            converged = cur_relax.converged
+
+            # Decide whether to continue optimizing, run final zero-strain eval, or finish:
+            if reset_needed:
+                mode = "optimize"
+                log.info(
+                    f"\n--- Resetting plane-wave basis at Relax step {i_iter_cur} "
+                    f"(strain {strain_norm:.3e} >= "
+                    f"{cur_relax.strain_reset_threshold:g}) ---"
+                )
+            elif (
+                converged
+                and (i_iter_cur < cur_relax.n_iterations)
+                and (strain_norm > min_reopt_strain)
+            ):
+                mode = "optimize"
+                log.info(
+                    f"\n--- Resetting plane-wave basis after Relax convergence "
+                    f"at step {i_iter_cur} (strain {strain_norm:.3e}) ---"
+                )
+            elif strain_norm > 1e-12:
+                mode = "single_point"
+                log.info(
+                    f"\n--- Evaluating final zero-strain basis at Relax step "
+                    f"{i_iter_cur} (strain {strain_norm:.3e}) ---"
+                )
+            else:
+                cur_relax._i_iter = cur_relax.n_iterations
+                cur_system.save_stage("end")
+                return cur_system
+
+            # Rebuild System at zero-strain basis via checkpoint and dispose old one:
+            cur_system = _rebuild_system_at_zero_strain(cur_system, i_iter_cur)
+            if mode == "single_point":
+                next_relax = cur_system.geometry.action
+                assert isinstance(next_relax, Relax)
+                next_relax._run_single(cur_system, single_point=True, save_end=False)
+                next_relax.converged = converged
+                next_relax._i_iter = (
+                    next_relax.n_iterations if converged else i_iter_cur
+                )
+                cur_system.save_stage("end")
+                return cur_system
+
+    def should_stop(self, i_iter: int) -> bool:
+        return self._single_point or self._reset_needed
 
     def step(self, direction: Gradient, step_size: float) -> None:
         """Update the geometry along `direction` by amount `step_size`"""
@@ -193,6 +298,16 @@ class Relax(Minimize[Gradient]):
                 history.add("stress", lattice.stress.detach())
         system.save_stage("geometry", i_iter)
         self.stepper.report()
+        if system.lattice.movable:
+            self._strain_norm = float(
+                torch.linalg.matrix_norm(self.stepper.strain, ord=2).item()
+            )
+            if (
+                (not self._single_point)
+                and (i_iter < self.n_iterations)
+                and (self._strain_norm >= self.strain_reset_threshold)
+            ):
+                self._reset_needed = True
         return False  # State not changed by report
 
     def _run_fd_test(self):
@@ -239,5 +354,46 @@ class Relax(Minimize[Gradient]):
         attrs["n_history"] = self.n_history
         attrs["converge_on"] = self.converge_on
         attrs["drag_wavefunctions"] = self.drag_wavefunctions
+        attrs["strain_reset_threshold"] = self.strain_reset_threshold
         if self.history is None:
             attrs["history"] = False
+
+
+def _dispose_system(system: dft.System) -> None:
+    """Release state of a checkpointed `System` (call before reloading a new one)."""
+    system.__dict__.clear()
+    gc.collect()
+    if rc.use_accelerator and hasattr(torch.accelerator, "empty_cache"):
+        torch.accelerator.empty_cache()
+
+
+def _rebuild_system_at_zero_strain(system: dft.System, i_iter: int) -> dft.System:
+    """Persist `system` through a temporary reset checkpoint, dispose it, and reload."""
+    ckpt_path = system.get_checkpoint_filename(
+        "end", i_iter
+    ) or system.get_checkpoint_filename("geometry", i_iter)
+    if ckpt_path is None:
+        raise ValueError(
+            "Finite strain_reset_threshold in variable-cell Relax requires "
+            "an active 'geometry' or 'end' checkpoint filename."
+        )
+    ckpt_dir = os.path.dirname(os.path.abspath(ckpt_path))
+    reset_file = os.path.join(ckpt_dir, f".qimpy_basis_reset_{os.getpid()}.h5")
+    if rc.n_procs > 1:
+        reset_file = rc.comm.bcast(reset_file, root=0)
+
+    try:
+        system.save_reset_checkpoint(reset_file, i_iter)
+        _dispose_system(system)
+        next_system = dft.System(checkpoint_in=reset_file)
+        if rc.n_procs > 1:
+            rc.comm.Barrier()
+        return next_system
+    finally:
+        if rc.is_head:
+            for suffix in ("", ".bak", ".part"):
+                candidate = reset_file + suffix
+                if os.path.exists(candidate):
+                    os.remove(candidate)
+        if rc.n_procs > 1:
+            rc.comm.Barrier()

@@ -60,6 +60,7 @@ class Davidson(TreeNode):
             electrons.basis.n_tot * 1e-15  # estimate round-off
         )  # to spot null bands in _regularize
         self._i_iter = 0
+        self._reg_seed = 0
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, variables: Sequence[str]
@@ -109,8 +110,7 @@ class Davidson(TreeNode):
         return Cerr / x
 
     def _regularize(self, C: Wavefunction, norm: torch.Tensor, i_iter: int) -> None:
-        """Regularize low-norm bands of C by randomizing them,
-        using seed based on current iteration number i_iter"""
+        """Regularize low-norm bands of C by randomizing them with distinct seeds."""
         # Find low-norm bands:
         if C.basis.division.n_procs > 1:
             # guard against machine-precision differences between procs
@@ -119,9 +119,10 @@ class Davidson(TreeNode):
         i_spin, i_k, i_band = torch.where(low_norm)
         if not len(i_spin):
             return  # no regularization needed
-        # Randomize select and update the norm (just an estimate):
-        C.randomize_selected(i_spin, i_k, i_band, i_iter)  # seeded by i_iter
-        norm[i_spin, i_k, i_band] = 1.0
+        # Randomize with a monotonic seed so consecutive cycles do not repeat vectors:
+        self._reg_seed += 1
+        C.randomize_selected(i_spin, i_k, i_band, self._reg_seed)
+        norm[i_spin, i_k, i_band] = C.band_norm()[i_spin, i_k, i_band]
 
     def get_Eband(self) -> float:
         """Compute the sum over band eigenvalues, averaged over k"""

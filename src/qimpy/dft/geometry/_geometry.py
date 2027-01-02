@@ -12,8 +12,8 @@ from . import Fixed, Relax, Dynamics
 class Action(Protocol):
     """Class requirements to use as a geometry action."""
 
-    def run(self, system: dft.System) -> None:
-        """Run selected geometry action."""
+    def run(self, system: dft.System) -> dft.System:
+        """Run selected geometry action and return final `System`."""
         ...
 
 
@@ -56,6 +56,6 @@ class Geometry(TreeNode):
             have_default=True,
         )
 
-    def run(self, system: dft.System):
-        """Run selected geometry action."""
-        self.action.run(system)
+    def run(self, system: dft.System) -> dft.System:
+        """Run selected geometry action and return final `System`."""
+        return self.action.run(system)

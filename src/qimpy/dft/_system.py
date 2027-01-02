@@ -283,6 +283,23 @@ class System(TreeNode):
                     CheckpointPath(cp), CheckpointContext(stage, i_iter)
                 )
 
+    def save_reset_checkpoint(self, filename: str, i_iter: int) -> None:
+        """Write full state snapshot to `filename` for rebuilding `System`."""
+        self._resolve_save_tree(
+            self.SAVE_STAGES,
+            {
+                "geometry": set(self.SAVE_GROUP_EXPANSIONS["minimal"]),
+                "end": {"minimal", "state", "density", "potential"},
+            },
+        )
+        try:
+            with Checkpoint(filename, writable=True) as cp:
+                self.save_checkpoint(
+                    CheckpointPath(cp), CheckpointContext("end", i_iter)
+                )
+        finally:
+            self.resolve_save(self.SAVE_STAGES, self.SAVE_GROUP_EXPANSIONS, self.save)
+
     def geometry_grad(self) -> None:
         """Update geometric gradients i.e. forces and optionally, stresses."""
         # Initialize gradients:
@@ -298,10 +315,14 @@ class System(TreeNode):
         self.ions.positions.requires_grad_(False)
         self.lattice.requires_grad_(False)
 
-    def run(self) -> None:
-        """Run any actions specified in the input."""
-        self.geometry.run(self)
-        self.export(self)
+    def run(self) -> System:
+        """Run any actions specified in the input and return the final `System`.
+
+        Callers should only use the returned `System` afterwards: operations that reset
+        the plane-wave basis construct a fresh `System` and destroy the original one."""
+        system = self.geometry.run(self)  # in general, system != self after this
+        system.export(system)
+        return system
 
 
 def _add_axis(

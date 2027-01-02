@@ -67,6 +67,7 @@ class Minimize(Generic[Vector], ABC, TreeNode):
     wolfe: Wolfe  #: Wolfe line minimize stopping conditions
     converge_on: str | int  #: Converge on 'any', 'all' or a number of thresholds
     n_converge: int  #: Number of thresholds that `converge_on` corresponds to
+    converged: bool  #: Whether the most recent `minimize` run reached convergence
 
     #: Names and thresholds for any additional convergence quantities. These
     #: are in addition to energy, included by default. Use a name bracketed by
@@ -109,6 +110,7 @@ class Minimize(Generic[Vector], ABC, TreeNode):
         self.wolfe = Minimize.Wolfe(**key_cleanup({} if (wolfe is None) else wolfe))
         self.converge_on = converge_on
         self.n_converge = _get_nconverge(converge_on, 1 + len(extra_thresholds))
+        self.converged = False
 
         # Validate direction update options:
         preferred_lm = {
@@ -152,6 +154,10 @@ class Minimize(Generic[Vector], ABC, TreeNode):
         Return True if the state was modified in the process eg. to perform
         some kind of reset to stabilize the system. (This will be used to
         correspondingly reset search directions.)"""
+        return False
+
+    def should_stop(self, i_iter: int) -> bool:
+        """Override to halt minimization after reporting `i_iter`."""
         return False
 
     def constrain(self, v: Vector) -> Vector:

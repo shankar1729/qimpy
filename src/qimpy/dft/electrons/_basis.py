@@ -1,6 +1,7 @@
 from __future__ import annotations
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import math
+from typing import Any
 
 import numpy as np
 import torch
@@ -195,9 +196,26 @@ class Basis(TreeNode):
         ):
             attrs = checkpoint_in.attrs
             cp_grid = checkpoint_in.member("grid")
+            rbasis_match = (
+                bool(
+                    torch.allclose(
+                        lattice.Rbasis,
+                        torch.as_tensor(
+                            CheckpointPath.decode_attr(attrs["Rbasis"]),
+                            dtype=torch.double,
+                            device=lattice.Rbasis.device,
+                        ),
+                        atol=1e-12,
+                        rtol=0.0,
+                    )
+                )
+                if ("Rbasis" in attrs)
+                else True
+            )
             # Only reuse checkpoint if basis, lattice and grid match fully:
             reuse_checkpoint = (
-                ("ke_cutoff" in attrs)
+                rbasis_match
+                and ("ke_cutoff" in attrs)
                 and ("real_wavefunctions" in attrs)
                 and bool(cp_grid)
                 and ("shape" in cp_grid.attrs)
@@ -225,6 +243,15 @@ class Basis(TreeNode):
         # Both paths set iG, fft_index, n and its statistics (min, max, avg and tot)
         if reuse_checkpoint:
             self._read_indices(checkpoint_in)
+            self._Rbasis_init = (
+                torch.as_tensor(
+                    CheckpointPath.decode_attr(checkpoint_in.attrs["Rbasis"]),
+                    dtype=torch.double,
+                    device=lattice.Rbasis.device,
+                )
+                if ("Rbasis" in checkpoint_in.attrs)
+                else lattice.Rbasis.clone()
+            )
         else:
             if (
                 checkpoint_in
@@ -237,6 +264,7 @@ class Basis(TreeNode):
                 )
                 self.changed_from_checkpoint = True
             self._initialize_indices()
+            self._Rbasis_init = lattice.Rbasis.clone()
         self.pad_index = self._get_pad_index(0, self.n_tot)
 
         # Divide basis on group:
@@ -362,6 +390,13 @@ class Basis(TreeNode):
     _fft_block_size_reported = False  #: Make sure FFT block size reported once
     _mpi_block_size_reported = False  #: Make sure MPI block size reported once
 
+    @classmethod
+    def _skip_checkpoint_attrs(
+        cls, attrs: Mapping[str, Any], params: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        """Avoid forwarding internal basis Rbasis snapshot as an init kwarg."""
+        return ("Rbasis",)
+
     def _save_checkpoint(
         self, cp_path: CheckpointPath, variables: Sequence[str]
     ) -> None:
@@ -370,6 +405,7 @@ class Basis(TreeNode):
         attrs["real_wavefunctions"] = self.real_wavefunctions
         attrs["fft_block_size"] = self.fft_block_size
         attrs["mpi_block_size"] = self.mpi_block_size
+        attrs["Rbasis"] = self._Rbasis_init.to(rc.cpu)
 
         # Write basis count and fft index:
         kdiv = self.kpoints.division

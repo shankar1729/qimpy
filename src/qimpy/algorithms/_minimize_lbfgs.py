@@ -29,6 +29,7 @@ def lbfgs(self: algorithms.Minimize[Vector]) -> Energy:
     checks = initialize_convergence_checks(self, state)
     history: Deque[HistoryEntry] = deque(maxlen=self.n_history)
     gamma = 0.0  # current scaling factor, updated each iteration
+    self.converged = False
 
     # Iterate till convergence (or iteration limit):
     for i_iter in range(self.i_iter_start, self.n_iterations + 1):
@@ -42,7 +43,7 @@ def lbfgs(self: algorithms.Minimize[Vector]) -> Energy:
         E, E_prev, should_exit = check_convergence(
             self, state, i_iter, checks, E, E_prev
         )
-        if should_exit:
+        if should_exit or self.should_stop(i_iter):
             return state.energy
 
         # Compute search direction:

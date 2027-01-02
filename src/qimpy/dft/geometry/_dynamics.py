@@ -165,7 +165,7 @@ class Dynamics(TreeNode):
             f"  seed: {self.seed}  drag_wavefunctions: {self.drag_wavefunctions}"
         )
 
-    def run(self, system: dft.System) -> None:
+    def run(self, system: dft.System) -> dft.System:
         self.system = system
         self.masses = Dynamics.get_masses(system.ions)
         stepper = Stepper(
@@ -206,6 +206,7 @@ class Dynamics(TreeNode):
         # Check point at end:
         self._i_iter = self.n_steps
         system.save_stage("end")
+        return system
 
     def thermal_velocities(self, T: float, seed: int) -> torch.Tensor:
         """Thermal velocity distribution at `T`, randomized with `seed`."""
