@@ -54,13 +54,13 @@ def get_dielectric_properties() -> dict[str, DielectricProperty]:
             epsilon_0=48.0, epsilon_inf=2.19, p_mol=1.56, N_bulk=1.256e-3
         ),
         "CH2Cl2": DielectricProperty(
-            epsilon_0=9.08, epsilon_inf=1.424, p_mol=0.89, N_bulk=1.392e-3
+            epsilon_0=9.08, epsilon_inf=2.028, p_mol=0.89, N_bulk=1.392e-3
         ),
         "Ethanol": DielectricProperty(
-            epsilon_0=24.3, epsilon_inf=1.361, p_mol=0.76, N_bulk=1.528e-3
+            epsilon_0=24.3, epsilon_inf=1.852, p_mol=0.76, N_bulk=1.528e-3
         ),
         "Methanol": DielectricProperty(
-            epsilon_0=32.66, epsilon_inf=1.328, p_mol=0.791, N_bulk=2.203e-3
+            epsilon_0=32.66, epsilon_inf=1.764, p_mol=0.791, N_bulk=2.203e-3
         ),
         "Octanol": DielectricProperty(
             epsilon_0=10.30, epsilon_inf=2.036, p_mol=0.661, N_bulk=5.646e-4
@@ -81,7 +81,7 @@ def get_dielectric_properties() -> dict[str, DielectricProperty]:
             epsilon_0=7.20, epsilon_inf=1.90, p_mol=0.0, N_bulk=8.586e-4
         ),
         "EthyleneGlycol": DielectricProperty(
-            epsilon_0=41.4, epsilon_inf=1.43, p_mol=0.0, N_bulk=1.60e-3
+            epsilon_0=41.4, epsilon_inf=2.045, p_mol=0.0, N_bulk=1.60e-3
         ),
     }
 

@@ -165,9 +165,9 @@ class GLSSA13(TreeNode):
         shared: dict[str, GLSSA13_Params] = {
             "CHCl3": GLSSA13_Params(nc=2.4e-5, sigma=0.6, cavity_tension=-9.066e-6),
             "CH3CN": GLSSA13_Params(nc=1.8e-4, sigma=0.6, cavity_tension=-6.3e-7),
-            "CH2Cl2": GLSSA13_Params(nc=9.3e-4, sigma=0.6, cavity_tension=-2.7e-6),
-            "Ethanol": GLSSA13_Params(nc=1.3e-3, sigma=0.6, cavity_tension=-5.1e-6),
-            "Methanol": GLSSA13_Params(nc=6.5e-4, sigma=0.6, cavity_tension=-5.2e-6),
+            "CH2Cl2": GLSSA13_Params(nc=8.5e-4, sigma=0.6, cavity_tension=-2.7e-6),
+            "Ethanol": GLSSA13_Params(nc=9.3e-4, sigma=0.6, cavity_tension=-5.1e-6),
+            "Methanol": GLSSA13_Params(nc=6.1e-4, sigma=0.6, cavity_tension=-5.2e-6),
             "EthylEther": GLSSA13_Params(
                 nc=2.63e-4, sigma=0.6, cavity_tension=-1.08e-5
             ),
