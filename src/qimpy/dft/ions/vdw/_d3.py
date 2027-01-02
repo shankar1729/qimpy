@@ -465,33 +465,52 @@ def _load_d3_data() -> dict[str, np.ndarray]:
             return {k: npz[k] for k in npz.files}
 
 
-def _canonicalize_xc_name(functional_name: str) -> str | None:
-    """Map QimPy / LibXC functional names onto canonical D3 table keys."""
-    tokens = functional_name.split()
-    if (len(tokens) != 1) or ("*" in functional_name):
-        return None
-    name = tokens[0].lower().replace("-", "_").split(":")[0]
-    if name == "lda" or name.startswith("lda_"):
-        return "lda"
-    if name == "hartree_fock":
-        return "hf"
+def _split_xc_token(name: str) -> tuple[str, str]:
+    """Strip family prefix from normalized token `name` and return `(tag, stem)`."""
     for prefix in ("hyb_gga_", "hyb_mgga_", "hyb_", "gga_", "mgga_"):
         if name.startswith(prefix):
             name = name.removeprefix(prefix)
             break
-    for tag in ("xc_", "x_"):
+    for tag in ("xc_", "x_", "c_"):
         if name.startswith(tag):
-            name = name.removeprefix(tag)
-            break
+            return tag.removesuffix("_"), name.removeprefix(tag)
+    return "", name
+
+
+def _canonicalize_xc_name(functional_name: str) -> str | None:
+    """Map QimPy / LibXC functional names onto canonical D3 table keys."""
+    raw_tokens = functional_name.split()
+    if ("*" in functional_name) or (len(raw_tokens) not in (1, 2)):
+        return None
+    tokens = [t.lower().replace("-", "_").split(":")[0] for t in raw_tokens]
     aliases = {
         "lc_pbe": "lc_wpbe",
         "tau_hcth": "thcth",
         "b88b95": "b1b95",
         "bhandhlyp": "bhlyp",
+        "pbeh": "pbe0",
         "n12_sx": "n12sx",
         "mn12_sx": "mn12sx",
     }
-    return aliases.get(name, name)
+    if len(tokens) == 1:
+        raw = tokens[0]
+        if raw == "lda" or raw.startswith("lda_"):
+            return "lda"
+        if raw == "hartree_fock":
+            return "hf"
+        tag, stem = _split_xc_token(raw)
+        return None if tag == "c" else aliases.get(stem, stem)
+
+    pair = dict(_split_xc_token(t) for t in tokens)
+    if set(pair) != {"x", "c"}:
+        return None
+    x_stem, c_stem = pair["x"], pair["c"]
+    if x_stem == c_stem:
+        return aliases.get(x_stem, x_stem)
+    pair_aliases = {
+        ("b88", "op_b88"): "bop",
+    }
+    return pair_aliases.get((x_stem, c_stem))
 
 
 # Functional parameter tables `(s6, s8, a1, a2)` for BJ and `(s6, s8, sr6, sr8)` for zero:

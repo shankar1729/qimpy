@@ -34,13 +34,35 @@ def test_d3_xc_params_and_validation() -> None:
     )
     assert D3.get_xc_params("lda-pz", "zero") == D3.XCParams(1.0, -1.957, 0.999, 0.697)
 
-    # LibXC BHandHLYP is BHLYP; BHandH (LDA exchange) and LC-BOP have no D3 fit:
+    # LibXC BHandHLYP is BHLYP, PBEh is PBE0; BHandH (LDA exchange) and LC-BOP have no D3 fit:
     assert D3.get_xc_params("hyb-gga-xc-bhandhlyp", "bj") == D3.XCParams(
         1.0, 1.0354, 0.2793, 4.9615
+    )
+    assert D3.get_xc_params("hyb-gga-xc-pbeh", "bj") == D3.get_xc_params(
+        "hyb-pbe0", "bj"
+    )
+    assert D3.get_xc_params("hyb-gga-xc-pbeh", "zero") == D3.XCParams(
+        1.0, 0.928, 1.287, 1.0
     )
     for name in ("hyb-gga-xc-bhandh", "hyb-gga-xc-lc-bop"):
         with pytest.raises(InvalidInputException):
             D3.get_xc_params(name, "bj")
+
+    # Split exchange + correlation LibXC pairs (both matched stems and BOP):
+    bop_bj = D3.XCParams(1.0, 3.2950, 0.4870, 3.5043)
+    assert D3.get_xc_params("gga-x-b88 gga-c-op_b88", "bj") == bop_bj
+    assert D3.get_xc_params("gga-c-op-b88 gga-x-b88", "bj") == bop_bj
+    assert D3.get_xc_params("hyb-gga-x-n12-sx gga-c-n12-sx", "bj") == D3.XCParams(
+        1.0, 2.4900, 0.3283, 5.7898
+    )
+    for invalid in (
+        "gga-c-pbe",
+        "gga-x-b88 gga-c-lyp",
+        "gga-x-pbe gga-x-rpbe",
+        "gga-x-b88*0.5 gga-c-op_b88*0.5",
+    ):
+        with pytest.raises(InvalidInputException):
+            D3.get_xc_params(invalid, "bj")
 
     # Partial override preserves functional defaults:
     assert D3.get_xc_params("gga-pbe", "bj", s8=0.5) == D3.XCParams(
