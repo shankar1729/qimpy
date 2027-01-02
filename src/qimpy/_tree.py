@@ -1,7 +1,7 @@
 from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import json
-from typing import TypeVar, Type, final
+from typing import Any, TypeVar, Type, final
 
 from qimpy.io import CheckpointPath, CheckpointContext
 from qimpy.io.dict import key_cleanup
@@ -38,6 +38,11 @@ class TreeNode:
         Group name `None` indicates an opt-in variable only written when explicitly
         requested in this node's `save` configuration."""
         return {}
+
+    @classmethod
+    def _skip_checkpoint_attrs(cls, attrs: Mapping[str, Any]) -> tuple[str, ...]:
+        """Attribute names in `checkpoint_in` that should not auto-populate `__init__`."""
+        return ()
 
     @final
     def resolve_save(
@@ -220,11 +225,14 @@ class TreeNode:
                 checkpoint_in = checkpoint_in.member(attr_name)  # traverse if present
                 if checkpoint_in:
                     # Load attributes from checkpoint (lower precedence):
+                    skip_attrs = cls._skip_checkpoint_attrs(checkpoint_in.attrs)
                     for cp_attr_name, cp_attr_value in checkpoint_in.attrs.items():
-                        if cp_attr_name != "variant_name":  # already selected `cls`
+                        py_name = cp_attr_name.replace("-", "_")
+                        if (cp_attr_name != "variant_name") and (
+                            py_name not in skip_attrs
+                        ):
                             params.setdefault(
-                                cp_attr_name.replace("-", "_"),
-                                CheckpointPath.decode_attr(cp_attr_value),
+                                py_name, CheckpointPath.decode_attr(cp_attr_value)
                             )
             result = cls(**kwargs, **params, checkpoint_in=checkpoint_in)
         elif isinstance(params, cls):

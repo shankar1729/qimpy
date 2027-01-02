@@ -102,18 +102,9 @@ def update_variant_energy(
 
 
 def load_fluid_state(grid: Grid, cp_path: CheckpointPath) -> FieldH | None:
-    """Read fluid potential `phi` from `cp_path` onto `grid` if shapes match."""
+    """Read fluid potential `phi` from `cp_path`, resampling if grid shape differs."""
     cp_phi = cp_path.relative("phi")
     checkpoint, path = cp_phi
     if (checkpoint is None) or (path not in checkpoint):
         return None
-    dset_shape = tuple(checkpoint[path].shape)
-    if dset_shape != tuple(grid.shape):
-        log.info(
-            f"  Skipping fluid phi checkpoint: shape {dset_shape} "
-            f"!= grid shape {tuple(grid.shape)}"
-        )
-        return None
-    phi_r = FieldR(grid)
-    phi_r.read(cp_phi)
-    return ~phi_r
+    return FieldH.read(grid, cp_phi)

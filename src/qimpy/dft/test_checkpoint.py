@@ -371,3 +371,65 @@ def test_dynamics_checkpoint_attrs_roundtrip(
     assert torch.allclose(
         sys1.lattice.strain_rate, sys0.lattice.strain_rate, atol=1e-12
     )
+
+
+@pytest.mark.mpi
+def test_grid_change_resamples_density_and_potential(
+    make_dft_system: Callable[..., dft.System], mpi_tmp_path: Path
+) -> None:
+    """Verify derived vs explicit Grid attrs and Fourier resampling of Density fields."""
+    cp_derived = str(mpi_tmp_path / "mgga_derived.h5")
+    cp_explicit = str(mpi_tmp_path / "pbe_explicit.h5")
+
+    # 1. Run meta-GGA with derived grid (n, tau, V_ks, V_tau):
+    sys0 = make_dft_system(
+        "Fd3m_diamond",
+        k_size=(2, 1, 1),
+        ke_cutoff=5.0,
+        functional="mgga-tpss",
+        scf=dict(n_iterations=6, energy_threshold=1e-7),
+    )
+    sys0.checkpoint = cp_derived
+    sys0.run()
+    shape0 = sys0.grid.shape
+    n0_int = float(sys0.electrons.density.n_tilde.integral().item())
+
+    # Pure restart preserves derived grid shape & ke_cutoff cleanly:
+    sys_same = dft.System(checkpoint_in=cp_derived)
+    assert sys_same.grid.shape == shape0
+    assert sys_same.grid.ke_cutoff == pytest.approx(sys0.grid.ke_cutoff)
+
+    # Restarting with higher grid.ke_cutoff recomputes shape and resamples all fields:
+    sys_up = dft.System(checkpoint_in=cp_derived, grid=dict(ke_cutoff=80.0))
+    assert sys_up.grid.ke_cutoff == pytest.approx(80.0)
+    assert tuple(sys_up.grid.shape) != tuple(shape0)
+    assert all(s_up >= s_0 for s_up, s_0 in zip(sys_up.grid.shape, shape0))
+    assert float(sys_up.electrons.density.n_tilde.integral().item()) == pytest.approx(
+        n0_int, abs=1e-10
+    )
+    assert sys_up.electrons.density.n_tilde.grad is not None
+    assert sys_up.electrons.density.tau_tilde.grad is not None
+    # Verify temporary source grid was cached and reused once across the 4 mGGA fields:
+    assert len(sys_up.grid._resample_grids) == 1
+    assert shape0 in sys_up.grid._resample_grids
+
+    # 2. Explicit grid.shape is preserved on pure restart:
+    explicit_shape = tuple(s + 4 for s in shape0)
+    upf_file = sys0.ions.pseudopotential_filenames[0]
+    coords = [
+        [sym, *pos.tolist()] for sym, pos in zip(["Si", "Si"], sys0.ions.positions)
+    ]
+    sys_exp = dft.System(
+        lattice=dict(Rbasis=sys0.lattice.Rbasis.cpu()),
+        ions=dict(pseudopotentials=upf_file, coordinates=coords),
+        electrons=dict(
+            k_mesh=dict(size=(2, 1, 1)),
+            basis=dict(ke_cutoff=5.0),
+            scf=dict(n_iterations=2, energy_threshold=1e-5),
+        ),
+        grid=dict(shape=explicit_shape),
+        checkpoint=cp_explicit,
+    )
+    sys_exp.run()
+    sys_exp_reload = dft.System(checkpoint_in=cp_explicit)
+    assert sys_exp_reload.grid.shape == explicit_shape

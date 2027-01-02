@@ -1,12 +1,13 @@
 from __future__ import annotations
-from typing import TypeVar, Any, Sequence, Iterator
 from abc import abstractmethod
+from collections.abc import Iterator, Sequence
+from typing import Any, Type, TypeVar
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
-from qimpy import rc
+from qimpy import log, rc
 from qimpy.algorithms import Gradable
 from qimpy.math import random
 from qimpy.io import CheckpointPath
@@ -337,14 +338,59 @@ class Field(Gradable[FieldType]):
             return -3, self.grid.split0
         return -1, (self.grid.split2 if self.is_complex else self.grid.split2H)
 
-    def read(self, cp_path: CheckpointPath) -> None:
-        """Read field from `cp_path`."""
-        dim, division = self._split_division()
-        shape_batch = self.data.shape[:-3]
-        self.data = cp_path.read(
-            "", division=division, dim=dim, shape=(shape_batch + self.shape_grid())
+    @classmethod
+    def read(
+        cls: Type[FieldType],
+        grid: Grid,
+        cp_path: CheckpointPath,
+        *,
+        shape_batch: Sequence[int] = (),
+        allow_resample: bool = True,
+    ) -> FieldType:
+        """Read real-space checkpoint dataset at `cp_path` onto `grid` as `cls`.
+        When the stored grid shape differs from `grid.shape`, resamples via
+        reciprocal space if `allow_resample` is True, or raises ValueError."""
+        assert cls in (FieldR, FieldC, FieldH, FieldG)
+        is_complex = cls in (FieldC, FieldG)
+        is_tilde = cls in (FieldH, FieldG)
+
+        # Check checkpoint dataset for availability and compatibility:
+        checkpoint, path = cp_path
+        if (checkpoint is None) or (path not in checkpoint):
+            raise KeyError(f"Dataset {path!r} not found in checkpoint.")
+        dset_shape = tuple(int(s) for s in checkpoint[path].shape)
+        expected_batch = tuple(int(s) for s in shape_batch)
+        if dset_shape[:-3] != expected_batch:
+            raise ValueError(
+                f"Checkpoint dataset {path!r} batch shape {dset_shape[:-3]} "
+                f"does not match expected {expected_batch}."
+            )
+        shape_in = dset_shape[-3:]
+        if (shape_in != tuple(grid.shape)) and (not allow_resample):
+            raise ValueError(
+                f"Checkpoint dataset {path!r} grid shape {shape_in} "
+                f"does not match grid shape {tuple(grid.shape)}."
+            )
+
+        # Read data in real space:
+        real_cls = FieldC if is_complex else FieldR
+        grid_src = grid.get_resample_grid(shape_in)
+        field_r = real_cls(grid_src, shape_batch=expected_batch)
+        dim, division = field_r._split_division()
+        field_r.data = cp_path.read(
+            "",
+            division=division,
+            dim=dim,
+            shape=(expected_batch + field_r.shape_grid()),
         )
-        assert self.data.shape == (shape_batch + self.shape_grid_mine())
+        assert field_r.data.shape == (expected_batch + field_r.shape_grid_mine())
+        if shape_in == tuple(grid.shape):
+            return (~field_r) if is_tilde else field_r  # type: ignore[return-value]
+
+        # Resample if necessary:
+        log.info(f"  Resampled {path!r} from grid {shape_in} -> {tuple(grid.shape)}")
+        field_k = (~field_r).to(grid)
+        return field_k if is_tilde else ~field_k  # type: ignore[return-value]
 
     def write(self, cp_path: CheckpointPath) -> None:
         """Write field to `cp_path`."""

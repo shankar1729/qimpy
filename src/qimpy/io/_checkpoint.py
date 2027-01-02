@@ -70,6 +70,8 @@ class Checkpoint(h5py.File):
                 os.replace(self.filename_move, self.filename_move + ".bak")
             log.info(f"Moving {filename} -> {self.filename_move}")
             os.rename(filename, self.filename_move)
+        if self.write_from_head:
+            rc.comm.Barrier()
 
     def _write_slice(
         self, dset: Any, offset: tuple[int, ...], data: torch.Tensor | np.ndarray

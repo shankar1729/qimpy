@@ -482,42 +482,35 @@ class Density:
         has_V_ks = cp_el.member("V_ks")
         if not (has_n or has_V_ks):
             return
-        if has_n:
-            n = FieldR(system.grid, shape_batch=(n_densities,))
-            n.read(cp_el.relative("n"))
-            self.n_tilde = ~n
-        else:
-            self.n_tilde = FieldH(system.grid, shape_batch=(n_densities,))
+
+        def _read_tilde(name: str) -> FieldH:
+            return FieldH.read(
+                system.grid, cp_el.relative(name), shape_batch=(n_densities,)
+            )
+
+        self.n_tilde = (
+            _read_tilde("n")
+            if has_n
+            else FieldH(system.grid, shape_batch=(n_densities,))
+        )
 
         has_tau = self.need_tau and cp_el.member("tau")
         has_V_tau = self.need_tau and cp_el.member("V_tau")
         if has_tau:
-            tau = FieldR(system.grid, shape_batch=(n_densities,))
-            tau.read(cp_el.relative("tau"))
-            self.tau_tilde = ~tau
+            self.tau_tilde = _read_tilde("tau")
         elif has_V_tau:
             self.tau_tilde = FieldH(system.grid, shape_batch=(n_densities,))
         else:
             self.tau_tilde = FieldH(system.grid, shape_batch=(0,))
 
         if self.need_tau and cp_el.member("n_aug"):
-            n_aug = FieldR(system.grid, shape_batch=(n_densities,))
-            n_aug.read(cp_el.relative("n_aug"))
-            self.n_aug_tilde = ~n_aug
+            self.n_aug_tilde = _read_tilde("n_aug")
         if self.need_tau and cp_el.member("V_aug_offset"):
-            V_aug_offset = FieldR(system.grid, shape_batch=(n_densities,))
-            V_aug_offset.read(cp_el.relative("V_aug_offset"))
-            self._V_aug_offset = ~V_aug_offset
+            self._V_aug_offset = _read_tilde("V_aug_offset")
 
         if has_V_ks:
-            V_ks = FieldR(system.grid, shape_batch=(n_densities,))
-            V_ks.read(cp_el.relative("V_ks"))
-            V_tau_tilde: FieldH | None = None
-            if has_V_tau:
-                V_tau = FieldR(system.grid, shape_batch=(n_densities,))
-                V_tau.read(cp_el.relative("V_tau"))
-                V_tau_tilde = ~V_tau
-            self.set_potential(system, ~V_ks, V_tau_tilde)
+            V_tau_tilde = _read_tilde("V_tau") if has_V_tau else None
+            self.set_potential(system, _read_tilde("V_ks"), V_tau_tilde)
 
     def load_fixed_hamiltonian(self, system: dft.System, system_H: dft.System) -> None:
         """Load converged potentials from `system_H`."""

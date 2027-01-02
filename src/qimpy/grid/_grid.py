@@ -1,6 +1,7 @@
 from __future__ import annotations
-from typing import Sequence
+from collections.abc import Mapping, Sequence
 from functools import cache
+from typing import Any
 
 import numpy as np
 import torch
@@ -39,6 +40,9 @@ class Grid(TreeNode):
     split2H: TaskDivision  #: MPI split of half-reciprocal dimension 2
     _mesh1D: dict[str, tuple[torch.Tensor, ...]]  # Global 1D meshes
     _mesh1D_mine: dict[str, tuple[torch.Tensor, ...]]  # Local 1D meshes
+    _resample_grids: dict[tuple[int, int, int], Grid]  # Cached grids for resampling
+    _ke_cutoff_explicit: bool  #: whether ke_cutoff was explicitly specified
+    _shape_explicit: bool  #: whether shape was explicitly specified
 
     def __init__(
         self,
@@ -51,6 +55,7 @@ class Grid(TreeNode):
         ke_cutoff_wavefunction: float | None = None,
         ke_cutoff: float | None = None,
         shape: Sequence[int | None] = None,
+        check_shape_symmetries: bool = True,
         verbose: bool = True,
         log_prefix: str = "",
     ) -> None:
@@ -91,6 +96,9 @@ class Grid(TreeNode):
         self.lattice = lattice
         self.symmetries = symmetries
         self._field_symmetrizer = None
+        self._resample_grids = {}
+        self._ke_cutoff_explicit = ke_cutoff is not None
+        self._shape_explicit = shape is not None
 
         # Process group settings (identify local or split):
         self.allow_parallel = allow_parallel
@@ -143,9 +151,10 @@ class Grid(TreeNode):
         if shape is not None:
             self.shape = tuple(shape)
             # Check symmetries and cutoff of specified shape:
-            symmetries.check_grid_shape(self.shape)
-            if (shape_min is not None) and np.any(np.array(self.shape) < shape_min):
-                raise ValueError(f"Specified shape {self.shape} < minimum shape")
+            if check_shape_symmetries:
+                symmetries.check_grid_shape(self.shape)
+                if (shape_min is not None) and np.any(np.array(self.shape) < shape_min):
+                    raise ValueError(f"Specified shape {self.shape} < minimum shape")
         else:
             if shape_min is None:
                 raise KeyError(
@@ -164,10 +173,39 @@ class Grid(TreeNode):
         attrs["allow_parallel"] = self.allow_parallel
         attrs["shape"] = self.shape
         attrs["ke_cutoff"] = self.ke_cutoff
+        attrs["shape_explicit"] = self._shape_explicit
+        attrs["ke_cutoff_explicit"] = self._ke_cutoff_explicit
+
+    @classmethod
+    def _skip_checkpoint_attrs(cls, attrs: Mapping[str, Any]) -> tuple[str, ...]:
+        """Preserve explicit override of shape, ke_cutoff across checkpoints."""
+        skip = ["shape_explicit", "ke_cutoff_explicit"]
+        if not attrs.get("shape_explicit", True):
+            skip.append("shape")
+        if not attrs.get("ke_cutoff_explicit", True):
+            skip.append("ke_cutoff")
+        return tuple(skip)
 
     def is_equivalent_to(self, grid: Grid) -> bool:
         """Whether this grid is equivalent to `grid`."""
         return (self.is_split == grid.is_split) and (self.shape == grid.shape)
+
+    def get_resample_grid(self, shape: tuple[int, int, int]) -> Grid:
+        """Return cached temporary Grid with `shape` for Fourier resampling onto `self`."""
+        key = (int(shape[0]), int(shape[1]), int(shape[2]))
+        if key == tuple(self.shape):
+            return self
+        if key not in self._resample_grids:
+            self._resample_grids[key] = Grid(
+                lattice=self.lattice,
+                symmetries=self.symmetries,
+                group=self.group,
+                allow_parallel=self.allow_parallel,
+                shape=key,
+                check_shape_symmetries=False,
+                verbose=False,
+            )
+        return self._resample_grids[key]
 
     @property
     def dV(self) -> float:

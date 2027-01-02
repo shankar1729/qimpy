@@ -283,7 +283,7 @@ def test_fluid_checkpoint_overrides_and_shape_mismatch(tmp_path: Path) -> None:
     if rc.n_procs > 1:
         rc.comm.Barrier()
 
-    # 1. Partial override of child parameter + grid size change (should skip phi cleanly):
+    # 1. Partial override of child parameter + grid size change resamples phi cleanly:
     grid1 = make_test_grid(shape=(16, 16, 16))
     with Checkpoint(cp_file) as cp:
         h1 = TreeNode()
@@ -300,9 +300,12 @@ def test_fluid_checkpoint_overrides_and_shape_mismatch(tmp_path: Path) -> None:
     assert f1.model.threshold == pytest.approx(1e-12)
     assert isinstance(f1.model.variant, GLSSA13)
     assert f1.model.variant.nc == pytest.approx(5e-4)
-    assert torch.all(f1.model.phi_tilde.data == 0.0)
+    assert tuple(f1.model.phi_tilde.grid.shape) == (16, 16, 16)
+    assert float(f1.model.phi_tilde.o.item().real) == pytest.approx(
+        float(f0.model.phi_tilde.o.item().real), abs=1e-12
+    )
 
-    # 2. Switch model on restart while preserving Fluid-level solvent/T/ions:
+    # 2. Switch model on restart while preserving Fluid-level solvent/T/ions (skips phi):
     with Checkpoint(cp_file) as cp:
         h2 = TreeNode()
         h2.add_child(
@@ -316,6 +319,7 @@ def test_fluid_checkpoint_overrides_and_shape_mismatch(tmp_path: Path) -> None:
         f2: Fluid = h2.fluid  # type: ignore[attr-defined]
     assert isinstance(f2.model, Nonlinear)
     assert f2.model.ions == f0.model.ions
+    assert torch.all(f2.model.phi_tilde.data == 0.0)
 
 
 @pytest.mark.parametrize(
@@ -385,17 +389,21 @@ def test_fluid_diagnostic_outputs(
         for field_name in expected_fields:
             assert field_name in cp
             assert tuple(cp[field_name].shape) == expected_shape
-        shape = FieldR(f0.model.grid)
-        shape.read(CheckpointPath(cp, "shape"))
+        shape = FieldR.read(
+            f0.model.grid, CheckpointPath(cp, "shape"), allow_resample=False
+        )
         assert 0.0 <= shape.data.min().item()
         assert shape.data.max().item() <= 1.0 + 1e-12
-        rho_tot = FieldR(f0.model.grid)
-        rho_tot.read(CheckpointPath(cp, "rho"))
-        rho_bound = FieldR(f0.model.grid)
-        rho_bound.read(CheckpointPath(cp, "rho_bound"))
+        rho_tot = FieldR.read(
+            f0.model.grid, CheckpointPath(cp, "rho"), allow_resample=False
+        )
+        rho_bound = FieldR.read(
+            f0.model.grid, CheckpointPath(cp, "rho_bound"), allow_resample=False
+        )
         if "rho_ion" in expected_fields:
-            rho_ion = FieldR(f0.model.grid)
-            rho_ion.read(CheckpointPath(cp, "rho_ion"))
+            rho_ion = FieldR.read(
+                f0.model.grid, CheckpointPath(cp, "rho_ion"), allow_resample=False
+            )
             assert torch.allclose(
                 rho_tot.data, rho_bound.data + rho_ion.data, atol=1e-12
             )
@@ -433,3 +441,47 @@ def test_fluid_diagnostic_outputs(
         )
         with pytest.raises(ValueError, match="Unknown or inactive save variable"):
             f_bad.resolve_save(("end",), {"state": ("state",)}, {"end": ["state"]})
+
+
+@pytest.mark.mpi
+@pytest.mark.parametrize("model_key", ["linear", "nonlinear", "salsa"])
+def test_fluid_phi_resampled_on_grid_change(model_key: str, tmp_path: Path) -> None:
+    """Verify saved fluid potential `phi` resamples cleanly onto a different grid shape."""
+    grid_src = make_test_grid(shape=(12, 12, 12))
+    coul_src = Coulomb(grid=grid_src)
+    kw: dict[str, Any] = {
+        "linear": dict(solvent="H2O", linear=dict(GLSSA13={})),
+        "nonlinear": dict(solvent="H2O", nonlinear=dict(GLSSA13={}, n_iterations=5)),
+        "salsa": dict(solvent="H2O", salsa=dict(n_iterations=5)),
+    }[model_key]
+    f_src = Fluid(grid=grid_src, coulomb=coul_src, **kw)
+    n, rho_tilde, _, _ = make_solute_fields(grid_src)
+    f_src.update(n, rho_tilde, phi_o_offset=0.0)
+
+    cp_file = str(tmp_path / f"phi_{model_key}.h5")
+    if rc.n_procs > 1:
+        cp_file = rc.comm.bcast(cp_file, root=0)
+        rc.comm.Barrier()
+    with Checkpoint(cp_file, writable=True, rotate=False) as cp:
+        f_src.save_checkpoint(CheckpointPath(cp), CheckpointContext("end"))
+    if rc.n_procs > 1:
+        rc.comm.Barrier()
+
+    grid_dst = make_test_grid(shape=(16, 16, 16))
+    coul_dst = Coulomb(grid=grid_dst)
+    with Checkpoint(cp_file) as cp:
+        f_dst = Fluid(
+            grid=grid_dst,
+            coulomb=coul_dst,
+            checkpoint_in=CheckpointPath(cp),
+            **kw,
+        )
+    assert f_dst.model._phi_loaded
+    assert tuple(f_dst.model.phi_tilde.grid.shape) == (16, 16, 16)
+    assert (
+        abs(
+            float(f_dst.model.phi_tilde.integral().item())
+            - float(f_src.model.phi_tilde.integral().item())
+        )
+        < 1e-10
+    )
