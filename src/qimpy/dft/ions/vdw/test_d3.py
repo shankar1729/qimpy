@@ -34,6 +34,14 @@ def test_d3_xc_params_and_validation() -> None:
     )
     assert D3.get_xc_params("lda-pz", "zero") == D3.XCParams(1.0, -1.957, 0.999, 0.697)
 
+    # LibXC BHandHLYP is BHLYP; BHandH (LDA exchange) and LC-BOP have no D3 fit:
+    assert D3.get_xc_params("hyb-gga-xc-bhandhlyp", "bj") == D3.XCParams(
+        1.0, 1.0354, 0.2793, 4.9615
+    )
+    for name in ("hyb-gga-xc-bhandh", "hyb-gga-xc-lc-bop"):
+        with pytest.raises(InvalidInputException):
+            D3.get_xc_params(name, "bj")
+
     # Partial override preserves functional defaults:
     assert D3.get_xc_params("gga-pbe", "bj", s8=0.5) == D3.XCParams(
         1.0, 0.5, 0.4289, 4.4407

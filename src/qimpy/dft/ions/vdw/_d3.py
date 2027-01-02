@@ -485,10 +485,9 @@ def _canonicalize_xc_name(functional_name: str) -> str | None:
             break
     aliases = {
         "lc_pbe": "lc_wpbe",
-        "lc_bop": "bop",
         "tau_hcth": "thcth",
         "b88b95": "b1b95",
-        "bhandh": "bhlyp",
+        "bhandhlyp": "bhlyp",
         "n12_sx": "n12sx",
         "mn12_sx": "mn12sx",
     }
