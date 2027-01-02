@@ -56,7 +56,7 @@ def c_pw(high_precision: bool, scale_factor: float = 1.0) -> Functional:
         else 1.0 / 1.709921  # limit to single precision
     )
     return Functional(
-        name="Perdew-Zunger LDA correlation",
+        name="Perdew-Wang LDA correlation",
         has_correlation=True,
         scale_factor=scale_factor,
         _apply=rc.compile(

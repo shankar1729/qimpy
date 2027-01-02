@@ -173,7 +173,7 @@ class Fillings(TreeNode):
             else 0.0
         )
         self.n_bands_min = int(
-            np.ceil((self.n_electrons + 0.5 * M_mag) * electrons.n_spinor / 2)
+            np.ceil((self.n_electrons + M_mag) * electrons.n_spinor / 2)
         )
 
         # Smearing:
