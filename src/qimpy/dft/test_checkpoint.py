@@ -433,3 +433,107 @@ def test_grid_change_resamples_density_and_potential(
     sys_exp.run()
     sys_exp_reload = dft.System(checkpoint_in=cp_explicit)
     assert sys_exp_reload.grid.shape == explicit_shape
+
+
+@pytest.mark.mpi
+def test_restart_parameter_changes(
+    make_dft_system: Callable[..., dft.System], mpi_tmp_path: Path
+) -> None:
+    """Verify lattice/symmetry/k-mesh/basis/real-wf transfers and LCAO fallback."""
+    cp_base = str(mpi_tmp_path / "restart_base.h5")
+    cp_unfold = str(mpi_tmp_path / "restart_unfold.h5")
+    cp_real = str(mpi_tmp_path / "restart_real.h5")
+
+    # 1. Converged baseline with symmetries and (2, 2, 2) k-mesh:
+    sys0 = make_dft_system(
+        "Fd3m_diamond",
+        k_size=(2, 2, 2),
+        ke_cutoff=4.5,
+        scf=dict(n_iterations=8, energy_threshold=1e-7),
+    )
+    sys0.checkpoint = cp_base
+    sys0.run()
+    n_bands0 = sys0.electrons.fillings.n_bands
+    nk_red = sys0.electrons.kpoints.k.shape[0]
+    upf_file = sys0.ions.pseudopotential_filenames[0]
+
+    # 2. Cutoff upsample + lattice vector scaling on restart (leave cp_base intact):
+    sys_scaled = dft.System(
+        checkpoint=None,
+        checkpoint_in=cp_base,
+        lattice=dict(Rbasis=sys0.lattice.Rbasis.cpu() * 1.04),
+        electrons=dict(basis=dict(ke_cutoff=7.0), scf=dict(n_iterations=3)),
+    )
+    assert sys_scaled.lattice.changed_from_checkpoint
+    assert sys_scaled.electrons.basis.changed_from_checkpoint
+    assert sys_scaled.electrons._n_bands_done == n_bands0
+    assert not np.isnan(sys_scaled.electrons.deig_max)
+    sys_scaled.run()
+
+    # 3. Symmetry loss (unfold k-mesh and C) followed by symmetry gain:
+    sys_unfold = dft.System(
+        checkpoint=cp_unfold,
+        checkpoint_in=cp_base,
+        symmetries=dict(override="identity"),
+        electrons=dict(scf=dict(n_iterations=2, energy_threshold=1e-7)),
+    )
+    assert sys_unfold.symmetries.changed_from_checkpoint
+    assert sys_unfold.electrons.kpoints.changed_from_checkpoint
+    assert sys_unfold.electrons.basis.changed_from_checkpoint
+    assert sys_unfold.electrons.kpoints.k.shape[0] > nk_red
+    assert sys_unfold.electrons._k_matched
+    assert sys_unfold.electrons._n_bands_done == n_bands0
+    sys_unfold.run()
+    assert float(sys_unfold.energy) == pytest.approx(float(sys0.energy), abs=1e-4)
+
+    sys_refold = dft.System(
+        checkpoint=None,
+        checkpoint_in=cp_unfold,
+        symmetries=dict(override=None),
+        electrons=dict(scf=dict(n_iterations=2)),
+    )
+    assert sys_refold.symmetries.changed_from_checkpoint
+    assert sys_refold.electrons.kpoints.changed_from_checkpoint
+    assert sys_refold.electrons.kpoints.k.shape[0] == nk_red
+    assert sys_refold.electrons._k_matched
+    assert sys_refold.electrons._n_bands_done == n_bands0
+    sys_refold.run()
+
+    # 4. Real -> complex wavefunction toggle at Gamma:
+    sys_real = make_dft_system(
+        "Fd3m_diamond",
+        k_size=(1, 1, 1),
+        ke_cutoff=4.5,
+        real_wavefunctions=True,
+        scf=dict(n_iterations=6, energy_threshold=1e-6),
+    )
+    sys_real.checkpoint = cp_real
+    sys_real.run()
+    sys_cplx = dft.System(
+        checkpoint=None,
+        checkpoint_in=cp_real,
+        electrons=dict(basis=dict(real_wavefunctions=False), scf=dict(n_iterations=2)),
+    )
+    assert sys_cplx.electrons.basis.changed_from_checkpoint
+    assert not sys_cplx.electrons.basis.real_wavefunctions
+    assert sys_cplx.electrons._n_bands_done == sys_real.electrons.fillings.n_bands
+    sys_cplx.run()
+
+    # 5. Incompatible k-mesh falls back cleanly to LCAO while keeping density:
+    sys_incompat = dft.System(
+        checkpoint=None,
+        checkpoint_in=cp_base,
+        ions=dict(pseudopotentials=upf_file),
+        electrons=dict(
+            k_mesh=dict(size=(3, 3, 3)),
+            basis=dict(ke_cutoff=4.5),
+            scf=dict(n_iterations=2),
+        ),
+    )
+    assert not sys_incompat.electrons._k_matched
+    assert np.isnan(sys_incompat.electrons.deig_max)
+    assert sys_incompat.electrons._n_bands_done == 0
+    sys_incompat.run()
+    assert (
+        sys_incompat.electrons._n_bands_done == sys_incompat.electrons.fillings.n_bands
+    )

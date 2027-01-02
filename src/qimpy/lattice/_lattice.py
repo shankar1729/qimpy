@@ -2,6 +2,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from functools import cached_property
 
+from typing import Any
 import numpy as np
 import torch
 
@@ -36,6 +37,7 @@ class Lattice(TreeNode):
 
     periodic: tuple[bool, bool, bool]  #: Whether each direction is periodic
     center: torch.Tensor  #: Center (fractional coords) for non-periodic directions
+    changed_from_checkpoint: bool  #: Whether Rbasis differs from checkpoint_in
 
     def __init__(
         self,
@@ -177,6 +179,14 @@ class Lattice(TreeNode):
         scale_vector = cast_tensor(scale).flatten()
         assert len(scale_vector) in (1, 3)
         self.Rbasis = (scale_vector[None, :] * self.Rbasis).contiguous()
+        self.changed_from_checkpoint = False
+        if checkpoint_in and ("Rbasis" in checkpoint_in.attrs):
+            cp_Rbasis = cast_tensor(
+                CheckpointPath.decode_attr(checkpoint_in.attrs["Rbasis"])
+            )
+            self.changed_from_checkpoint = not bool(
+                torch.allclose(self.Rbasis, cp_Rbasis, atol=1e-12, rtol=0.0)
+            )
 
         self.movable = movable
         self.compute_stress = compute_stress or self.movable
@@ -233,6 +243,12 @@ class Lattice(TreeNode):
             and (not torch.isnan(self.grad).any())
         ):
             cp_path.write("stress", self.stress.detach())
+
+    @classmethod
+    def _skip_checkpoint_attrs(
+        cls, attrs: Mapping[str, Any], params: Mapping[str, Any]
+    ) -> tuple[str, ...]:
+        return ("Rbasis",) if (("system" in params) or ("vectors" in params)) else ()
 
     def update(
         self,

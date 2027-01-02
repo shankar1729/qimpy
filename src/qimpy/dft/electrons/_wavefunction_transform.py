@@ -19,6 +19,8 @@ class WavefunctionTransform:
     invert: int
     is_identity: bool
     n_src: int
+    src_index: torch.Tensor | None
+    src_conj: torch.Tensor | None
     dst_index: torch.Tensor
     fft_index_dst: torch.Tensor
     phase: torch.Tensor | None
@@ -33,15 +35,20 @@ class WavefunctionTransform:
         ik_src: int,
         basis_dst: Basis,
         ik_dst: int,
+        *,
+        allow_basis_change: bool = False,
     ) -> None:
         """Initialize symmetry transform from `(basis_src, ik_src)` to `(basis_dst, ik_dst)`.
 
         Applies active symmetry `(rot[i_sym], trans[i_sym])` and optional time-reversal
         (`invert = -1`) satisfying `invert * (k_dst @ rot) = k_src` modulo a reciprocal
         lattice vector, matching the convention in :class:`qimpy.lattice.Kmesh`.
+        If `allow_basis_change` is True, drop modes outside `basis_dst` and support
+        different FFT grid shapes or real/complex representations.
         """
         assert invert in (-1, 1)
-        assert basis_src.grid.shape == basis_dst.grid.shape
+        if not allow_basis_change:
+            assert basis_src.grid.shape == basis_dst.grid.shape
         assert basis_src.n_spinor == basis_dst.n_spinor
         self.basis_src = basis_src
         self.ik_src = ik_src
@@ -66,43 +73,107 @@ class WavefunctionTransform:
         n_dst = int(basis_dst.n[ik_dst].item())
         trans = symmetries.trans[i_sym]
 
-        # Bypass indexing for identity transformation:
+        # Bypass indexing for identity when source and destination bases are identical:
         self.is_identity = (
             bool((rot == torch.eye(3, device=rot.device)).all().item())
             and (invert == 1)
             and not bool((trans.abs() > symmetries.tolerance).any().item())
             and not bool(offset.any().item())
             and (self.n_src == n_dst)
+            and (basis_src.grid.shape == basis_dst.grid.shape)
+            and (basis_src.real_wavefunctions == basis_dst.real_wavefunctions)
+            and (
+                (not allow_basis_change)
+                or bool(
+                    torch.equal(
+                        basis_src.iG[ik_src, : self.n_src],
+                        basis_dst.iG[ik_dst, :n_dst],
+                    )
+                )
+            )
         )
         if self.is_identity:
+            self.src_index = None
+            self.src_conj = None
             self.fft_index_dst = basis_dst.fft_index[ik_dst, : self.n_src]
             self.phase = None
             self.spinor_rot = None
             return
-        if basis_src.real_wavefunctions or basis_dst.real_wavefunctions:
+        if (not allow_basis_change) and (
+            basis_src.real_wavefunctions or basis_dst.real_wavefunctions
+        ):
             raise NotImplementedError(
                 "Non-trivial symmetry transform requires complex wavefunctions"
             )
 
+        # Build source G-vectors (expanding Hermitian conjugates for real source):
+        iG_src_raw = basis_src.iG[ik_src, : self.n_src]
+        src_raw_idx = torch.arange(self.n_src, dtype=torch.long, device=rc.device)
+        if basis_src.real_wavefunctions:
+            neg_sel = torch.where(iG_src_raw[:, 2] > 0)[0]
+            iG_src = torch.cat((iG_src_raw, -iG_src_raw[neg_sel]), dim=0)
+            src_raw_idx = torch.cat((src_raw_idx, neg_sel), dim=0)
+            src_conj: torch.Tensor | None = torch.cat(
+                (
+                    torch.zeros(self.n_src, dtype=torch.bool, device=rc.device),
+                    torch.ones(len(neg_sel), dtype=torch.bool, device=rc.device),
+                ),
+                dim=0,
+            )
+        else:
+            iG_src = iG_src_raw
+            src_conj = None
+
         # Map active source plane waves into destination basis:
-        iG_src = basis_src.iG[ik_src, : self.n_src]
         iG_dst = invert * bmm(iG_src, rot_inv.to(iG_src.dtype)) + offset[None, :]
-        shape = torch.tensor(basis_dst.grid.shape, dtype=torch.long, device=rc.device)
-        strides = torch.tensor(
-            [int(shape[1] * shape[2]), int(shape[2]), 1],
+        space_dst = "H" if basis_dst.real_wavefunctions else "G"
+        grid_shape_dst = torch.tensor(
+            (
+                basis_dst.grid.shapeH
+                if basis_dst.real_wavefunctions
+                else basis_dst.grid.shape
+            ),
             dtype=torch.long,
             device=rc.device,
         )
-        grid_index_dst = bmm(iG_dst % shape, strides)
-        self.fft_index_dst = grid_index_dst
+        strides = torch.tensor(
+            [int(grid_shape_dst[1] * grid_shape_dst[2]), int(grid_shape_dst[2]), 1],
+            dtype=torch.long,
+            device=rc.device,
+        )
+        wrapped_dst = torch.stack(
+            (
+                iG_dst[:, 0] % grid_shape_dst[0],
+                iG_dst[:, 1] % grid_shape_dst[1],
+                iG_dst[:, 2] % grid_shape_dst[2],
+            ),
+            dim=-1,
+        )
+        grid_index_dst = bmm(wrapped_dst, strides)
         grid_to_basis = torch.full(
-            (int(shape.prod()),), -1, dtype=torch.long, device=rc.device
+            (int(grid_shape_dst.prod()),), -1, dtype=torch.long, device=rc.device
         )
         grid_to_basis[basis_dst.fft_index[ik_dst, :n_dst]] = torch.arange(
             n_dst, dtype=torch.long, device=rc.device
         )
-        self.dst_index = grid_to_basis[grid_index_dst]
-        assert int(self.dst_index.min().item()) >= 0
+        dst_basis_index = grid_to_basis[grid_index_dst]
+        if allow_basis_change:
+            mesh_dst = basis_dst.grid.get_mesh(space_dst, mine=False).reshape(-1, 3)
+            # Filter both unwrapped FFT box bounds (prevent wrap aliasing) and KE sphere:
+            in_grid = (mesh_dst[grid_index_dst] == iG_dst).all(dim=-1)
+            in_sphere = dst_basis_index >= 0
+            valid = in_grid & in_sphere
+            self.src_index = src_raw_idx[valid]
+            self.src_conj = None if (src_conj is None) else src_conj[valid]
+            self.dst_index = dst_basis_index[valid]
+            self.fft_index_dst = grid_index_dst[valid]
+            iG_dst = iG_dst[valid]
+        else:
+            assert int(dst_basis_index.min().item()) >= 0
+            self.src_index = None
+            self.src_conj = None
+            self.dst_index = dst_basis_index
+            self.fft_index_dst = grid_index_dst
 
         # Non-symmorphic translation phase exp(-2 pi i (G_dst + k_dst) . trans):
         if bool((trans.abs() > symmetries.tolerance).any().item()):
@@ -136,7 +207,16 @@ class WavefunctionTransform:
         phase without scattering to `basis_dst` indices (for use with `fft_index_dst`).
         """
         assert not (skip_index and (coeff_dst is not None))
-        coeff = coeff_src[..., : self.n_src]
+
+        # Gather active source modes (expanding Hermitian conjugates if needed):
+        if self.src_index is None:
+            coeff = coeff_src[..., : self.n_src]
+        else:
+            coeff = coeff_src[..., self.src_index]
+            if self.src_conj is not None:
+                coeff = torch.where(self.src_conj, coeff.conj(), coeff)
+
+        # Fast path when source and destination bases and symmetries match identically:
         if self.is_identity:
             if skip_index or (
                 (coeff_dst is None) and (self.n_src == self.basis_dst.n_tot)
@@ -152,6 +232,8 @@ class WavefunctionTransform:
                 coeff_dst.zero_()
             coeff_dst[..., : self.n_src] = coeff
             return coeff_dst
+
+        # Apply time-reversal conjugation, spinor rotation, and translation phase:
         if self.invert == -1:
             coeff = coeff.conj()
         if self.spinor_rot is not None:
@@ -160,6 +242,8 @@ class WavefunctionTransform:
             coeff = coeff * self.phase
         if skip_index:
             return coeff
+
+        # Scatter transformed coefficients into destination basis layout:
         if coeff_dst is None:
             coeff_dst = torch.zeros(
                 (*coeff.shape[:-1], self.basis_dst.n_tot),

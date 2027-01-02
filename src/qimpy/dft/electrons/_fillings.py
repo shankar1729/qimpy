@@ -284,9 +284,18 @@ class Fillings(TreeNode):
         self.f = torch.zeros(
             (el.n_spins, k_division.n_mine, self.n_bands), device=rc.device
         )
-        if cp_f := checkpoint_in.member("f"):
-            self.read_band_scalars(cp_f, self.f)
-        else:
+
+        # Read f from checkpoint, including k-point transfers, if possible:
+        k_transfer = getattr(el, "_k_transfer", None)
+        k_matched = getattr(el, "_k_matched", True)
+        f_loaded = False
+        if k_matched and (cp_f := checkpoint_in.member("f")):
+            from ._kpoints_change import transfer_band_scalars
+
+            if transfer_band_scalars(cp_f, self.f, k_division, k_transfer) > 0:
+                f_loaded = True
+
+        if not f_loaded:
             # Compute fillings
             log.info("Constructing fillings f to occupy lowest bands")
             # --- Fillings sum for each spin channel:

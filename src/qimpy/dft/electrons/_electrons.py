@@ -29,6 +29,11 @@ from . import (
     Wavefunction,
 )
 from ._density_terms import Hartree
+from ._kpoints_change import (
+    prepare_kpoint_transfer,
+    transfer_band_scalars,
+    transfer_wavefunctions,
+)
 from .xc import ExactExchange, XC
 
 
@@ -185,6 +190,9 @@ class Electrons(TreeNode):
             have_default=True,
         )
         self.group = process_grid.get_group("kb")
+        self._k_transfer, self._k_matched = prepare_kpoint_transfer(
+            checkpoint_in, self.kpoints, lattice
+        )
 
         # Initialize spin:
         self.spin_polarized = spin_polarized
@@ -247,14 +255,26 @@ class Electrons(TreeNode):
         self._n_bands_done = 0
         self.C = Wavefunction(self.basis, n_bands=self.fillings.n_bands)
         if read_wavefunction and (cp_C := checkpoint_in.member("C")):
-            self._n_bands_done = self.C.read(cp_C)
+            if not self._k_matched:
+                log.info(
+                    "Note: k-points incompatible with checkpoint; "
+                    "reinitializing wavefunctions."
+                )
+            elif (self._k_transfer is not None) or self.basis.changed_from_checkpoint:
+                self.C, self._n_bands_done = transfer_wavefunctions(
+                    self.basis, checkpoint_in, self._k_transfer, self.fillings.n_bands
+                )
+            else:
+                self._n_bands_done = self.C.read(cp_C)
         self.eig = torch.zeros(
             self.C.coeff.shape[:3], dtype=torch.double, device=rc.device
         )
         self.deig_max = np.nan  # eigenvalues completely wrong
-        if cp_eig := checkpoint_in.member("eig"):
+        if self._k_matched and (cp_eig := checkpoint_in.member("eig")):
             if (
-                self.fillings.read_band_scalars(cp_eig, self.eig)
+                transfer_band_scalars(
+                    cp_eig, self.eig, self.kpoints.division, self._k_transfer
+                )
                 == self.fillings.n_bands
             ):
                 self.deig_max = np.inf  # not fully wrong, but accuracy unknown

@@ -51,6 +51,7 @@ class Basis(TreeNode):
     division: TaskDivision  #: Division of basis across `group`
     mine: slice  #: Slice of basis entries local to this process
     real: BasisReal  #: Extra indices for real wavefunctions
+    changed_from_checkpoint: bool  #: Whether basis was rebuilt relative to checkpoint
     _is_auxiliary: bool
     _single_k_cache: dict[tuple[float, ...], Basis]
 
@@ -181,11 +182,60 @@ class Basis(TreeNode):
                 log_prefix="  ",
             )
 
+        # Determine whether basis can be loaded from checkpoint:
+        self.changed_from_checkpoint = False
+        reuse_checkpoint = False
+        if (
+            checkpoint_in
+            and (not self._is_auxiliary)
+            and checkpoint_in._has_dataset("n")
+            and checkpoint_in._has_dataset("fft_index")
+            and (not lattice.changed_from_checkpoint)
+            and (not getattr(kpoints, "changed_from_checkpoint", False))
+        ):
+            attrs = checkpoint_in.attrs
+            cp_grid = checkpoint_in.member("grid")
+            # Only reuse checkpoint if basis, lattice and grid match fully:
+            reuse_checkpoint = (
+                ("ke_cutoff" in attrs)
+                and ("real_wavefunctions" in attrs)
+                and bool(cp_grid)
+                and ("shape" in cp_grid.attrs)
+                and (
+                    abs(
+                        self.ke_cutoff
+                        - float(CheckpointPath.decode_attr(attrs["ke_cutoff"]))
+                    )
+                    < 1e-12
+                )
+                and (
+                    self.real_wavefunctions
+                    == bool(CheckpointPath.decode_attr(attrs["real_wavefunctions"]))
+                )
+                and (
+                    tuple(self.grid.shape)
+                    == tuple(
+                        int(s)
+                        for s in CheckpointPath.decode_attr(cp_grid.attrs["shape"])
+                    )
+                )
+            )
+
         # Initialize or read indices, along with process-grid-dependent padding:
         # Both paths set iG, fft_index, n and its statistics (min, max, avg and tot)
-        if checkpoint_in:
+        if reuse_checkpoint:
             self._read_indices(checkpoint_in)
         else:
+            if (
+                checkpoint_in
+                and (not self._is_auxiliary)
+                and checkpoint_in._has_dataset("n")
+            ):
+                log.info(
+                    "  Reinitializing plane-wave basis indices "
+                    "(cell, grid, k-points, or cutoff changed)"
+                )
+                self.changed_from_checkpoint = True
             self._initialize_indices()
         self.pad_index = self._get_pad_index(0, self.n_tot)
 

@@ -231,3 +231,131 @@ def test_wavefunction_transform_band_split(
             C_dst.coeff[:, 0].abs().square().sum(dim=-2) * basis_dst.get_ke()[0]
         ).sum(dim=-1)
         assert torch.allclose(ke_dst, ke_src[:, ik_mine, b_slice], atol=1e-12)
+
+
+@pytest.mark.mpi_skip
+def test_wavefunction_transform_basis_change(
+    make_dft_system: Callable[..., dft.System],
+) -> None:
+    """Verify `WavefunctionTransform(..., allow_basis_change=True)` across bases."""
+    # 1. Cutoff upsample and downsample with a non-trivial symmorphic/nonsymmorphic op:
+    sys_lo = make_dft_system(
+        "D4h_nonsymmorphic",
+        symbol="H",
+        k_size=(2, 2, 2),
+        use_inversion=True,
+        ke_cutoff=4.0,
+        scf=dict(n_iterations=6),
+    )
+    sys_lo.run()
+    sys_hi = make_dft_system(
+        "D4h_nonsymmorphic",
+        symbol="H",
+        sym_override="identity",
+        k_size=(2, 2, 2),
+        use_inversion=False,
+        ke_cutoff=12.0,
+        lcao_iterations=0,
+    )
+    kmesh = sys_lo.electrons.kpoints
+    assert isinstance(kmesh, Kmesh)
+    ik_full = int(torch.where(kmesh.i_reduced.flatten() == 0)[0][-1].item())
+    i_sym = int(kmesh.i_sym.flatten()[ik_full].item())
+    invert = int(kmesh.invert.flatten()[ik_full].item())
+
+    el_lo = sys_lo.electrons
+    el_hi = sys_hi.electrons
+    assert el_lo.basis.grid.shape != el_hi.basis.grid.shape
+    xform_up = WavefunctionTransform(
+        sys_lo.symmetries,
+        i_sym,
+        invert,
+        el_lo.basis,
+        0,
+        el_hi.basis,
+        ik_full,
+        allow_basis_change=True,
+    )
+    C_up = el_hi.C.zeros_like(n_bands=el_lo.C.n_bands())
+    xform_up.transform_coeff(el_lo.C.coeff[:, 0], C_up.coeff[:, ik_full])
+    ke_lo = el_lo.C.band_ke()[:, 0]
+    assert torch.allclose(C_up.band_ke()[:, ik_full], ke_lo, atol=1e-12)
+    eye = torch.eye(el_lo.C.n_bands(), dtype=torch.cdouble, device=rc.device)
+    assert torch.allclose((C_up ^ C_up).wait()[0, ik_full], eye, atol=1e-11)
+
+    # Downsample back via the inverse symmetry operation and verify round-trip:
+    rot_i = sys_lo.symmetries.rot[i_sym]
+    trans_i = sys_lo.symmetries.trans[i_sym]
+    rot_i_inv = torch.linalg.inv(rot_i).round()
+    trans_i_inv = -(rot_i_inv @ trans_i)
+    i_sym_inv = sys_lo.symmetries.find(
+        sys_lo.symmetries.rot,
+        sys_lo.symmetries.trans,
+        rot_i_inv[None],
+        trans_i_inv[None],
+        sys_lo.symmetries.tolerance,
+    )[0]
+    xform_down = WavefunctionTransform(
+        sys_lo.symmetries,
+        i_sym_inv,
+        invert,
+        el_hi.basis,
+        ik_full,
+        el_lo.basis,
+        0,
+        allow_basis_change=True,
+    )
+    C_down = el_lo.C.zeros_like(n_bands=el_lo.C.n_bands())
+    xform_down.transform_coeff(C_up.coeff[:, ik_full], C_down.coeff[:, 0])
+    n0 = int(el_lo.basis.n[0].item())
+    assert int(xform_down.src_index.numel()) == n0
+    assert torch.allclose(
+        C_down.coeff[:, 0, :, :, :n0], el_lo.C.coeff[:, 0, :, :, :n0], atol=1e-11
+    )
+
+    # 2. Real <-> complex Gamma-point conversion:
+    sys_real = make_dft_system(
+        "Fd3m_diamond",
+        k_size=(1, 1, 1),
+        ke_cutoff=4.5,
+        real_wavefunctions=True,
+        scf=dict(n_iterations=6),
+    )
+    sys_real.run()
+    sys_cplx = make_dft_system(
+        "Fd3m_diamond",
+        k_size=(1, 1, 1),
+        ke_cutoff=4.5,
+        real_wavefunctions=False,
+        lcao_iterations=0,
+    )
+    el_r = sys_real.electrons
+    el_c = sys_cplx.electrons
+    xform_r2c = WavefunctionTransform(
+        sys_real.symmetries,
+        0,
+        1,
+        el_r.basis,
+        0,
+        el_c.basis,
+        0,
+        allow_basis_change=True,
+    )
+    C_c = xform_r2c(el_r.C)
+    assert torch.allclose(C_c.band_ke()[:, 0], el_r.C.band_ke()[:, 0], atol=1e-12)
+    xform_c2r = WavefunctionTransform(
+        sys_real.symmetries,
+        0,
+        1,
+        el_c.basis,
+        0,
+        el_r.basis,
+        0,
+        allow_basis_change=True,
+    )
+    C_r_roundtrip = xform_c2r(C_c)
+    assert torch.allclose(
+        C_r_roundtrip.coeff[:, :, :, :, : el_r.basis.n[0]],
+        el_r.C.coeff[:, :, :, :, : el_r.basis.n[0]],
+        atol=1e-12,
+    )

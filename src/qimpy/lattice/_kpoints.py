@@ -19,6 +19,7 @@ class Kpoints(TreeNode):
     k: torch.Tensor  #: Array of k-points (N x 3)
     wk: torch.Tensor  #: Integration weights for each k (adds to 1)
     division: TaskDivision  #: Division of k-points across `comm`
+    changed_from_checkpoint: bool  #: Whether k-points differ from checkpoint_in
 
     def __init__(
         self,
@@ -36,9 +37,24 @@ class Kpoints(TreeNode):
         `wk` defaults to `[1.0]` if omitted.
         """
         super().__init__()
-        if checkpoint_in:
-            k = checkpoint_in.read("k")
-            wk = checkpoint_in.read("wk")
+
+        # Load from checkpoint only if k and wk not overridden/match perfectly:
+        self.changed_from_checkpoint = False
+        if checkpoint_in and checkpoint_in._has_dataset("k"):
+            k_cp = checkpoint_in.read("k", report=(k is None))
+            wk_cp = checkpoint_in.read("wk", report=(wk is None))
+            if k is None:
+                k = k_cp
+            if wk is None:
+                wk = wk_cp
+            k_t = torch.as_tensor(k, dtype=torch.double, device=rc.device)
+            wk_t = torch.as_tensor(wk, dtype=torch.double, device=rc.device)
+            self.changed_from_checkpoint = (
+                (k_t.shape != k_cp.shape)
+                or (wk_t.shape != wk_cp.shape)
+                or (not bool(torch.allclose(k_t, k_cp, atol=1e-12)))
+                or (not bool(torch.allclose(wk_t, wk_cp, atol=1e-12)))
+            )
         assert k is not None
         k = torch.as_tensor(k, dtype=torch.double, device=rc.device)
         if (wk is None) and (k.shape[0] == 1):
@@ -119,11 +135,35 @@ class Kmesh(Kpoints):
             Default: True; should only need to disable this when interfacing
             with codes that do not support this symmetry eg. BerkeleyGW.
         """
-        if checkpoint_in:
-            assert not isinstance(size, float)  # should already be a sequence
-            self.size = tuple(size)
-            self.offset = tuple(offset)
-            self.use_inversion = use_inversion
+        # Determine whether k-mesh can be loaded from checkpoint:
+        use_inversion_effective = bool(use_inversion) and bool(allow_inversion)
+        reuse_checkpoint = False
+        if checkpoint_in and checkpoint_in._has_dataset("i_reduced"):
+            # Symmetries and all k-mesh parameters must agree:
+            attrs = checkpoint_in.attrs
+            reuse_checkpoint = (
+                (not symmetries.changed_from_checkpoint)
+                and (not isinstance(size, float))
+                and (
+                    tuple(int(s) for s in size)
+                    == tuple(int(s) for s in CheckpointPath.decode_attr(attrs["size"]))
+                )
+                and bool(
+                    np.allclose(
+                        np.asarray(offset, dtype=float),
+                        np.asarray(CheckpointPath.decode_attr(attrs["offset"]), float),
+                        atol=1e-12,
+                    )
+                )
+                and (
+                    use_inversion_effective
+                    == bool(CheckpointPath.decode_attr(attrs["use_inversion"]))
+                )
+            )
+        if reuse_checkpoint:
+            self.size = tuple(int(s) for s in size)  # type: ignore[union-attr]
+            self.offset = tuple(float(o) for o in offset)
+            self.use_inversion = use_inversion_effective
             self.i_reduced = checkpoint_in.read("i_reduced")
             self.i_sym = checkpoint_in.read("i_sym")
             self.invert = checkpoint_in.read("invert")
@@ -224,6 +264,8 @@ class Kmesh(Kpoints):
 
         # Initialize base class:
         super().__init__(process_grid=process_grid, k=k, wk=wk)
+        if checkpoint_in:
+            self.changed_from_checkpoint = True
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, variables: Sequence[str]
@@ -281,7 +323,13 @@ class Kpath(Kpoints):
             and optionally a string label for this point for use in
             band structure plots.
         """
-        if checkpoint_in:
+        if (
+            checkpoint_in
+            and checkpoint_in._has_dataset("labels")
+            and (dk == 0.0)
+            and (points is None)
+            and (not lattice.changed_from_checkpoint)
+        ):
             labels = checkpoint_in.read_str("labels").split(",")
             label_indices = list(checkpoint_in["label_indices"])  # type: ignore
             self.labels = dict(zip(label_indices, labels))
@@ -325,6 +373,8 @@ class Kpath(Kpoints):
 
         # Initialize base class:
         super().__init__(process_grid=process_grid, k=k, wk=wk)
+        if checkpoint_in:
+            self.changed_from_checkpoint = True
 
     def _save_checkpoint(
         self, cp_path: CheckpointPath, variables: Sequence[str]

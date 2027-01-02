@@ -40,7 +40,9 @@ class TreeNode:
         return {}
 
     @classmethod
-    def _skip_checkpoint_attrs(cls, attrs: Mapping[str, Any]) -> tuple[str, ...]:
+    def _skip_checkpoint_attrs(
+        cls, attrs: Mapping[str, Any], params: Mapping[str, Any]
+    ) -> tuple[str, ...]:
         """Attribute names in `checkpoint_in` that should not auto-populate `__init__`."""
         return ()
 
@@ -225,7 +227,7 @@ class TreeNode:
                 checkpoint_in = checkpoint_in.member(attr_name)  # traverse if present
                 if checkpoint_in:
                     # Load attributes from checkpoint (lower precedence):
-                    skip_attrs = cls._skip_checkpoint_attrs(checkpoint_in.attrs)
+                    skip_attrs = cls._skip_checkpoint_attrs(checkpoint_in.attrs, params)
                     for cp_attr_name, cp_attr_value in checkpoint_in.attrs.items():
                         py_name = cp_attr_name.replace("-", "_")
                         if (cp_attr_name != "variant_name") and (

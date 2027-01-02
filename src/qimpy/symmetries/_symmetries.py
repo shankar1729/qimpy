@@ -37,6 +37,7 @@ class Symmetries(TreeNode):
     position_map: torch.Tensor  #: Index each position maps to (n_sym x n_positions)
     i_id: int  #: Index of identity operation within space group
     i_inv: list[int]  #: Indices of any inversion operations in space group
+    changed_from_checkpoint: bool  #: Whether symmetries differ from checkpoint_in
 
     symmetrize_lattice = symmetrize_lattice
     symmetrize_matrix = symmetrize_matrix
@@ -88,6 +89,8 @@ class Symmetries(TreeNode):
         self.lattice = lattice
         self.labeled_positions = labeled_positions
         self.tolerance = tolerance
+        self._override = override
+        self.changed_from_checkpoint = False
         if verbose:
             log.info("\n--- Initializing Symmetries ---")
         if isinstance(override, str):
@@ -102,19 +105,19 @@ class Symmetries(TreeNode):
             ]
             if verbose:
                 log.info("Override: 1 space-group symmetry (identity)")
-        else:
-            if checkpoint_in:
-                rot = checkpoint_in.read("rot")
-                trans = checkpoint_in.read("trans")
-                position_map = checkpoint_in.read("position_map")
-            else:
-                rot, trans, position_map = Symmetries.detect(
-                    lattice,
-                    labeled_positions,
-                    {} if axes is None else axes,
-                    tolerance,
-                    verbose=verbose,
+            if checkpoint_in and checkpoint_in._has_dataset("rot"):
+                rot_cp = checkpoint_in.read("rot", report=False)
+                self.changed_from_checkpoint = (rot_cp.shape != rot.shape) or (
+                    not bool(torch.allclose(rot_cp, rot, atol=tolerance))
                 )
+        else:
+            rot_found, trans_found, pos_map_found = Symmetries.detect(
+                lattice,
+                labeled_positions,
+                {} if axes is None else axes,
+                tolerance,
+                verbose=verbose,
+            )
 
             # Down-select to manual symmetries (if any):
             if override is not None:
@@ -123,13 +126,42 @@ class Symmetries(TreeNode):
                 assert ops.shape[-2:] == (4, 3)
                 rot_in = ops[:, :3, :]
                 trans_in = ops[:, 3, :]
-                sel = Symmetries.find(rot, trans, rot_in, trans_in, tolerance)
+                sel = Symmetries.find(
+                    rot_found, trans_found, rot_in, trans_in, tolerance
+                )
                 if verbose:
                     log.info(f"Override: {len(sel)} space-group symmetries")
-                rot = rot[sel]
-                trans = trans[sel]
-                position_map = position_map[sel]
-                Symmetries.check_group(rot, trans, tolerance)
+                rot_found = rot_found[sel]
+                trans_found = trans_found[sel]
+                pos_map_found = pos_map_found[sel]
+                Symmetries.check_group(rot_found, trans_found, tolerance)
+
+            if checkpoint_in and checkpoint_in._has_dataset("rot"):
+                rot_cp = checkpoint_in.read("rot")
+                trans_cp = checkpoint_in.read("trans")
+                pos_map_cp = checkpoint_in.read("position_map")
+                same_group = (rot_found.shape == rot_cp.shape) and (
+                    pos_map_found.shape == pos_map_cp.shape
+                )
+                if same_group:
+                    try:
+                        sel_cp = Symmetries.find(
+                            rot_found, trans_found, rot_cp, trans_cp, tolerance
+                        )
+                        same_group = bool(
+                            torch.equal(pos_map_found[sel_cp], pos_map_cp)
+                        )
+                    except KeyError:
+                        same_group = False
+                if same_group:
+                    rot, trans, position_map = rot_cp, trans_cp, pos_map_cp
+                else:
+                    rot, trans, position_map = rot_found, trans_found, pos_map_found
+                    self.changed_from_checkpoint = True
+                    if verbose:
+                        log.info("Note: Symmetries updated relative to checkpoint.")
+            else:
+                rot, trans, position_map = rot_found, trans_found, pos_map_found
 
         # Set and enforce symmetries:
         self.rot = rot
@@ -151,9 +183,41 @@ class Symmetries(TreeNode):
         self, cp_path: CheckpointPath, variables: Sequence[str]
     ) -> None:
         cp_path.attrs["tolerance"] = self.tolerance
+        if self._override is not None:
+            cp_path.attrs["override"] = (
+                self._override
+                if isinstance(self._override, str)
+                else np.asarray(self._override).tolist()
+            )
         cp_path.write("rot", self.rot)
         cp_path.write("trans", self.trans)
         cp_path.write("position_map", self.position_map)
+
+    @classmethod
+    def from_checkpoint(cls, cp_path: CheckpointPath, lattice: Lattice) -> "Symmetries":
+        """Reconstruct saved symmetries from `cp_path` without re-detection."""
+        sym = cls.__new__(cls)
+        TreeNode.__init__(sym)
+        sym.lattice = lattice
+        sym.labeled_positions = None
+        sym.tolerance = float(
+            CheckpointPath.decode_attr(cp_path.attrs.get("tolerance", 1e-6))
+        )
+        sym._override = None
+        sym.changed_from_checkpoint = False
+        sym.rot = cp_path.read("rot", report=False)
+        sym.trans = cp_path.read("trans", report=False)
+        sym.position_map = (
+            cp_path.read("position_map", report=False)
+            if cp_path._has_dataset("position_map")
+            else torch.zeros(
+                (sym.rot.shape[0], 0), dtype=torch.long, device=sym.rot.device
+            )
+        )
+        sym.n_sym = sym.rot.shape[0]
+        sym.i_id = cls.find_identity(sym.rot, sym.trans, sym.tolerance)
+        sym.i_inv = cls.find_inversion(sym.rot, sym.tolerance)
+        return sym
 
     @staticmethod
     def detect(
